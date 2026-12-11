@@ -14191,28 +14191,34 @@ globalThis.atob = globalThis.atob || ((s) => {
     },
   };
   let serial = 0;
-  const makeEntry = () => {
+  const makeEntry = (url, state) => {
     const key = "obscura-" + serial;
-    const state = history.state;
     return {
       id: key,
       key,
       index: Math.max(0, history.length - 1),
       sameDocument: true,
-      url: __currentUrl(),
-      getState() { return state; },
+      // Entries created by `changed()` carry their URL explicitly; the
+      // initial one (created at realm boot, possibly before the document
+      // URL is known) reads the live URL so `from.url` in currententrychange
+      // reports where the document really was.
+      get url() { return url ?? __currentUrl(); },
+      getState() { return state ?? history.state; },
       addEventListener() {},
       removeEventListener() {},
     };
   };
   let entry = makeEntry();
-  const changed = (from) => {
+  const changed = (from, url, state, fromUrl) => {
     const old = from || entry;
+    // Snapshot the old URL before anything moves: the event fires
+    // synchronously, after the history mutation already applied.
+    const oldUrl = fromUrl ?? old.url;
     serial++;
-    entry = makeEntry();
+    entry = makeEntry(url, state);
     try {
       const ev = new Event("currententrychange");
-      ev.from = old;
+      ev.from = { ...old, url: oldUrl };
       nav.dispatchEvent(ev);
     } catch {}
     return entry;
@@ -14227,23 +14233,53 @@ globalThis.atob = globalThis.atob || ((s) => {
   nav.entries = () => [entry];
   nav.updateCurrentEntry = (options) => {
     const old = entry;
+    const before = __currentUrl();
     const state = options && Object.prototype.hasOwnProperty.call(options, "state")
       ? options.state : history.state;
     history.replaceState(state, "", __currentUrl());
-    return changed(old);
+    return changed(old, undefined, undefined, before);
   };
   nav.navigate = (url, options) => {
     const old = entry;
+    const before = __currentUrl();
     const state = options && Object.prototype.hasOwnProperty.call(options, "state")
       ? options.state : null;
-    if (options && options.history === "replace") history.replaceState(state, "", url);
-    else history.pushState(state, "", url);
-    const next = changed(old);
+    const resolved = _resolveUrl(url);
+    let target = resolved;
+    try { target = new URL(resolved).href; } catch (e) {}
+    const current = __currentUrl();
+    // Same-document fragment navigation: Chrome keeps the document, pushes or
+    // replaces the entry, queues hashchange, and resolves committed/finished
+    // without any document swap. This covers both directions (adding a
+    // fragment and removing one) because the URLs can only differ by the
+    // fragment once their stripped forms are equal.
+    if (target !== current &&
+        __stripFragment(target) === __stripFragment(current)) {
+      if (options && options.history === "replace") history.replaceState(state, "", target);
+      else history.pushState(state, "", target);
+      const next = changed(old, undefined, undefined, before);
+      const done = Promise.resolve(next);
+      return { committed: done, finished: done };
+    }
+    // Cross-document navigation: unlike pushState, Chrome actually loads the
+    // target document (that is the whole point of the Navigation API versus
+    // history.pushState). Initiate the real navigation and adopt the entry
+    // synchronously so routers can read currentEntry right after the call;
+    // the load path pushes the session-history entry once the document
+    // commits.
+    if (globalThis.__virtualUrl !== target) globalThis.__virtualUrl = target;
+    __obscuraCore.ops.op_navigate(target, 'GET', '', _realmFrameId);
+    const next = changed(old, target, state, before);
     const done = Promise.resolve(next);
     return { committed: done, finished: done };
   };
   nav.reload = () => {
-    const done = Promise.resolve(entry);
+    // Chrome reloads the current document through the normal navigation
+    // pipeline; a resolved-but-never-loaded promise would freeze routers that
+    // await `finished`.
+    const target = _resolveUrl(__currentUrl());
+    __obscuraCore.ops.op_navigate(target, 'GET', '', _realmFrameId);
+    const done = Promise.resolve(changed());
     return { committed: done, finished: done };
   };
   nav.traverseTo = () => {

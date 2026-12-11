@@ -252,6 +252,22 @@ fn refuse_control_connection(mut stream: std::net::TcpStream, refusal: ControlRe
     );
     let _ = stream.write_all(response.as_bytes());
     let _ = stream.flush();
+    // The request head was only peeked, so its bytes are still in the kernel
+    // receive buffer. Windows resets a socket closed with unread data, and
+    // the reset discards the response before the client reads it; drain the
+    // head, then close the write side gracefully.
+    use std::io::{Read as _, Write as _};
+    let _ = stream.set_nonblocking(true);
+    let mut drain = [0u8; 8192];
+    loop {
+        match stream.read(&mut drain) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(_) => break,
+        }
+    }
+    let _ = stream.shutdown(std::net::Shutdown::Write);
 }
 use crate::types::CdpRequest;
 
@@ -1858,7 +1874,7 @@ fn sync_live_page_background_events(ctx: &mut CdpContext) {
         };
         if same_document_navigation {
             crate::domains::page::emit_same_document_navigation(
-                ctx, &session_id, &frame_id, &page_url,
+                ctx, &session_id, &frame_id, &page_url, "historyApi",
             );
         }
         if !network_events.is_empty() {

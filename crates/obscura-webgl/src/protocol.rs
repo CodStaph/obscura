@@ -6,6 +6,13 @@ pub const MAX_SHADER_SOURCE_BYTES: usize = 64 * 1024;
 pub const MAX_BUFFER_BYTES: usize = 128 * 1024;
 pub const MAX_TEXTURE_UPLOAD_BYTES: usize = 128 * 1024;
 pub const MAX_MATRIX_COMPONENTS: usize = 4096;
+
+#[derive(Clone, Copy)]
+pub struct WebGlAttributes {
+    pub alpha: bool,
+    pub depth: bool,
+    pub stencil: bool,
+}
 const MAX_READBACK_BYTES: usize = 64 * 1024 * 1024;
 // Status byte zero is success; 1..=5 index these recoverable GL errors.
 pub const GL_ERRORS: [u32; 5] = [0x0500, 0x0501, 0x0502, 0x0505, 0x0506];

@@ -140,6 +140,29 @@ screenshots or reports.
 
 ## Gotchas
 
+- **Element UI / big-table crash class:** pages that mount large tables
+  (el-table with hundreds+ rows) or expand big tree-selects crash Obscura
+  with `V8 execution terminated` — the watchdog used to kill any
+  synchronous task over 5.5s, and a heavy framework mount is one long
+  unyielding task of DOM/render calls. `SYNCHRONOUS_TASK_FLOOR_MS` is now
+  30s (runtime.rs): legitimate mounts complete; a real `while(true){}`
+  is still bounded at ~30.5s. The watchdog termination warning now logs
+  its ExecutionScope (page/thread) for triage. Remaining edge: documents
+  tall enough that ONE settle tick's callback chain (animation frames each
+  re-laying-out the whole doc) exceeds 30s — workaround: `--wait 0`,
+  `--timeout`, or chunk the table; the real fix is per-frame layout cost
+  on huge docs (perf follow-up).
+- **TLS patch (vendored rustls):** `vendor/rustls` and `vendor/rustls-webpki` are
+  `[patch.crates-io]` copies of rustls 0.23.46 / rustls-webpki 0.103.16 that add
+  RSA-1024 certificate chain verification (`vendor/rustls-webpki/src/rsa1024.rs`,
+  backed by the pure-Rust `rsa` crate). Needed for internal deployments whose
+  private PKI still runs 1024-bit CAs; upstream rejects RSA keys below 2048
+  bits. The 1024 algorithms are listed FIRST in rustls's provider algorithm
+  table: webpki scans it linearly and ring's 2048+ algorithms return a plain
+  `InvalidSignature` for a 1024-bit key, which short-circuits the scan before
+  later entries are tried. Chain validity dates, hostname matching, and
+  trust-anchor checks are untouched. A 1024-bit *leaf* key still cannot sign TLS
+  handshakes (the signature-scheme mapping stays 2048+).
 - **DOM mutation arg order:** `insertBefore` / `replaceChild` in `bootstrap.js`
   pass reference-node vs parent nid in a way that's easy to break. If you touch
   mutation methods, verify `before()`, `after()`, `replaceWith()`, and

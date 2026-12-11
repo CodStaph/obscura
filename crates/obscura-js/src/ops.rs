@@ -6615,8 +6615,22 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            use tokio::io::AsyncWriteExt;
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let (mut sock, _) = listener.accept().await.unwrap();
+            // Read the request before answering: closing a socket with the
+            // request still unread resets it on Windows, aborting the
+            // client's in-flight request.
+            let mut head = [0u8; 8192];
+            let mut filled = 0;
+            while filled < head.len()
+                && !head[..filled].windows(4).any(|w| w == b"\r\n\r\n")
+            {
+                let n = match sock.read(&mut head[filled..]).await {
+                    Ok(n) if n > 0 => n,
+                    _ => break,
+                };
+                filled += n;
+            }
             let mut header = String::from("HTTP/1.1 200 OK\r\nConnection: close\r\n");
             if with_content_length {
                 header.push_str(&format!("Content-Length: {body_len}\r\n"));
@@ -7962,7 +7976,7 @@ fn op_create_select_allocator<'s, 'i>(
             v8::Intercepted::kYes
         })
         .setter(|scope: &mut v8::PinScope, index: u32, value: v8::Local<v8::Value>,
-            args: v8::PropertyCallbackArguments, mut rv: v8::ReturnValue<()>| {
+            args: v8::PropertyCallbackArguments, mut rv: v8::ReturnValue<v8::Boolean>| {
             let value = v8::Local::new(scope, value);
             let index = v8::Integer::new_from_unsigned(scope, index);
             if select_index_callback(scope, args.holder(), args.data(), 1, &[index.into(), value]).is_some() {
@@ -7978,7 +7992,7 @@ fn op_create_select_allocator<'s, 'i>(
             v8::Intercepted::kYes
         })
         .definer(|scope: &mut v8::PinScope, index: u32, descriptor: &v8::PropertyDescriptor,
-            args: v8::PropertyCallbackArguments, mut rv: v8::ReturnValue<()>| {
+            args: v8::PropertyCallbackArguments, mut rv: v8::ReturnValue<v8::Boolean>| {
             if descriptor.has_get() || descriptor.has_set() {
                 rv.set_bool(true);
                 return v8::Intercepted::kYes;

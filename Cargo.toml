@@ -15,6 +15,14 @@ members = [
 ]
 exclude = ["vendor/taffy", "vendor/cosmic-text", "vendor/wreq-util"]
 
+# Obscura-local TLS patch: vendored rustls + rustls-webpki add RSA-1024
+# certificate chain verification (1024-bit CAs still used by some internal
+# PKIs; upstream rejects keys below 2048 bits). The only functional change
+# is vendor/rustls-webpki/src/rsa1024.rs plus two algorithm-table entries.
+[patch.crates-io]
+rustls-webpki = { path = "vendor/rustls-webpki" }
+rustls = { path = "vendor/rustls" }
+
 [workspace.package]
 version = "0.1.0"
 edition = "2021"

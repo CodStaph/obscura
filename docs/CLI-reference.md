@@ -75,6 +75,65 @@ requests a fixed `N`-second delay. `--timeout` separately bounds navigation.
 | `original` | Raw HTTP response body (binary-safe, bypasses the engine) |
 | `cookies`  | All cookies in the jar as a JSON array, including HttpOnly cookies invisible to `document.cookie` |
 
+## `obscura components <URL>`
+
+Batch read/write of component values on Vue 2 pages (Element UI and
+friends). Every operation runs in ONE JavaScript pass, so a page with a
+large DOM pays the layout pipeline once instead of once per read.
+
+```
+    --read <PATH>           Read SELECTOR.PROP (repeatable)
+    --write <PATH=JSON>     Write SELECTOR.PROP=JSON_VALUE (repeatable)
+    --emit <EVENTS>         Events to emit after each write
+                            (default input,change — what v-model listens to)
+    --wait <SECONDS>        Fixed post-load delay; omitted uses adaptive settle (5s cap)
+    --timeout <SECONDS>     Navigation timeout (default 30)
+    --user-agent <UA>       Override the User-Agent
+    --proxy <URL>           HTTP or SOCKS5 proxy
+    --storage-dir <DIR>     Persistent cookies and localStorage
+-q, --quiet                Suppress logs
+```
+
+A path is a dot path into the component's Vue instance
+(`element.__vue__`): `.el-date-editor.value` reads the date picker's
+value; `.el-table.data.length` reads the table's row count; nested
+properties work the same way (`.el-form.model.name`). The selector/prop
+boundary is resolved in-page: a path like `.el-table.data.length` tries
+`.el-table` + prop `data.length` first, then shorter selectors, and uses
+the first that resolves to a Vue instance.
+
+Writes assign the property, then `$emit` the configured events so
+`v-model` bindings pick the value up. The response includes the value
+read back after the write (`"after"`), so one invocation verifies a
+write without a second fetch:
+
+```bash
+obscura components https://app.example/admin \
+  --read  ".el-date-editor.value" \
+  --read  ".el-table.data.length" \
+  --write ".el-select.value=42" \
+  --write ".el-cascader.value=[\"region\",\"region-north\"]"
+```
+
+```json
+{
+  "reads": { ".el-date-editor.value": "\"2026-12-10\"", ".el-table.data.length": "120" },
+  "writes": [
+    { "selector": ".el-select.value", "ok": true, "after": "42" },
+    { "selector": ".el-cascader.value", "ok": true, "after": "[\"region\",\"region-north\"]" }
+  ],
+  "errors": []
+}
+```
+
+Reads serialize with `JSON.stringify` (`undefined` reads report as the
+string `"undefined"`); a missing element or a missing `__vue__` lands in
+`errors` instead of failing the run. A value that is not valid JSON
+writes `null`. For Vue 3 pages `__vueParentComponent` is used when present
+(dev builds only). This command is for interactive automation: it loads
+the page, settles it, reads/writes, and exits — it does not keep a
+session open.
+
 ## `obscura serve`
 
 Run the CDP server. Puppeteer and Playwright connect over WebSocket.

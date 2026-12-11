@@ -1,4 +1,6 @@
 pub mod client;
+#[cfg(feature = "websocket")]
+pub mod websocket;
 mod document_progress;
 pub use document_progress::{DocumentInterruption, DocumentProgress, DocumentRequest, DocumentResponse, InterruptedDocument};
 pub mod cookies;
@@ -6,6 +8,7 @@ pub mod encoding;
 pub mod interceptor;
 pub mod robots;
 pub mod blocklist;
+mod tls_diag;
 #[cfg(feature = "stealth")]
 pub mod wreq_client;
 

@@ -207,6 +207,9 @@ pub struct StealthHttpClient {
     pub cookie_jar: Arc<CookieJar>,
     pub extra_headers: RwLock<HashMap<String, String>>,
     pub in_flight: Arc<std::sync::atomic::AtomicU32>,
+    /// The configured proxy, so the TLS diagnosis can skip the chain probe
+    /// (a direct connection would not reach the same server).
+    proxy_url: Option<String>,
     user_agent: Option<String>,
     user_agent_hints: Option<(String, String)>,
 }
@@ -298,6 +301,7 @@ impl StealthHttpClient {
         StealthHttpClient {
             client,
             allow_private_network,
+            proxy_url: proxy_url.map(str::to_string),
             allow_file_access: false,
             block_trackers: tracker_blocking_enabled(
                 std::env::var("OBSCURA_BLOCK_TRACKERS").ok().as_deref(),
@@ -505,11 +509,24 @@ impl StealthHttpClient {
             let in_flight = InFlightGuard::new(&self.in_flight);
             let resp = if method == wreq::Method::GET {
                 send_get_with_connection_reset_retry(req, &current_url).await
-            } else { req.send().await }
+            } else { req.send().await };
 
-                .map_err(|e| {
-                    request_error(&current_url, &e)
-                })?;
+            let resp = match resp {
+                Ok(resp) => resp,
+                Err(error) => {
+                    // BoringSSL collapses trust failures the same way rustls
+                    // does; reuse the rustls-path diagnosis on its chain.
+                    crate::tls_diag::log_certificate_failure(
+                        &current_url,
+                        &error,
+                        "boringssl",
+                        self.allow_private_network,
+                        self.proxy_url.as_deref(),
+                    )
+                    .await;
+                    return Err(request_error(&current_url, &error));
+                }
+            };
 
             let status = resp.status();
             validate_wreq_cors_response(
@@ -701,9 +718,20 @@ impl StealthHttpClient {
         }
 
         let in_flight = InFlightGuard::new(&self.in_flight);
-        let resp = req.send().await.map_err(|e| {
-            request_error(url, &e)
-        })?;
+        let resp = match req.send().await {
+            Ok(resp) => resp,
+            Err(error) => {
+                crate::tls_diag::log_certificate_failure(
+                    url,
+                    &error,
+                    "boringssl",
+                    self.allow_private_network,
+                    self.proxy_url.as_deref(),
+                )
+                .await;
+                return Err(request_error(url, &error));
+            }
+        };
 
         let status = resp.status();
         if store_cookies {
@@ -1104,6 +1132,7 @@ mod tests {
             cookie_jar: Arc::new(CookieJar::new()),
             extra_headers: tokio::sync::RwLock::new(std::collections::HashMap::new()),
             in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            proxy_url: None,
             user_agent: None,
             user_agent_hints: None,
         };

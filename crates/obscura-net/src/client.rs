@@ -15,7 +15,10 @@ use url::Url;
 use crate::cookies::{same_site, CookieJar, SameSiteContext};
 use crate::interceptor::{InterceptAction, RequestInterceptor};
 
-fn configured_root_paths() -> Vec<std::path::PathBuf> {
+/// Trust-store files named by `SSL_CERT_FILE` / `SSL_CERT_DIR`, in load order.
+/// Shared with `tls_diag`, which needs the same set to say which issuer is
+/// missing from the store.
+pub(crate) fn configured_root_paths() -> Vec<std::path::PathBuf> {
     let mut paths = Vec::new();
     if let Some(path) = std::env::var_os("SSL_CERT_FILE").filter(|path| !path.is_empty()) {
         paths.push(path.into());
@@ -1767,9 +1770,22 @@ impl ObscuraHttpClient {
             }
 
             let in_flight = InFlightGuard::new(&self.in_flight);
-            let resp = req_builder.send().await.map_err(|e| {
-                request_error(&current_url, &e)
-            })?;
+            let resp = match req_builder.send().await {
+                Ok(resp) => resp,
+                Err(error) => {
+                    // A collapsed `UnknownIssuer` names no issuer. Diagnose it
+                    // (once per endpoint) before folding the error into text.
+                    crate::tls_diag::log_certificate_failure(
+                        &current_url,
+                        &error,
+                        "rustls",
+                        self.allow_private_network,
+                        self.proxy_url.as_deref(),
+                    )
+                    .await;
+                    return Err(request_error(&current_url, &error));
+                }
+            };
 
             let status = resp.status();
             validate_reqwest_cors_response(
@@ -3623,6 +3639,209 @@ mod ssrf_tests {
         );
         assert_eq!(super::error_chain(&Layer("alone", None)), "alone");
     }
+    /// Serve a 1024-bit-CA fixture from tests/fixtures/rsa1024 and return
+    /// the port plus the CA certificate as PEM. rcgen refuses to sign with
+    /// 1024-bit RSA keys (ring rejects them as TooSmall), so the CA + leaf
+    /// pair is pre-generated with throwaway test keys and checked in.
+    async fn https_fixture_with_1024_ca(leaf_file: &str) -> (u16, String) {
+        let leaf = cert_der_from_pem(&std::fs::read(fixture_path(leaf_file)).unwrap());
+        let key_pem =
+            String::from_utf8(std::fs::read(fixture_path("leaf-key.pem")).unwrap()).unwrap();
+        let leaf_key = rcgen::KeyPair::from_pem(&key_pem).unwrap();
+        let key = tokio_rustls::rustls::pki_types::PrivateKeyDer::Pkcs8(
+            tokio_rustls::rustls::pki_types::PrivatePkcs8KeyDer::from(leaf_key.serialize_der()),
+        );
+        let port = serve_https_fixture(leaf, key).await;
+        let ca_pem = String::from_utf8(std::fs::read(fixture_path("ca.pem")).unwrap()).unwrap();
+        (port, ca_pem)
+    }
+
+    fn fixture_path(name: &str) -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("rsa1024")
+            .join(name)
+    }
+
+    /// Strip PEM armor and base64-decode a certificate file into DER.
+    fn cert_der_from_pem(bytes: &[u8]) -> tokio_rustls::rustls::pki_types::CertificateDer<'static> {
+        use base64::Engine as _;
+        let pem = String::from_utf8(bytes.to_vec()).unwrap();
+        let body = pem
+            .split("-----BEGIN CERTIFICATE-----")
+            .nth(1)
+            .unwrap()
+            .split("-----END CERTIFICATE-----")
+            .next()
+            .unwrap();
+        let body = body.replace('\r', "").replace('\n', "");
+        tokio_rustls::rustls::pki_types::CertificateDer::from(
+            base64::engine::general_purpose::STANDARD
+                .decode(body)
+                .unwrap(),
+        )
+    }
+
+    async fn serve_https_fixture(
+        leaf_cert: tokio_rustls::rustls::pki_types::CertificateDer<'static>,
+        leaf_key: tokio_rustls::rustls::pki_types::PrivateKeyDer<'static>,
+    ) -> u16 {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let certs = vec![leaf_cert];
+        let key = leaf_key;
+        let config = tokio_rustls::rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(stream).await else {
+                        return; // Handshake rejection is the point of one test.
+                    };
+                    let mut buf = [0u8; 1024];
+                    let _ = tls.read(&mut buf).await;
+                    let body = "private ca ok";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = tls.write_all(resp.as_bytes()).await;
+                    let _ = tls.shutdown().await;
+                });
+            }
+        });
+
+        port
+    }
+
+    // The two configured-roots tests set/rely on SSL_CERT_FILE, which is
+    // cached once per process at client build. They are only correct under
+    // `cargo nextest` (one process per test), the same constraint the whole
+    // workspace already has.
+
+    #[tokio::test]
+    async fn configured_roots_trust_a_private_1024bit_ca_via_ssl_cert_file() {
+        let (port, ca_pem) = https_fixture_with_1024_ca("leaf.pem").await;
+        let ca_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(ca_file.path(), ca_pem).unwrap();
+        std::env::set_var("SSL_CERT_FILE", ca_file.path());
+
+        let client = ObscuraHttpClient::with_full_options(Arc::new(CookieJar::new()), None, true);
+        let url = Url::parse(&format!("https://127.0.0.1:{port}/")).unwrap();
+        let resp = client
+            .fetch(&url)
+            .await
+            .expect("1024-bit CA in SSL_CERT_FILE must be trusted");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.text(), "private ca ok");
+    }
+
+    #[tokio::test]
+    async fn private_1024bit_ca_is_still_rejected_without_ssl_cert_file() {
+        let (port, _ca_pem) = https_fixture_with_1024_ca("leaf.pem").await;
+        let client = ObscuraHttpClient::with_full_options(Arc::new(CookieJar::new()), None, true);
+        let url = Url::parse(&format!("https://127.0.0.1:{port}/")).unwrap();
+        let error = client
+            .fetch(&url)
+            .await
+            .expect_err("untrusted 1024-bit CA must be rejected");
+        assert!(error.to_string().contains("invalid peer certificate"));
+    }
+
+    #[tokio::test]
+    async fn expired_leaf_under_1024bit_ca_is_rejected() {
+        // Validity dates are enforced independently of the key-size patch: an
+        // expired leaf under a trusted 1024-bit CA must still fail.
+        let (port, ca_pem) = https_fixture_with_1024_ca("leaf-expired.pem").await;
+        let ca_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(ca_file.path(), ca_pem).unwrap();
+        std::env::set_var("SSL_CERT_FILE", ca_file.path());
+
+        let client = ObscuraHttpClient::with_full_options(Arc::new(CookieJar::new()), None, true);
+        let url = Url::parse(&format!("https://127.0.0.1:{port}/")).unwrap();
+        let error = client
+            .fetch(&url)
+            .await
+            .expect_err("expired leaf under 1024-bit CA must be rejected");
+        assert!(
+            error.to_string().contains("certificate expired"),
+            "{}",
+            error.to_string()
+        );
+    }
+
+    #[tokio::test]
+    async fn wrong_hostname_leaf_under_1024bit_ca_is_rejected() {
+        // Hostname matching is enforced independently of the key-size patch.
+        let (port, ca_pem) = https_fixture_with_1024_ca("leaf-wrong-host.pem").await;
+        let ca_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(ca_file.path(), ca_pem).unwrap();
+        std::env::set_var("SSL_CERT_FILE", ca_file.path());
+
+        let client = ObscuraHttpClient::with_full_options(Arc::new(CookieJar::new()), None, true);
+        let url = Url::parse(&format!("https://127.0.0.1:{port}/")).unwrap();
+        let error = client
+            .fetch(&url)
+            .await
+            .expect_err("hostname mismatch under 1024-bit CA must be rejected");
+        assert!(error.to_string().contains("invalid peer certificate"));
+    }
+
+    #[test]
+    fn fixture_1024_ca_chain_verifies_under_extended_algs() {
+        // Focused check of the vendored rustls-webpki patch itself: the
+        // fixture chain (2048-bit leaf signed by a 1024-bit CA) must verify
+        // when ALL_VERIFICATION_ALGS includes the 1024-bit algorithms.
+
+        let ca_der = cert_der_from_pem(&std::fs::read(fixture_path("ca.pem")).unwrap());
+        let leaf_der = cert_der_from_pem(&std::fs::read(fixture_path("leaf.pem")).unwrap());
+        let leaf = webpki::EndEntityCert::try_from(&leaf_der).unwrap();
+        let anchor = webpki::anchor_from_trusted_cert(&ca_der).unwrap();
+        leaf.verify_for_usage(
+            webpki::ALL_VERIFICATION_ALGS,
+            &[anchor],
+            &[],
+            tokio_rustls::rustls::pki_types::UnixTime::now(),
+            webpki::KeyUsage::server_auth(),
+            None,
+            None,
+        )
+        .expect("1024-bit CA chain must verify under the extended algorithm list");
+    }
+
+    #[test]
+    fn fixture_1024_ca_chain_verifies_under_rustls_provider_algs() {
+        // Same chain, but with the algorithm list rustls's ring provider
+        // actually hands to webpki (the path reqwest uses).
+        let ca_der = cert_der_from_pem(&std::fs::read(fixture_path("ca.pem")).unwrap());
+        let leaf_der = cert_der_from_pem(&std::fs::read(fixture_path("leaf.pem")).unwrap());
+        let leaf = webpki::EndEntityCert::try_from(&leaf_der).unwrap();
+        let anchor = webpki::anchor_from_trusted_cert(&ca_der).unwrap();
+        let algs = tokio_rustls::rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms;
+        leaf.verify_for_usage(
+            algs.all,
+            &[anchor],
+            &[],
+            tokio_rustls::rustls::pki_types::UnixTime::now(),
+            webpki::KeyUsage::server_auth(),
+            None,
+            None,
+        )
+        .expect("1024-bit CA chain must verify under the rustls provider algorithm list");
+    }
+
+
 }
 
 #[cfg(test)]

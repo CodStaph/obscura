@@ -1160,13 +1160,14 @@ pub(crate) fn emit_same_document_navigation(
     session_id: &Option<String>,
     frame_id: &str,
     url: &str,
+    navigation_type: &str,
 ) {
     ctx.pending_events.push(CdpEvent {
         method: "Page.navigatedWithinDocument".into(),
         params: json!({
             "frameId": frame_id,
             "url": url,
-            "navigationType": "historyApi",
+            "navigationType": navigation_type,
         }),
         session_id: session_id.clone(),
     });
@@ -1371,6 +1372,53 @@ async fn do_navigate(
         return Err(
             "Page.navigate to file:// is disabled. Restart with `obscura serve --allow-file-access` to enable.".to_string()
         );
+    }
+
+    // Chrome treats a `Page.navigate` whose target differs from the current
+    // document only by its fragment as a same-document navigation: no new
+    // loader, no frameNavigated/loadEventFired, just the URL update, a
+    // same-document history entry, and Page.navigatedWithinDocument with
+    // navigationType "inPage". Loading a fresh document here would reset
+    // SPA state and break hash-router driven tooling.
+    let in_page_target = ctx
+        .get_session_page(session_id)
+        .and_then(|page| {
+            let current = page.url_string();
+            if current.is_empty() { return None; }
+            let strip = |u: &str| u.split('#').next().unwrap_or(u).to_string();
+            let target = url.trim();
+            if target.is_empty() || target == current || strip(target) != strip(&current) {
+                return None;
+            }
+            Some(target.to_string())
+        });
+    if let Some(target) = in_page_target {
+        let page = ctx.get_session_page_mut(session_id).ok_or("No page for session")?;
+        // Route through the same JS bridge the Location setters use so the
+        // realm's history stack, `__virtualUrl` and the queued hashchange
+        // task all agree, then adopt it (page.url + the same-document
+        // history entry).
+        let _ = page.evaluate(&format!(
+            "globalThis.__obscuraNavigateToFragment({}, false)",
+            serde_json::to_string(&target).unwrap_or_else(|_| "\"\"".to_string())
+        ));
+        if !page.sync_virtual_url() {
+            page.url = Some(url::Url::parse(&target).unwrap_or_else(|_| {
+                url::Url::parse("about:blank").unwrap()
+            }));
+        }
+        let frame_id = page.frame_id.clone();
+        let page_id = page.id.clone();
+        let loader_id = ctx
+            .current_loader_ids
+            .get(&page_id)
+            .cloned()
+            .unwrap_or_else(|| format!("loader-blank-{}", page_id));
+        emit_same_document_navigation(ctx, session_id, &frame_id, &target, "inPage");
+        return Ok(json!({
+            "frameId": frame_id,
+            "loaderId": loader_id,
+        }));
     }
 
     let preload_page = ctx.get_session_page(session_id).ok_or("No page for session")?.id.clone();
@@ -1783,7 +1831,7 @@ pub async fn handle(
                 let page = ctx.get_session_page_mut(session_id).ok_or("No page for session")?;
                 page.sync_history_updates().then(|| (page.frame_id.clone(), page.url_string()))
             };
-            if let Some((frame, url)) = changed { emit_same_document_navigation(ctx, session_id, &frame, &url); }
+            if let Some((frame, url)) = changed { emit_same_document_navigation(ctx, session_id, &frame, &url, "historyApi"); }
             let page = ctx
                 .get_session_page(session_id)
                 .ok_or("No page for session")?;
@@ -1820,7 +1868,7 @@ pub async fn handle(
             if same_document {
                 let page = ctx.get_session_page(session_id).ok_or("No page for session")?;
                 let (frame, url) = (page.frame_id.clone(), page.url_string());
-                emit_same_document_navigation(ctx, session_id, &frame, &url);
+                emit_same_document_navigation(ctx, session_id, &frame, &url, "historyApi");
                 return Ok(json!({}));
             }
             // Snapshot history and the current cursor BEFORE moving it, so a
@@ -2411,6 +2459,44 @@ mod tests {
         assert_eq!(page.evaluate("[globalThis.marker, history.state, globalThis.pops]"), json!([42, {"n":1}, [{"n":1}]]));
         assert!(ctx.pending_events.iter().any(|e| e.method == "Page.navigatedWithinDocument"));
         assert!(!ctx.pending_events.iter().any(|e| e.method == "Page.frameNavigated" || e.method == "Runtime.executionContextsCleared"));
+    }
+
+    // Chrome: a `Page.navigate` whose target differs from the current document
+    // only by its fragment is a same-document navigation — no new loader, no
+    // frameNavigated/loadEventFired, just the URL update, a history entry,
+    // and Page.navigatedWithinDocument with navigationType "inPage".
+    #[tokio::test(flavor = "current_thread")]
+    async fn navigate_to_a_fragment_is_a_same_document_navigation() {
+        let mut ctx = CdpContext::new();
+        let page_id = ctx.create_page();
+        let session = Some(format!("{page_id}-session"));
+        ctx.sessions.insert(session.clone().unwrap(), page_id);
+        handle("enable", &json!({}), &mut ctx, &session).await.unwrap();
+        handle("navigate", &json!({"url":"data:text/html,<title>spa</title>"}),
+            &mut ctx, &session).await.unwrap();
+        let first_loader = handle("navigate", &json!({"url":"data:text/html,<title>spa</title>"}),
+            &mut ctx, &session).await.unwrap()["loaderId"].clone();
+        ctx.pending_events.clear();
+        let page = ctx.get_session_page_mut(&session).unwrap();
+        page.evaluate("(() => { globalThis.marker = 'alive'; })()");
+        let response = handle("navigate", &json!({"url":"data:text/html,<title>spa</title>#frag"}),
+            &mut ctx, &session).await.unwrap();
+        // The response reuses the current loader — no new document was loaded.
+        assert_eq!(response["loaderId"], first_loader);
+        assert_eq!(response["frameId"], json!(ctx.get_session_page(&session).unwrap().frame_id));
+        let page = ctx.get_session_page_mut(&session).unwrap();
+        // The document survived: no reload, marker intact, URL updated.
+        assert_eq!(page.evaluate("[globalThis.marker, location.href]"),
+            json!(["alive", "data:text/html,<title>spa</title>#frag"]));
+        assert_eq!(page.url_string(), "data:text/html,<title>spa</title>#frag");
+        // Chrome emits navigatedWithinDocument with navigationType "inPage" and
+        // no frameNavigated/loadEventFired for a fragment navigation.
+        assert!(ctx.pending_events.iter().any(|e| e.method == "Page.navigatedWithinDocument"
+            && e.params["navigationType"] == "inPage"
+            && e.params["url"] == "data:text/html,<title>spa</title>#frag"));
+        assert!(!ctx.pending_events.iter().any(|e| {
+            matches!(e.method.as_str(), "Page.frameNavigated" | "Page.loadEventFired")
+        }));
     }
 
     // #920: a history navigation that fails to load must not move the recorded

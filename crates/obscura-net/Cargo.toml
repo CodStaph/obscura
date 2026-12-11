@@ -8,6 +8,9 @@ repository.workspace = true
 [features]
 default = []
 stealth = ["wreq", "wreq-util", "futures-util"]
+# WebSocket transport (websocket.rs) is WIP and not yet compile-clean against
+# the pinned tungstenite; keep it out of default builds until it is.
+websocket = ["tokio-tungstenite", "futures-core", "http"]
 
 [dependencies]
 obscura-ssrf = { workspace = true }
@@ -23,6 +26,25 @@ thiserror = { workspace = true }
 async-trait = "0.1"
 encoding_rs = "0.8"
 tempfile = "3"
+base64 = { workspace = true }
+# Chain diagnosis (tls_diag.rs): a handshake with an accept-any verifier to read
+# the certificates a server sends after the real one was rejected. Pinned to the
+# ring provider so the process keeps a single rustls CryptoProvider (reqwest's
+# rustls also uses ring; aws-lc-rs would make provider selection ambiguous).
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+# WebSocket transport for page JS: tungstenite's RFC 6455 state machine
+# (framing, masking, fragmentation, close codes) over tokio. Default
+# features carry the handshake only; TLS for `wss://` is our own rustls
+# layer, so no tungstenite TLS feature is enabled.
+tokio-tungstenite = { workspace = true, optional = true }
+# Stream trait for polling tungstenite's inbound frames.
+futures-core = { version = "0.3", optional = true }
+# Handshake request construction (tungstenite's Request is http::Request).
+http = { version = "1", optional = true }
+# The bundled root list, to tell "this issuer is not trusted" apart from
+# "this issuer is trusted but the DER differs". Same crate version reqwest's
+# rustls-tls pulls, so no extra build.
+webpki-roots = "0.26"
 psl = "2"
 futures-util = { version = "0.3", optional = true }
 # wreq and wreq-util are pre-release crates whose API changes between rc builds
@@ -40,7 +62,9 @@ socket2 = "0.6"
 # rustls also uses ring; adding aws-lc-rs would make provider auto-selection
 # panic).
 rcgen = "0.13"
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+# The vendored rustls-webpki (patched to accept RSA-1024 chains) for the
+# fixture chain verification tests.
+webpki = { path = "../../vendor/rustls-webpki", package = "rustls-webpki" }
 
 # `prefix-symbols` renames BoringSSL exports to avoid clashes with system OpenSSL,
 # but the renaming is only correct on Linux and Android (per wreq's README).

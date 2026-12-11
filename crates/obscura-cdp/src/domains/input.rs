@@ -467,7 +467,7 @@ async fn handle_with_hit_source(
                 // Same-document routing still needs a frame notification.
                 if !page.has_pending_navigation() && page.sync_virtual_url() {
                     let (frame_id, url) = (page.frame_id.clone(), page.url_string());
-                    crate::domains::page::emit_same_document_navigation(ctx, session_id, &frame_id, &url);
+                    crate::domains::page::emit_same_document_navigation(ctx, session_id, &frame_id, &url, "historyApi");
                 }
             }
 

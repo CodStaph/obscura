@@ -26,7 +26,7 @@ const REQUESTED: u8 = 3;
 
 /// A page's watchdogs share an identity across runtime replacement. Connection
 /// threads own their pages, so equal page names on other connections cannot match.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct ExecutionScope {
     owner: std::thread::ThreadId,
     page: Arc<str>,

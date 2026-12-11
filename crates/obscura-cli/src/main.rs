@@ -209,6 +209,46 @@ enum Command {
         screenshot: Option<std::path::PathBuf>,
     },
 
+    /// Batch read/write of Vue (2) component values through __vue__.
+    /// Reads are `SELECTOR.PROP` (repeatable); writes are
+    /// `SELECTOR.PROP=JSON_VALUE` (repeatable). One navigation, one JS
+    /// pass: every read/write lands in a single JSON result.
+    Components {
+        url: String,
+
+        #[arg(long)]
+        read: Vec<String>,
+
+        #[arg(long)]
+        write: Vec<String>,
+
+        /// Events emitted after each write (default `input,change`, the
+        /// events v-model listens to).
+        #[arg(long)]
+        emit: Option<String>,
+
+        /// Maximum adaptive post-load settle time in seconds. When supplied
+        /// explicitly this is a fixed delay; the default is the 5-second
+        /// quiescent cap.
+        #[arg(long)]
+        wait: Option<u64>,
+
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
+        timeout: u64,
+
+        #[arg(long)]
+        user_agent: Option<String>,
+
+        #[arg(long, short)]
+        quiet: bool,
+
+        #[arg(long)]
+        proxy: Option<String>,
+
+        #[arg(long)]
+        storage_dir: Option<std::path::PathBuf>,
+    },
+
     Scrape {
         urls: Vec<String>,
 
@@ -444,16 +484,37 @@ fn operator_network_error(error: impl std::fmt::Display) -> String {
     }
 }
 
+/// The host's system timezone as an IANA name, read from the /etc/localtime
+/// symlink. None when it cannot be determined; the caller then leaves TZ
+/// untouched. On Windows ICU reads the registry zone directly and ignores
+/// TZ, so there is nothing to derive.
+fn system_timezone() -> Option<String> {
+    if cfg!(windows) {
+        return None;
+    }
+    let localtime = std::fs::read_link("/etc/localtime").ok()?;
+    let text = localtime.to_str()?;
+    let zone = text
+        .strip_prefix("/usr/share/zoneinfo/")
+        .or_else(|| text.strip_prefix("/usr/lib/zoneinfo/"))
+        .or_else(|| text.strip_prefix("/etc/zoneinfo/"))?;
+    if zone.is_empty() || zone.contains("..") {
+        return None;
+    }
+    Some(zone.to_owned())
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn run_cli() -> anyhow::Result<()> {
     let args = Args::parse();
 
-    // Pin the process timezone before V8/ICU reads it. V8 sources the zone for
-    // both Date (getTimezoneOffset, toString) and Intl.DateTimeFormat from TZ; left
-    // unset it defaults to UTC for Date while the page layer advertised a different
-    // zone, a cross-surface mismatch fingerprinting scripts flag. Default to
-    // Europe/Berlin; set OBSCURA_TIMEZONE to match the exit IP's region. An existing
-    // TZ from the host is respected.
+    // Pin the process timezone before V8/ICU reads it so native Date and
+    // Intl.DateTimeFormat report the same zone. OBSCURA_TIMEZONE is an explicit
+    // override, e.g. to match the exit IP's region. Otherwise the system zone is
+    // authoritative: on Windows ICU reads the registry zone directly and ignores
+    // TZ, so nothing is set; on Unix, when TZ is unset, derive the zone from
+    // /etc/localtime so V8's Date does not fall back to UTC while Intl
+    // advertises the system zone.
     // SAFETY: runs before any V8 isolate or worker thread starts, so the env is
     // effectively single threaded here.
     if let Some(tz) = std::env::var("OBSCURA_TIMEZONE")
@@ -463,9 +524,13 @@ async fn run_cli() -> anyhow::Result<()> {
         unsafe {
             std::env::set_var("TZ", tz);
         }
-    } else if std::env::var_os("TZ").is_none() {
-        unsafe {
-            std::env::set_var("TZ", "Europe/Berlin");
+    } else if !cfg!(windows)
+        && std::env::var_os("TZ").is_none()
+    {
+        if let Some(zone) = system_timezone() {
+            unsafe {
+                std::env::set_var("TZ", &zone);
+            }
         }
     }
 
@@ -684,6 +749,39 @@ async fn run_cli() -> anyhow::Result<()> {
                 )
                 .await?;
             }
+        }
+        Some(Command::Components {
+            url,
+            read,
+            write,
+            emit,
+            wait,
+            timeout,
+            user_agent,
+            quiet,
+            proxy,
+            storage_dir,
+        }) => {
+            if read.is_empty() && write.is_empty() {
+                anyhow::bail!(
+                    "components needs at least one --read SELECTOR.PROP or --write SELECTOR.PROP=VALUE"
+                );
+            }
+            run_components(
+                &url,
+                read,
+                write,
+                emit.as_deref(),
+                wait.unwrap_or(5),
+                timeout,
+                user_agent,
+                quiet,
+                proxy.or(global_proxy),
+                storage_dir,
+                args.allow_private_network,
+                obey_robots,
+            )
+            .await?;
         }
         Some(Command::Scrape {
             urls,
@@ -2100,6 +2198,232 @@ fn extract_readable_text(dom: &obscura_dom::DomTree, node_id: obscura_dom::NodeI
     result
 }
 
+/// One `SELECTOR.PROP` read or `SELECTOR.PROP=JSON` write spec.
+#[derive(Debug)]
+enum ComponentSpec {
+    /// Full `SELECTOR.PROP...` path; the selector/prop boundary is resolved
+    /// in-page (a path like `.el-table.data.length` is ambiguous).
+    Read { path: String },
+    Write { path: String, value: serde_json::Value },
+}
+
+impl ComponentSpec {
+    /// Split `SELECTOR.PROP` (or `SELECTOR.PROP=JSON_VALUE`) at the `=`.
+    /// The selector/prop boundary stays intact for in-page resolution.
+    /// Rejects paths with no usable boundary (a bare `.el-select` class or
+    /// a trailing dot).
+    fn parse(raw: &str, is_write: bool) -> Option<ComponentSpec> {
+        let (path, json_value) = if is_write {
+            match raw.split_once('=') {
+                Some((path, value)) => (path, Some(value.to_string())),
+                // A bare `--write SEL.PROP` (no =value) writes null.
+                None => (raw, None),
+            }
+        } else {
+            (raw, None)
+        };
+        let dot = path.rfind('.')?;
+        if dot == 0 || dot + 1 >= path.len() {
+            return None;
+        }
+        let value = match json_value {
+            Some(v) => serde_json::from_str(&v).unwrap_or(serde_json::Value::Null),
+            None => serde_json::Value::Null,
+        };
+        if is_write {
+            Some(ComponentSpec::Write { path: path.to_string(), value })
+        } else {
+            Some(ComponentSpec::Read { path: path.to_string() })
+        }
+    }
+}
+
+/// Batch read/write of Vue component values through `__vue__`.
+///
+/// Reads are `SELECTOR.PROP` (e.g. `.el-date-editor.value`); writes are
+/// `SELECTOR.PROP=JSON_VALUE` (e.g. `.el-select.value=42`,
+/// `.el-date-editor.value="2026-12-10"`). All specs run in ONE JS pass so
+/// the page's layout pipeline is touched once, not once per operation.
+async fn run_components(
+    url: &str,
+    reads: Vec<String>,
+    writes: Vec<String>,
+    emit: Option<&str>,
+    wait_secs: u64,
+    timeout_secs: u64,
+    user_agent: Option<String>,
+    quiet: bool,
+    proxy: Option<String>,
+    storage_dir: Option<std::path::PathBuf>,
+    allow_private_network: bool,
+    obey_robots: bool,
+) -> anyhow::Result<()> {
+    let mut read_specs = Vec::new();
+    for raw in &reads {
+        read_specs.push(
+            ComponentSpec::parse(raw, false).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "--read expects SELECTOR.PROP, got '{raw}' \
+                     (e.g. .el-date-editor.value)"
+                )
+            })?,
+        );
+    }
+    let mut write_specs = Vec::new();
+    for raw in &writes {
+        write_specs.push(
+            ComponentSpec::parse(raw, true).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "--write expects SELECTOR.PROP=VALUE, got '{raw}' \
+                     (e.g. .el-select.value=42)"
+                )
+            })?,
+        );
+    }
+
+    let mut context = BrowserContext::with_storage_and_network(
+        "components".to_string(),
+        proxy,
+        false,
+        user_agent.clone(),
+        storage_dir.clone(),
+        allow_private_network,
+    );
+    context.obey_robots = obey_robots;
+    context.set_allow_file_access(true);
+    let context = Arc::new(context);
+    let mut page = Page::new("components-page".to_string(), context.clone());
+    configure_fetch_navigation_timeout(&mut page, timeout_secs);
+
+    if !quiet {
+        eprintln!("Fetching {url}...");
+    }
+    let _ = timeout(
+        Duration::from_secs(timeout_secs),
+        page.navigate_with_wait(
+            url,
+            obscura_browser::lifecycle::WaitUntil::from_str("load"),
+        ),
+    )
+    .await?;
+    settle_page(&mut page, wait_secs, false).await;
+
+    // Build ONE script: reads first (pure property reads, no layout cost),
+    // then writes (assignment + $emit). Serialized specs ride in as JSON so
+    // no escaping pitfalls.
+    let reads_json = serde_json::to_string(
+        &read_specs
+            .iter()
+            .filter_map(|s| match s {
+                ComponentSpec::Read { path } => Some(serde_json::json!([path])),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let writes_json = serde_json::to_string(
+        &write_specs
+            .iter()
+            .filter_map(|s| match s {
+                ComponentSpec::Write { path, value } => {
+                    Some(serde_json::json!([path, value]))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let emits: Vec<&str> = emit
+        .map(|s| s.split(',').map(str::trim).collect())
+        .unwrap_or_else(|| vec!["input", "change"])
+        .into_iter()
+        .collect();
+    let emits_json = serde_json::to_string(&emits).unwrap();
+
+    let script = format!(
+        r#"(function(){{
+var out = {{reads: {{}}, writes: [], errors: []}};
+var READS = {reads_json};
+var WRITES = {writes_json};
+var EMITS = {emits_json};
+// A path like ".el-table.data.length" is ambiguous: the selector could be
+// ".el-table" with prop "data.length", or ".el-table.data" with prop
+// "length". Try progressively shorter selectors (longest first) and take
+// the first that resolves to a Vue instance.
+function vmOf(path){{
+  var parts = path.split(".");
+  for (var n = 1; n < parts.length; n++){{
+    var sel = parts.slice(0, n).join(".");
+    var el = document.querySelector(sel);
+    if (el && el.__vue__) return {{vm: el.__vue__, prop: parts.slice(n).join(".")}};
+    if (el && el.__vueParentComponent) return {{vm3: el.__vueParentComponent, prop: parts.slice(n).join(".")}};
+  }}
+  var el = document.querySelector(path);
+  if (el && el.__vue__) return {{vm: el.__vue__, prop: ""}};
+  if (el && el.__vueParentComponent) return {{vm3: el.__vueParentComponent, prop: ""}};
+  return {{error: "element not found"}};
+}}
+function get(obj, path){{
+  var parts = path.split(".");
+  var cur = obj;
+  for (var i = 0; i < parts.length; i++){{
+    if (cur == null) return undefined;
+    cur = cur[parts[i]];
+  }}
+  return cur;
+}}
+function set(obj, path, value){{
+  var parts = path.split(".");
+  var cur = obj;
+  for (var i = 0; i < parts.length - 1; i++){{
+    if (typeof cur[parts[i]] !== "object" || cur[parts[i]] == null) cur[parts[i]] = {{}};
+    cur = cur[parts[i]];
+  }}
+  cur[parts[parts.length - 1]] = value;
+}}
+for (var i = 0; i < READS.length; i++){{
+  var path = READS[i][0];
+  var r = vmOf(path);
+  if (r.error){{ out.errors.push({{selector: path, error: r.error}}); continue; }}
+  try {{
+    var v = get(r.vm, r.prop);
+    out.reads[path] = (v === undefined ? "undefined" : JSON.stringify(v));
+  }} catch (e){{ out.errors.push({{selector: path, error: e.message}}); }}
+}}
+for (var i = 0; i < WRITES.length; i++){{
+  var path = WRITES[i][0], val = WRITES[i][1];
+  var r = vmOf(path);
+  if (r.error){{ out.errors.push({{selector: path, error: r.error}}); continue; }}
+  try {{
+    set(r.vm, r.prop, val);
+    for (var e = 0; e < EMITS.length; e++){{
+      try {{ r.vm.$emit(EMITS[e], get(r.vm, r.prop)); }} catch (e2){{}}
+    }}
+    out.writes.push({{selector: path, ok: true,
+      after: (get(r.vm, r.prop) === undefined ? "undefined"
+              : JSON.stringify(get(r.vm, r.prop)))}});
+  }} catch (e){{ out.errors.push({{selector: path, error: e.message}}); }}
+}}
+return JSON.stringify(out);
+}})()"#
+    );
+
+    let result = page.evaluate_script(&script);
+    match result {
+        Ok(value) => {
+            let text = value.as_str().unwrap_or_default().to_string();
+            println!("{text}");
+        }
+        Err(error) => {
+            eprintln!("components eval failed: {error}");
+            std::process::exit(1);
+        }
+    }
+
+    context.save_storage();
+    Ok(())
+}
+
 async fn run_parallel_scrape(
     urls: Vec<String>,
     eval: Option<String>,
@@ -2507,10 +2831,77 @@ mod tests {
         extract_readable_text, fetch_original_bytes, is_quiet_command, link_kind_from_rel,
         merge_proxy, merge_storage_dir, merge_user_agent, normalize_v8_flags, read_urls_from_file,
         redact_proxy_url, resolve_asset_url, select_log_filter, write_or_print,
-        write_or_print_bytes, Args, Command, DumpFormat, DEFAULT_V8_FLAGS,
+        write_or_print_bytes, Args, Command, ComponentSpec, DumpFormat, DEFAULT_V8_FLAGS,
     };
     use clap::Parser;
     use obscura_dom::parse_html;
+
+    // `components` spec parsing: reads are `SELECTOR.PROP`, writes are
+    // `SELECTOR.PROP=JSON_VALUE`. The selector/prop boundary is deliberately
+    // NOT resolved here (a path like `.el-table.data.length` is ambiguous);
+    // it is resolved in-page against the live DOM.
+    #[test]
+    fn component_spec_read_keeps_full_path() {
+        let spec = ComponentSpec::parse(".el-date-editor.value", false)
+            .expect("read spec parses");
+        match spec {
+            ComponentSpec::Read { path } => assert_eq!(path, ".el-date-editor.value"),
+            _ => panic!("expected a read spec"),
+        }
+    }
+
+    #[test]
+    fn component_spec_read_nested_prop_keeps_full_path() {
+        let spec = ComponentSpec::parse(".el-table.data.length", false)
+            .expect("nested-prop read spec parses");
+        match spec {
+            ComponentSpec::Read { path } => assert_eq!(path, ".el-table.data.length"),
+            _ => panic!("expected a read spec"),
+        }
+    }
+
+    #[test]
+    fn component_spec_write_splits_value_as_json() {
+        let spec = ComponentSpec::parse(".el-select.value=42", true)
+            .expect("write spec parses");
+        match spec {
+            ComponentSpec::Write { path, value } => {
+                assert_eq!(path, ".el-select.value");
+                assert_eq!(value, serde_json::json!(42));
+            }
+            _ => panic!("expected a write spec"),
+        }
+    }
+
+    #[test]
+    fn component_spec_write_array_value_parses() {
+        let spec =
+            ComponentSpec::parse(".el-cascader.value=[\"root0\",\"root0-0\"]", true)
+                .expect("array write spec parses");
+        match spec {
+            ComponentSpec::Write { value, .. } => {
+                assert_eq!(value, serde_json::json!(["root0", "root0-0"]));
+            }
+            _ => panic!("expected a write spec"),
+        }
+    }
+
+    #[test]
+    fn component_spec_bare_write_defaults_to_null() {
+        let spec = ComponentSpec::parse(".el-select.value", true)
+            .expect("bare write spec parses");
+        match spec {
+            ComponentSpec::Write { value, .. } => assert_eq!(value, serde_json::Value::Null),
+            _ => panic!("expected a write spec"),
+        }
+    }
+
+    #[test]
+    fn component_spec_rejects_missing_dot() {
+        assert!(ComponentSpec::parse(".el-select", false).is_none());
+        assert!(ComponentSpec::parse(".el-select", true).is_none());
+        assert!(ComponentSpec::parse(".el-select.", false).is_none());
+    }
 
     // Issue #117 — `--dump original` short-circuits the browser stack and
     // streams the raw response body verbatim, including for binary payloads.

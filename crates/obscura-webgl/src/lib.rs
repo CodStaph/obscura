@@ -26,4 +26,5 @@ pub mod protocol;
 #[cfg(target_os = "linux")]
 pub use process::render;
 #[cfg(target_os = "linux")]
-pub use process::{BatchResult, CommandError, Session, WebGlAttributes};
+pub use process::{BatchResult, CommandError, Session};
+pub use protocol::WebGlAttributes;

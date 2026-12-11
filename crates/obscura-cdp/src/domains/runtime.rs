@@ -215,7 +215,7 @@ async fn emit_post_eval_nav(
         )
     };
     if matches!(navigation, Ok(PendingNavigationOutcome::SameDocument)) {
-        super::page::emit_same_document_navigation(ctx, session_id, &frame_id, &page_url);
+        super::page::emit_same_document_navigation(ctx, session_id, &frame_id, &page_url, "historyApi");
         return Ok(());
     }
     let loader_id = format!("loader-{}", uuid::Uuid::new_v4());

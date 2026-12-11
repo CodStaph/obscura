@@ -19,12 +19,7 @@ pub struct BatchResult {
     pub errors: Vec<CommandError>,
 }
 
-#[derive(Clone, Copy)]
-pub struct WebGlAttributes {
-    pub alpha: bool,
-    pub depth: bool,
-    pub stencil: bool,
-}
+use crate::protocol::WebGlAttributes;
 
 /// One sandboxed context, retained until dropped or a transport failure occurs.
 pub struct Session {

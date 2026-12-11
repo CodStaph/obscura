@@ -19080,6 +19080,68 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn navigation_api_navigate_to_a_fragment_keeps_the_same_document() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt
+            .evaluate(
+                r#"
+                (() => {
+                    globalThis.__entryEvents = [];
+                    navigation.addEventListener('currententrychange', (e) =>
+                        __entryEvents.push(e.from.url + ' -> ' + navigation.currentEntry.url));
+                    globalThis.__hashEvents = [];
+                    addEventListener('hashchange', (e) => __hashEvents.push(e.newURL));
+                    navigation.navigate('#/route', {state: {route: 'route'}});
+                    return [
+                        navigation.currentEntry.url,
+                        navigation.currentEntry.getState().route,
+                        typeof navigation.navigate,
+                    ];
+                })()
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!([
+                "http://example.com/test#/route",
+                "route",
+                "function",
+            ])
+        );
+        // A fragment-only navigate must not load a new document.
+        assert_eq!(rt.take_pending_navigation(), None);
+        rt.run_event_loop_bounded(100).await.unwrap();
+        assert_eq!(
+            rt.evaluate("[__entryEvents, __hashEvents, history.length]").unwrap(),
+            serde_json::json!([["http://example.com/test -> http://example.com/test#/route"],
+                ["http://example.com/test#/route"], 2])
+        );
+    }
+
+    #[test]
+    fn navigation_api_navigate_to_a_new_document_loads_it() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt
+            .evaluate(
+                r#"
+                (() => {
+                    navigation.navigate('/other', {state: {route: 'other'}});
+                    return navigation.currentEntry.url;
+                })()
+                "#,
+            )
+            .unwrap();
+        // Chrome loads the target document through the normal navigation
+        // pipeline (unlike pushState, which only rewrites the URL).
+        assert_eq!(result, serde_json::json!("http://example.com/other"));
+        assert_eq!(
+            rt.take_pending_navigation(),
+            Some(("http://example.com/other".into(), "GET".into(), String::new()))
+        );
+    }
+
     #[test]
     fn stylesheet_cssom_exposes_trace_instrumentation_interfaces() {
         let mut rt = setup_runtime("<html><body></body></html>");

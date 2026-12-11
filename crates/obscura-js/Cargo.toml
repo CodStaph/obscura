@@ -19,12 +19,12 @@ render = ["dep:obscura-render", "obscura-render/paint"]
 native-webgl = ["render", "dep:obscura-webgl"]
 
 [build-dependencies]
-deno_core = "0.412"
+deno_core = "0.414"
 
 [dependencies]
 obscura-dom = { workspace = true }
 obscura-net = { workspace = true }
-deno_core = "0.412"
+deno_core = "0.414"
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
