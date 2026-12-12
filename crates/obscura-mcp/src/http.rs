@@ -336,7 +336,12 @@ pub async fn run_with_slim(host: String, port: u16, proxy: Option<String>, user_
                     Err(error) => Err(error),
                 };
                 match pump_result {
-                    Ok(reached_idle) => runtime_pump_armed = !reached_idle,
+                    Ok(reached_idle) => {
+                        runtime_pump_armed = !reached_idle;
+                        // Same marker update as the stdio push path; the
+                        // agent discovers it through browser_event_marker.
+                        state.drain_active_console();
+                    }
                     Err(error) => {
                         runtime_pump_armed = false;
                         tracing::warn!("MCP page task failed: {error}");
@@ -531,6 +536,9 @@ async fn process_one(msg: &Value, state: &mut BrowserState) -> Option<Value> {
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
     let params = msg.get("params").unwrap_or(&Value::Null);
     let resp = dispatch(method, id, params, state).await;
+    // HTTP has no per-connection push channel (the SSE endpoint only keeps
+    // alive), so this drain updates the per-tab markers the agent polls.
+    state.drain_active_console();
     Some(serde_json::to_value(resp).unwrap())
 }
 

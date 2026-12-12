@@ -6,6 +6,7 @@
 pub mod http;
 
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -67,6 +68,24 @@ struct ElementRef {
     allocation_generation: u64,
 }
 
+/// One observed console message, tagged with the tab it came from and a
+/// monotonic sequence number agents use as a poll marker.
+struct ObservedEvent {
+    seq: u64,
+    tab_id: String,
+    url: String,
+    text: String,
+}
+
+/// Per-tab observation log. `read_cursor` is the highest seq already handed
+/// to a reader, so `browser_read_events` without `since` returns only what a
+/// previous read has not consumed.
+#[derive(Default)]
+struct TabEventLog {
+    entries: VecDeque<ObservedEvent>,
+    read_cursor: u64,
+}
+
 pub struct BrowserState {
     /// Open tabs keyed by tab_id (e.g. "tab-1"). BTreeMap so list ordering
     /// is stable across calls (agents reason about "tab #2" deterministically).
@@ -79,7 +98,14 @@ pub struct BrowserState {
     user_agent: Option<String>,
     slim_tools: bool,
     operator_network_hints: bool,
-    console_messages: Vec<String>,
+    /// Console messages observed on each tab, keyed by tab id. Agents poll
+    /// `browser_event_marker` and read via `browser_read_events`; the stdio
+    /// transport additionally pushes a `notifications/obscura/events`
+    /// notification after every page-task turn.
+    events_by_tab: HashMap<String, TabEventLog>,
+    /// Monotonic sequence source for ObservedEvent::seq (session-wide, so
+    /// markers stay comparable across tabs).
+    event_seq: u64,
     /// Element-ref table from the last `browser_snapshot` on the ACTIVE
     /// tab. Agents click / fill / type by `ref` (e.g. `"e3"`) instead of
     /// guessing a CSS selector. Refs are stable within a snapshot; the
@@ -111,7 +137,8 @@ impl BrowserState {
             user_agent,
             slim_tools: false,
             operator_network_hints: false,
-            console_messages: Vec::new(),
+            events_by_tab: HashMap::new(),
+            event_seq: 0,
             interactive_refs: HashMap::new(),
             ref_generation: 0,
         }
@@ -158,7 +185,82 @@ impl BrowserState {
         if let Some(page) = self.tabs.get_mut(tab_id) {
             page.suspend_js();
         }
+        // The log names elements and pages that no longer exist.
+        self.events_by_tab.remove(tab_id);
         self.tabs.remove(tab_id).is_some()
+    }
+
+    /// Append console messages observed on one tab. Sequence numbers are
+    /// monotonic across the whole session so agents can compare markers
+    /// between tabs. Returns how many entries were added.
+    fn record_console_events(&mut self, tab_id: &str, url: &str, messages: Vec<String>) -> usize {
+        if messages.is_empty() {
+            return 0;
+        }
+        let log = self.events_by_tab.entry(tab_id.to_string()).or_default();
+        let mut added = 0;
+        for text in messages {
+            self.event_seq += 1;
+            let entry = ObservedEvent {
+                seq: self.event_seq,
+                tab_id: tab_id.to_string(),
+                url: url.to_string(),
+                text,
+            };
+            if log.entries.len() >= 1_024 {
+                // Same cap as the runtime's own console queue: an agent that
+                // never polls must not grow this without bound.
+                log.entries.pop_front();
+            }
+            log.entries.push_back(entry);
+            added += 1;
+        }
+        added
+    }
+
+    /// Drain the ACTIVE tab's pending console messages into its log. Returns
+    /// (tab_id, url, added). Inactive tabs keep their queues until activated;
+    /// their markers therefore lag until the next tool call touches them.
+    fn drain_active_console(&mut self) -> Option<(String, String, usize)> {
+        let id = self.active_tab.clone()?;
+        let page = self.tabs.get_mut(&id)?;
+        let url = page.url_string();
+        let messages = page.take_pending_console_messages();
+        let added = self.record_console_events(&id, &url, messages);
+        Some((id, url, added))
+    }
+
+    /// Drain the active page and build the push notification for the batch.
+    /// Called after every dispatch and every pump turn so stdio clients learn
+    /// about new observation messages without polling.
+    fn drain_observation_notifications(&mut self) -> Vec<String> {
+        let (tab_id, url, added) = match self.drain_active_console() {
+            Some(batch) if batch.2 > 0 => batch,
+            _ => return Vec::new(),
+        };
+        vec![Self::event_notification(
+            &tab_id,
+            &url,
+            added,
+            self.tab_marker(&tab_id),
+        )]
+    }
+
+    fn event_notification(tab_id: &str, url: &str, added: usize, marker: u64) -> String {
+        serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/obscura/events",
+            "params": { "tabId": tab_id, "url": url, "added": added, "marker": marker },
+        }))
+        .unwrap_or_default()
+    }
+
+    /// Highest recorded seq for a tab (0 when it has no events yet).
+    fn tab_marker(&self, tab_id: &str) -> u64 {
+        self.events_by_tab
+            .get(tab_id)
+            .and_then(|log| log.entries.iter().map(|e| e.seq).max())
+            .unwrap_or(0)
     }
 
     fn has_active_page_runtime(&self) -> bool {
@@ -295,7 +397,18 @@ pub async fn run_with_slim(proxy: Option<String>, user_agent: Option<String>, st
                         Err(error) => Err(error),
                     };
                     match pump_result {
-                        Ok(reached_idle) => runtime_pump_armed = !reached_idle,
+                        Ok(reached_idle) => {
+                            runtime_pump_armed = !reached_idle;
+                            // Push observation messages the event loop just
+                            // produced (async fetches, timers, deferred logs)
+                            // so stdio clients see them without polling.
+                            for note in state.drain_observation_notifications() {
+                                let mut note = note;
+                                note.push('\n');
+                                let _ = writer.write_all(note.as_bytes()).await;
+                                let _ = writer.flush().await;
+                            }
+                        }
                         Err(error) => {
                             runtime_pump_armed = false;
                             eprintln!("MCP page task failed: {error}");
@@ -338,6 +451,14 @@ pub async fn run_with_slim(proxy: Option<String>, user_agent: Option<String>, st
         body.push('\n');
         writer.write_all(body.as_bytes()).await?;
         writer.flush().await?;
+        // Push observation messages the page produced during this tool call
+        // (a console.log inside an evaluated script, a navigation's logs).
+        for note in state.drain_observation_notifications() {
+            let mut note = note;
+            note.push('\n');
+            writer.write_all(note.as_bytes()).await?;
+            writer.flush().await?;
+        }
     }
 }
 
@@ -499,6 +620,27 @@ fn handle_tools_list(id: Value, slim: bool) -> RpcResponse {
                 "inputSchema": {
                     "type": "object",
                     "properties": {}
+                }
+            },
+            {
+                "name": "browser_event_marker",
+                "description": "Cheap observation marker for every tab: {tabId, url, marker, pending, changed}. Poll this periodically (or react to the pushed notifications/obscura/events message on stdio); when a tab's changed flag is true, read its new events with browser_read_events. marker is a monotonic count of recorded console messages, comparable across tabs.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "since": { "type": "number", "description": "Last marker value seen; each tab reports changed=true when its marker is greater" }
+                    }
+                }
+            },
+            {
+                "name": "browser_read_events",
+                "description": "Read buffered observation events (console messages) recorded after a marker value. One line per event: [seq] tabId message. Advances the tab's read cursor, so a later read without since returns only what arrived afterwards.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "tab_id": { "type": "string", "description": "Tab to read (default: active tab)" },
+                        "since": { "type": "number", "description": "Marker value to read after (default: the tab's last read position)" }
+                    }
                 }
             },
             {
@@ -805,7 +947,8 @@ fn handle_tools_list(id: Value, slim: bool) -> RpcResponse {
         tools.retain(|tool| matches!(tool["name"].as_str(),
             Some("browser_navigate" | "browser_snapshot" | "browser_click" | "browser_fill"
                 | "browser_evaluate" | "browser_wait_for" | "browser_markdown"
-                | "browser_screenshot" | "browser_close")));
+                | "browser_screenshot" | "browser_event_marker"
+                | "browser_read_events" | "browser_close")));
     }
 
     RpcResponse::ok(id, json!({ "tools": tools }))
@@ -849,6 +992,8 @@ async fn handle_tool_call(id: Value, params: &Value, state: &mut BrowserState) -
         "browser_wait_for_function" => tool_wait_for_function(args, state).await,
         "browser_network_requests" => tool_network_requests(state),
         "browser_console_messages" => tool_console_messages(state),
+        "browser_event_marker" => tool_event_marker(args, state),
+        "browser_read_events" => tool_read_events(args, state),
         "browser_close" => tool_close(state),
         // Tier 1 agent-UX additions
         "browser_markdown" => tool_markdown(args, state),
@@ -1362,17 +1507,101 @@ fn tool_network_requests(state: &mut BrowserState) -> Result<String, String> {
 }
 
 fn tool_console_messages(state: &mut BrowserState) -> Result<String, String> {
-    let messages = state.page_mut().take_pending_console_messages();
-    state.console_messages.extend(messages);
-    if state.console_messages.len() > 1_024 {
-        let overflow = state.console_messages.len() - 1_024;
-        state.console_messages.drain(..overflow);
+    // Fold anything the page queued since the last pump into the log first,
+    // so a direct tool call still sees messages logged during the previous
+    // tool call.
+    if state.active_tab.is_some() {
+        state.drain_active_console();
     }
-    if state.console_messages.is_empty() {
+    let tab_id = state.active_tab.clone().ok_or("No open tabs")?;
+    let entries: Vec<String> = state
+        .events_by_tab
+        .get(&tab_id)
+        .map(|log| {
+            log.entries
+                .iter()
+                .map(|e| e.text.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    if entries.is_empty() {
         Ok("No console messages.".to_string())
     } else {
-        Ok(state.console_messages.join("\n"))
+        Ok(entries.join("\n"))
     }
+}
+
+/// Cheap marker read: one line per tab with its monotonic event count.
+///
+/// Agents poll this on a cadence (or react to the pushed notification) and
+/// call `browser_read_events` only for tabs whose `changed` flag is true,
+/// so idle polling costs almost no tokens.
+fn tool_event_marker(args: &Value, state: &BrowserState) -> Result<String, String> {
+    let since: Option<u64> = args.get("since").and_then(Value::as_u64);
+    let tabs: Vec<Value> = state
+        .events_by_tab
+        .iter()
+        .map(|(id, log)| {
+            let marker = log
+                .entries
+                .iter()
+                .map(|e| e.seq)
+                .max()
+                .unwrap_or(0);
+            let pending = marker.saturating_sub(log.read_cursor);
+            // No `since` from the caller: "changed" means there is something
+            // unread; with `since`, it means the marker advanced past it.
+            let changed = since
+                .map(|s| marker > s)
+                .unwrap_or_else(|| pending > 0);
+            let url = log
+                .entries
+                .back()
+                .map(|e| e.url.clone())
+                .unwrap_or_default();
+            json!({
+                "tabId": id,
+                "url": url,
+                "marker": marker,
+                "pending": pending,
+                "changed": changed,
+            })
+        })
+        .collect();
+    Ok(serde_json::to_string_pretty(&json!({ "tabs": tabs }))
+        .unwrap_or_else(|_| "{\"tabs\":[]}".to_string()))
+}
+
+/// Read buffered observation events recorded after a marker value. Advances
+/// the tab's read cursor, so a follow-up read without `since` returns only
+/// what arrived afterwards.
+fn tool_read_events(args: &Value, state: &mut BrowserState) -> Result<String, String> {
+    let tab_id = match args.get("tab_id").and_then(Value::as_str) {
+        Some(id) => id.to_string(),
+        None => state.active_tab.clone().ok_or("No open tabs")?,
+    };
+    // Reading the active tab folds in whatever the page queued but the pump
+    // has not drained yet.
+    if state.active_tab.as_deref() == Some(tab_id.as_str()) {
+        state.drain_active_console();
+    }
+    let log = state.events_by_tab.entry(tab_id.clone()).or_default();
+    let from = args
+        .get("since")
+        .and_then(Value::as_u64)
+        .map(|s| s.max(log.read_cursor))
+        .unwrap_or(log.read_cursor);
+    let entries: Vec<&ObservedEvent> =
+        log.entries.iter().filter(|e| e.seq > from).collect();
+    if entries.is_empty() {
+        return Ok("No new events.".to_string());
+    }
+    log.read_cursor = entries.last().expect("non-empty").seq;
+    let lines: Vec<String> = entries
+        .iter()
+        .map(|e| format!("[{}] {} {}", e.seq, e.tab_id, e.text))
+        .collect();
+    Ok(lines.join("\n"))
 }
 
 fn tool_close(state: &mut BrowserState) -> Result<String, String> {
@@ -1382,7 +1611,7 @@ fn tool_close(state: &mut BrowserState) -> Result<String, String> {
     }
     state.tabs.clear();
     state.active_tab = None;
-    state.console_messages.clear();
+    state.events_by_tab.clear();
     state.interactive_refs.clear();
     Ok("All browser tabs closed.".to_string())
 }
@@ -3021,8 +3250,9 @@ mod tests {
         let mut names: Vec<String> = compact.result.as_ref().unwrap()["tools"].as_array().unwrap()
             .iter().map(|tool| tool["name"].as_str().unwrap().to_string()).collect();
         names.sort();
-        let mut expected = vec!["browser_click", "browser_close", "browser_evaluate", "browser_fill",
-            "browser_markdown", "browser_navigate", "browser_snapshot", "browser_wait_for"];
+        let mut expected = vec!["browser_click", "browser_close", "browser_evaluate", "browser_event_marker",
+            "browser_fill", "browser_markdown", "browser_navigate", "browser_read_events",
+            "browser_snapshot", "browser_wait_for"];
         if cfg!(feature = "render") { expected.push("browser_screenshot"); }
         expected.sort();
         assert_eq!(names, expected);
@@ -3421,6 +3651,48 @@ mod tests {
         let later = tool_console_messages(&mut state).expect("console tool should succeed");
         assert!(later.contains("mcp-console-click"), "{later}");
         assert!(later.contains("mcp-console-async"), "{later}");
+    }
+
+    #[test]
+    fn event_notification_shape() {
+        let note = BrowserState::event_notification("tab-1", "https://x/", 2, 7);
+        let v: Value = serde_json::from_str(&note).unwrap();
+        assert_eq!(v["method"], "notifications/obscura/events");
+        assert_eq!(v["params"]["tabId"], "tab-1");
+        assert_eq!(v["params"]["url"], "https://x/");
+        assert_eq!(v["params"]["added"], 2);
+        assert_eq!(v["params"]["marker"], 7);
+    }
+
+    #[test]
+    fn event_marker_and_read_are_per_tab() {
+        let mut state = BrowserState::new(None, None, false);
+        state.record_console_events("tab-1", "https://one/", vec!["a".into(), "b".into()]);
+        state.record_console_events("tab-2", "https://two/", vec!["c".into()]);
+
+        let marker = tool_event_marker(&json!({}), &state).unwrap();
+        assert!(marker.contains("\"tabId\": \"tab-1\""), "{marker}");
+        assert!(marker.contains("\"marker\": 2"), "{marker}");
+        assert!(marker.contains("\"tabId\": \"tab-2\""), "{marker}");
+        // Sequence numbers are session-wide, so the second tab's first
+        // event continues after the first tab's.
+        assert!(marker.contains("\"marker\": 3"), "{marker}");
+
+        // A read returns only what the caller asked for and advances that
+        // tab's cursor; sibling tabs are untouched.
+        let first = tool_read_events(&json!({"tab_id": "tab-1"}), &mut state).unwrap();
+        assert!(first.contains("[1] tab-1 a"), "{first}");
+        assert!(first.contains("[2] tab-1 b"), "{first}");
+        assert!(!first.contains("https://one/"), "text lines carry seq/tab/message only");
+
+        let marker = tool_event_marker(&json!({"since": 2}), &state).unwrap();
+        assert!(marker.contains("\"changed\": false"), "{marker}");
+        assert!(marker.contains("\"changed\": true"), "{marker}");
+
+        let again = tool_read_events(&json!({"tab_id": "tab-1"}), &mut state).unwrap();
+        assert_eq!(again, "No new events.");
+        let tab2 = tool_read_events(&json!({"tab_id": "tab-2", "since": 0}), &mut state).unwrap();
+        assert!(tab2.contains("[3] tab-2 c"), "{tab2}");
     }
 
     /// Records the method, path and body of every request it serves, so a test

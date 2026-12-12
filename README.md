@@ -612,6 +612,8 @@ Optional flags (both transports):
 | `browser_wait_for` | Wait for a CSS selector to appear (`selector`, optional `timeout` in seconds) |
 | `browser_network_requests` | List network requests made by the current page |
 | `browser_console_messages` | Return console messages logged by the page |
+| `browser_event_marker` | Cheap per-tab observation marker (`marker`, `pending`, `changed`); poll it or react to the pushed `notifications/obscura/events` notification |
+| `browser_read_events` | Read buffered console messages recorded after a marker value |
 | `browser_close` | Close the page and reset browser state |
 
 The MCP server exposes still-image and PDF output. Use CDP when you need the

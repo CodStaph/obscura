@@ -119,6 +119,24 @@ Diagnostics:
 
 - `browser_network_requests`, `browser_console_messages`
 
+Observation push and polling:
+
+- `browser_event_marker`: cheap marker read for every tab
+  (`{tabId, url, marker, pending, changed}`); `since` compares against each
+  tab's marker
+- `browser_read_events`: read buffered console messages recorded after a
+  marker value (`[seq] tabId message` lines); advances the tab's read cursor
+
+Console messages are recorded per tab as they are observed. On the stdio
+transport the server also pushes a `notifications/obscura/events` JSON-RPC
+notification (`{tabId, url, added, marker}`) after every tool call and every
+page-task pump turn, so an agent can react without polling. The HTTP
+transport has no per-connection push channel; poll `browser_event_marker`
+there. The recommended pattern: react to the pushed notification, or poll the
+marker on a cadence, and call `browser_read_events` only for tabs whose
+`changed` flag is true. Inactive tabs keep their console queues until a tool
+call activates them, so their markers lag until then.
+
 Visual output (render-enabled builds):
 
 - `browser_screenshot`: current viewport as an MCP `image/png` content block.
