@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><style>
+body{font-family:sans-serif}
+table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:2px 6px;font-size:12px}
+.el-tree-node{margin-left:16px}
+</style></head><body>
+<h2>el-table shape (fixed header duplicates body)</h2>
+<div class="el-table">
+  <div class="el-table__header-wrapper"><table><thead><tr><th class="el-table__cell fixed-width">ID</th><th>Name</th><th>City</th></tr></thead></table></div>
+  <div class="el-table__body-wrapper">
+    <table><tbody>
+    <script>document.write(Array.from({length:300},(_,i)=>'<tr><td class="el-table__cell fixed-width">'+i+'</td><td>row '+i+'</td><td>city '+i+'</td></tr>').join(''));</script>
+    </tbody></table>
+  </div>
+  <div class="el-table__fixed"><table><tbody>
+    <script>document.write(Array.from({length:300},(_,i)=>'<tr><td class="el-table__cell">'+i+'</td></tr>').join(''));</script>
+    </tbody></table></div>
+</div>
+<h2>el-date-picker panel shape</h2>
+<div class="el-picker-panel">
+  <div class="el-date-picker__header"><button>‹</button><span>December 2026</span><button>›</button></div>
+  <table class="el-date-table"><tbody>
+  <tr><td class="prev">30</td><td>1</td><td>2</td><td>3</td><td>4</td><td>5</td><td>6</td></tr>
+  <tr><td>7</td><td>8</td><td>9</td><td>10</td><td>11</td><td>12</td><td>13</td></tr>
+  <tr><td>14</td><td>15</td><td>16</td><td>17</td><td>18</td><td>19</td><td>20</td></tr>
+  <tr><td>21</td><td>22</td><td>23</td><td>24</td><td>25</td><td>26</td><td>27</td></tr>
+  <tr><td>28</td><td>29</td><td>30</td><td>31</td><td>1</td><td>2</td><td>3</td></tr>
+  </tbody></table>
+</div>
+<h2>el-select + el-tree dropdown shape</h2>
+<div class="el-select-dropdown">
+  <div class="el-tree">
+  <script>
+    (function(){
+      var ul = document.currentScript.parentNode;
+      function node(depth, label){
+        var li = document.createElement('li');
+        li.className = 'el-tree-node';
+        li.innerHTML = '<div class="el-tree-node__content"><span class="el-tree-node__expand-icon">▸</span><span>'+label+'</span></div>';
+        if (depth < 4) {
+          var childUl = document.createElement('ul');
+          childUl.className = 'el-tree-node__children';
+          for (var i=0;i<5;i++) childUl.appendChild(node(depth+1, label+'-'+i));
+          li.appendChild(childUl);
+        }
+        return li;
+      }
+      var root = document.createElement('ul');
+      for (var i=0;i<10;i++) root.appendChild(node(0, 'root'+i));
+      ul.appendChild(root);
+    })();
+  </script>
+  </div>
+</div>
+</body></html>

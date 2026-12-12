@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="stylesheet" href="https://unpkg.com/element-ui@2.15.14/lib/theme-chalk/index.css">
+<script src="https://unpkg.com/vue@2.7.16/dist/vue.js"></script>
+<script src="https://unpkg.com/element-ui@2.15.14/lib/index.js"></script>
+<style>body{font-family:sans-serif;padding:20px}</style>
+</head>
+<body>
+<div id="app">
+  <el-table :data="rows" border style="width: 600px">
+    <el-table-column prop="name" label="Name"></el-table-column>
+    <el-table-column prop="city" label="City"></el-table-column>
+  </el-table>
+  <br>
+  <el-date-picker v-model="date" type="date" placeholder="pick a date"></el-date-picker>
+</div>
+<script>
+new Vue({
+  el: '#app',
+  data: { rows: Array.from({length: 50}, (_, i) => ({name: 'row ' + i, city: 'city ' + i})), date: null }
+});
+</script>
+</body>
+</html>

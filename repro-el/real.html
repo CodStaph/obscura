@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="stylesheet" href="https://unpkg.com/element-ui@2.15.14/lib/theme-chalk/index.css">
+<script src="https://unpkg.com/vue@2.7.16/dist/vue.js"></script>
+<script src="https://unpkg.com/element-ui@2.15.14/lib/index.js"></script>
+<style>body{font-family:sans-serif;padding:20px}</style>
+</head>
+<body>
+<div id="app">
+  <el-table :data="rows" border style="width: 900px">
+    <el-table-column prop="id" label="ID" width="80"></el-table-column>
+    <el-table-column prop="name" label="Name"></el-table-column>
+    <el-table-column prop="city" label="City" width="120"></el-table-column>
+  </el-table>
+  <p>
+    <el-select v-model="sel" placeholder="single select">
+      <el-option v-for="r in rows" :key="r.id" :label="r.name" :value="r.id"></el-option>
+    </el-select>
+    <el-cascader :options="cascader" style="width:300px"></el-cascader>
+  </p>
+  <el-date-picker v-model="date" type="date" placeholder="pick a date"></el-date-picker>
+</div>
+<script>
+new Vue({
+  el: '#app',
+  data: {
+    rows: Array.from({length: 120}, (_, i) => ({id: i, name: 'row number ' + i, city: 'city ' + i})),
+    sel: null,
+    cascader: (function(){
+      function n(depth, label){
+        return {value: label, label: label, children: depth < 5 ? Array.from({length: 6}, (_, i) => n(depth+1, label+'-'+i)) : undefined};
+      }
+      return Array.from({length: 8}, (_, i) => n(0, 'root'+i));
+    })(),
+    date: null
+  }
+});
+</script>
+</body>
+</html>

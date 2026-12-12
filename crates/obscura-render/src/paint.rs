@@ -11394,11 +11394,22 @@ fn render_svg_with_font_database(
     // Author `preserveAspectRatio` still controls fitting inside this viewport.
     // usvg resolves root dimensions before an injected stylesheet can
     // override them, so provide the used viewport as actual root attributes.
-    let viewport_svg = svg_with_root_viewport(bytes, width, height, inline_viewport)?;
+    let document = svg_with_root_viewport(bytes, width, height, inline_viewport)?;
+    // Resvg allocates one RGBA pixmap per SVG filter region and does not
+    // clamp it; clamp serialized filter regions before usvg parses them.
+    let document = clamp_svg_filter_regions(&document, width, height);
     opts.default_size = usvg::Size::from_wh(width as f32, height as f32)?;
     opts.font_family = "Liberation Serif".to_string();
     opts.fontdb = std::sync::Arc::clone(fonts);
-    let tree = usvg::Tree::from_data(&viewport_svg, &opts).ok()?;
+    let tree = usvg::Tree::from_data(&document, &opts).ok()?;
+    // Absolute backstop: a clamped objectBoundingBox region still scales
+    // with the element bbox, so a filter on a huge element can resolve to
+    // a region beyond any sane allocation. Render blank instead of
+    // aborting the process.
+    if !svg_filter_regions_within_cap(&tree) {
+        eprintln!("obscura-render: SVG filter region exceeds the render cap; rendering blank.");
+        return None;
+    }
     let size = tree.size();
     if size.width() <= 0.0 || size.height() <= 0.0 {
         return None;
@@ -11525,10 +11536,141 @@ fn svg_with_root_viewport(bytes: &[u8], width: u32, height: u32, inline_viewport
     Some(output.into_bytes())
 }
 
-/// Value byte range for one attribute in an `<svg ...>` start tag.
-fn svg_root_attr_value_range(tag: &str, wanted: &str) -> Option<(usize, usize)> {
+/// Absolute backstop for SVG filter regions: even a clamped
+/// `objectBoundingBox` region scales with the filtered element's bounding
+/// box, so a filter on a huge element can resolve to a region beyond any
+/// sane allocation. Bail to a blank render instead of aborting the process.
+const MAX_SVG_FILTER_REGION: f32 = 16384.0;
+
+fn svg_filter_regions_within_cap(tree: &usvg::Tree) -> bool {
+    fn visit(group: &usvg::Group) -> bool {
+        if group.filters().iter().any(|filter| {
+            let rect = filter.rect();
+            rect.width() > MAX_SVG_FILTER_REGION || rect.height() > MAX_SVG_FILTER_REGION
+        }) {
+            return false;
+        }
+        group.children().iter().all(|child| match child {
+            usvg::Node::Group(child_group) => visit(child_group),
+            _ => true,
+        })
+    }
+    visit(tree.root())
+}
+
+/// Resvg allocates one RGBA pixmap per SVG filter region and does not
+/// clamp it. A filter declared in `objectBoundingBox` units scales with the
+/// filtered element's bounding box, so a decorative background declaring
+/// `x=-200 y=-200 width=1600 height=1400` around a 1200x1000 ellipse
+/// resolves to a ~1.92M x 1.4M user-space region and a 10.7TB allocation
+/// that aborts the process (resvg clamps its group layer to 4x canvas, but
+/// the filter-region buffer inside `filter::apply` is unclamped). Chrome
+/// clamps equivalent regions, so clamp the serialized document before
+/// usvg parses it: objectBoundingBox regions are bounded to
+/// [-1, -1, 3, 3] box units (at most 3x the element bbox per axis, which
+/// is generous for blur spill) and userSpaceOnUse regions to 4x the root
+/// viewport.
+fn clamp_svg_filter_regions(document: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let source = match std::str::from_utf8(document) {
+        Ok(source) => source,
+        Err(_) => return document.to_vec(),
+    };
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut offset = 0usize;
+    while let Some(rel) = source[offset..].find("<filter") {
+        let start = offset + rel;
+        let after = start + "<filter".len();
+        // Only real filter elements: the tag name must end at whitespace.
+        let next = source[after..].chars().next().unwrap_or('>');
+        if !next.is_whitespace() && next != '>' && next != '/' {
+            offset = after;
+            continue;
+        }
+        // Quote-aware tag end.
+        let mut quote = None;
+        let mut tag_end = None;
+        for (i, ch) in source[after..].char_indices() {
+            match (quote, ch) {
+                (Some(open), close) if close == open => quote = None,
+                (None, '"' | '\'') => quote = Some(ch),
+                (None, '>') => {
+                    tag_end = Some(after + i);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let Some(tag_end) = tag_end else { break };
+        let tag = &source[start..=tag_end];
+        let user_space = svg_tag_attr_range(tag, "filterUnits")
+            .map(|(s, e)| source[start + s..start + e].trim().eq_ignore_ascii_case("userSpaceOnUse"))
+            .unwrap_or(false);
+        let (min_x, max_size) = if user_space {
+            (-(width as f32) * 4.0, (width as f32) * 4.0)
+        } else {
+            (-1.0, 3.0)
+        };
+        let min_y = if user_space {
+            -(height as f32) * 4.0
+        } else {
+            -1.0
+        };
+        let max_size_y = if user_space {
+            (height as f32) * 4.0
+        } else {
+            3.0
+        };
+        for (name, min, max) in [
+            ("x", Some(min_x), None),
+            ("y", Some(min_y), None),
+            ("width", None, Some(max_size)),
+            ("height", None, Some(max_size_y)),
+        ] {
+            let Some((value_start, value_end)) = svg_tag_attr_range(tag, name) else { continue };
+            let value = &source[start + value_start..start + value_end];
+            let Some(new_value) = clamp_svg_length(value, min, max) else { continue };
+            edits.push((start + value_start, start + value_end, new_value));
+        }
+        offset = tag_end + 1;
+    }
+    if edits.is_empty() {
+        return document.to_vec();
+    }
+    let mut output = source.to_string();
+    for (start, end, replacement) in edits.iter().rev() {
+        output.replace_range(start..end, replacement);
+    }
+    output.into_bytes()
+}
+
+/// Clamp one serialized SVG length value into [min, max] (one side unbounded
+/// when `None`), preserving a trailing `%`. Returns `None` to leave the
+/// value unchanged (unparseable, or a non-positive width/height that usvg
+/// skips as an invalid region anyway).
+fn clamp_svg_length(value: &str, min: Option<f32>, max: Option<f32>) -> Option<String> {
+    let (digits, percent) = match value.strip_suffix('%') {
+        Some(digits) => (digits, true),
+        None => (value, false),
+    };
+    let parsed: f32 = digits.trim().parse().ok()?;
+    if parsed.is_finite()
+        && min.is_none_or(|min| parsed >= min)
+        && max.is_none_or(|max| parsed <= max)
+    {
+        return None;
+    }
+    let clamped = parsed.clamp(min.unwrap_or(f32::NEG_INFINITY), max.unwrap_or(f32::INFINITY));
+    if percent {
+        Some(format!("{}%", clamped))
+    } else {
+        Some(format!("{}", clamped))
+    }
+}
+
+/// Value byte range for one attribute in any serialized SVG start tag.
+fn svg_tag_attr_range(tag: &str, wanted: &str) -> Option<(usize, usize)> {
     let bytes = tag.as_bytes();
-    let mut index = "<svg".len();
+    let mut index = 0usize;
     while index < bytes.len() {
         while index < bytes.len() && bytes[index].is_ascii_whitespace() {
             index += 1;
@@ -11583,6 +11725,11 @@ fn svg_root_attr_value_range(tag: &str, wanted: &str) -> Option<(usize, usize)> 
         }
     }
     None
+}
+
+/// Value byte range for one attribute in an `<svg ...>` start tag.
+fn svg_root_attr_value_range(tag: &str, wanted: &str) -> Option<(usize, usize)> {
+    svg_tag_attr_range(tag, wanted)
 }
 
 /// Serialize an inline `<svg>` subtree (rooted at `root`) back to a standalone
@@ -18276,6 +18423,47 @@ mod tests {
             !warnings.iter().any(|warning| warning.contains("U+2605")),
             "the SVG font database must cover ★ instead of dropping to .notdef: {warnings:?}"
         );
+    }
+
+    #[test]
+    fn svg_filter_region_clamp_avoids_oom_allocation() {
+        // meituan.com's pc-bg.svg pattern: an objectBoundingBox filter region
+        // far outside the bbox. Unclamped, resvg allocates a pixmap for the
+        // whole filter region: 1600x1400 box units around a 1200x1000 ellipse
+        // is a ~1.92M x 1.4M user-space region and a multi-TB allocation that
+        // aborts the process.
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+            <defs>
+                <filter id="f" filterUnits="objectBoundingBox" x="-200" y="-200" width="1600" height="1400">
+                    <feGaussianBlur stdDeviation="50"/>
+                </filter>
+            </defs>
+            <ellipse cx="50" cy="50" rx="40" ry="30" fill="#ffbb00" filter="url(#f)"/>
+        </svg>"##;
+        let pixmap = render_svg(svg.as_bytes(), 100, 100)
+            .expect("clamped filter region renders");
+        assert_eq!(pixmap.width(), 100);
+        assert_eq!(pixmap.height(), 100);
+    }
+
+    #[test]
+    fn svg_filter_region_clamp_bounds_object_bbox_values() {
+        let svg = b"<svg><defs><filter id=\"f\" filterUnits=\"objectBoundingBox\" x=\"-200\" y=\"-200\" width=\"1600\" height=\"1400\"/></defs></svg>";
+        let text = String::from_utf8(clamp_svg_filter_regions(svg, 100, 100)).unwrap();
+        assert!(text.contains("x=\"-1\""), "{text}");
+        assert!(text.contains("y=\"-1\""), "{text}");
+        assert!(text.contains("width=\"3\""), "{text}");
+        assert!(text.contains("height=\"3\""), "{text}");
+    }
+
+    #[test]
+    fn svg_filter_region_clamp_bounds_user_space_values() {
+        let svg = b"<svg><defs><filter id=\"f\" filterUnits=\"userSpaceOnUse\" x=\"-99999\" y=\"-99999\" width=\"99999\" height=\"99999\"/></defs></svg>";
+        let text = String::from_utf8(clamp_svg_filter_regions(svg, 100, 100)).unwrap();
+        assert!(text.contains("x=\"-400\""), "{text}");
+        assert!(text.contains("y=\"-400\""), "{text}");
+        assert!(text.contains("width=\"400\""), "{text}");
+        assert!(text.contains("height=\"400\""), "{text}");
     }
 
     #[test]
