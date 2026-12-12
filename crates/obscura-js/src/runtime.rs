@@ -152,15 +152,26 @@ fn remember_classic_code(origin: &str, name: &str, source: &str, data: &[u8]) {
 /// process-wide single-worker runtime kept alive for the whole process.
 /// The guard must stay in scope across `JsRuntime::new`; the registered
 /// handle outlives it.
-fn enter_tokio_context() -> Option<tokio::runtime::EnterGuard<'static>> {
+///
+/// The fallback enables all drivers and is single-threaded on purpose.
+///
+/// Current-thread flavor is a hard requirement, not a tuning choice:
+/// `deno_unsync`'s tokio task shim asserts
+/// `Handle::current().runtime_flavor() == RuntimeFlavor::CurrentThread` while
+/// polling op futures, and a multi-thread fallback aborts the process with
+/// that assertion. All drivers are enabled because ops that do real I/O
+/// (hostname resolution, socket connect) poll tokio I/O futures, which panic
+/// without an IO driver. Either panic happens while V8 is driving the op
+/// future, so it unwinds through V8's FFI frame and aborts instead of
+/// surfacing as a JS error.
+pub(crate) fn enter_tokio_context() -> Option<tokio::runtime::EnterGuard<'static>> {
     if tokio::runtime::Handle::try_current().is_ok() {
         return None;
     }
     static FALLBACK: std::sync::LazyLock<tokio::runtime::Runtime> =
         std::sync::LazyLock::new(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(1)
-                .enable_time()
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
                 .build()
                 .expect("fallback tokio runtime")
         });
