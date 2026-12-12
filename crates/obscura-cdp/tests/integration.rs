@@ -68,6 +68,7 @@ integration_tests!(
     runtime_primitives,
     runtime_terminate_execution,
     scroll_event_on_assignment,
+    service_worker_fetch,
     structured_clone_crypto_parity,
     target_info_session,
     textarea_enter_selection,

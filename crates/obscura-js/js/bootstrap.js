@@ -8695,7 +8695,9 @@ globalThis.navigator = {
     },
     toJSON() { return {brands:this.brands,mobile:this.mobile,platform:this.platform}; },
   },
-  serviceWorker: { ready: Promise.resolve(), register(){return Promise.resolve();}, getRegistrations(){return Promise.resolve([]);}, controller: null, oncontrollerchange: null, onmessage: null, addEventListener(){}, removeEventListener(){}, dispatchEvent(event){_demoteAuthorEvent(event);return true;} },
+  // Real ServiceWorkerContainer is installed at the end of the bootstrap
+  // IIFE (it needs Request/Response/_fetch, defined later in the file).
+  serviceWorker: null,
   mediaDevices: {
     enumerateDevices() {
       return Promise.resolve([
@@ -9105,8 +9107,9 @@ function _filterRequestHeaders(headers) {
   return filtered;
 }
 
-const _fetch = (async function _fetch(input, init = {}, resourceType = "Fetch") {
+const _fetch = (async function _fetch(input, init = {}, resourceType = "Fetch", _opts = {}) {
   init = init || {};
+  const _bypassSW = !!_opts.bypassSW;
   const request = input instanceof Request ? input : null;
   let url = typeof input === "string"
     ? input
@@ -9157,6 +9160,19 @@ const _fetch = (async function _fetch(input, init = {}, resourceType = "Fetch") 
     }
   };
   let raw;
+  // Service worker P1: a controlling worker's fetch handler may answer this
+  // request before any bytes hit the network. Returns an internal Response
+  // (SW-served), or null to fall through to op_fetch_url. A handler that
+  // never calls respondWith, or whose promise exceeds the dispatch budget,
+  // also falls through; a rejected respondWith propagates as a fetch error,
+  // matching Chrome.
+  if (!_bypassSW) {
+    const swResponse = await __obscuraSWFetch(url, method, _h, body, pageOrigin);
+    if (swResponse) {
+      cleanup();
+      return swResponse;
+    }
+  }
   try {
     raw = await __obscuraCore.ops.op_fetch_url(url, method, hdrs, body, pageOrigin, fetchMode, fetchCredentials,
       signal ? { cancel_rid: cancelRid, destination: resourceType } : resourceType);
@@ -9630,9 +9646,20 @@ if (typeof Request === 'undefined') {
         cache: this.cache,
       });
     }
-    async text() { return this.body ? String(this.body) : ''; }
+    async text() {
+      const b = this.body;
+      if (b == null) return '';
+      if (typeof b === 'string') return b;
+      if (typeof TextDecoder === 'function') return new TextDecoder().decode(b);
+      return String(b);
+    }
     async json() { return JSON.parse(await this.text()); }
-    async arrayBuffer() { return new TextEncoder().encode(await this.text()).buffer; }
+    async arrayBuffer() {
+      const b = this.body;
+      if (b instanceof ArrayBuffer) return b;
+      if (ArrayBuffer.isView(b)) return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
+      return new TextEncoder().encode(await this.text()).buffer;
+    }
     async blob() {
       const ct = this.headers && this.headers.get ? (this.headers.get('content-type') || '') : '';
       return new Blob(this.body != null ? [this.body] : [], { type: ct });
@@ -19811,7 +19838,6 @@ if (typeof EventSource === 'undefined') {
 if (typeof WebSocket === 'undefined') {
   globalThis.WebSocket = class WebSocket {
     constructor(url, protocols) {
-      // Validate URL scheme per spec: Chrome throws SyntaxError for non-ws/wss URLs
       if (typeof url !== 'string' || !/^wss?:\/\//i.test(url)) {
         throw new DOMException(
           "Failed to construct 'WebSocket': The URL '" + url + "' is invalid.",
@@ -19826,22 +19852,119 @@ if (typeof WebSocket === 'undefined') {
       this.protocol = Array.isArray(protocols) ? (protocols[0] || '') : (protocols || '');
       this.onopen = null; this.onmessage = null; this.onerror = null; this.onclose = null;
       _makeListenerBox(this);
-      Promise.resolve().then(() => {
-        if (this.readyState !== 0) return;
-        this.readyState = 1; // OPEN
-        const ev = new Event('open');
-        if (typeof this.onopen === 'function') { try { this.onopen(ev); } catch (e) {} }
-        try { this.dispatchEvent(ev); } catch (e) {}
+      this._rid = null;
+      this._closed = false;
+      // Kick off the async connect; the pump starts once we have a rid.
+      const self = this;
+      const protoList = Array.isArray(protocols) ? protocols : (protocols ? [protocols] : []);
+      __obscuraCore.ops.op_ws_connect(url, protoList).then(function(rid) {
+        if (self._closed) return;
+        self._rid = rid;
+        self._pump();
+      }).catch(function(err) {
+        if (self._closed) return;
+        self.readyState = 3;
+        self._emitError(err.message || String(err));
+        const ev = new Event('close');
+        ev.code = 1006; ev.reason = ''; ev.wasClean = false;
+        if (typeof self.onclose === 'function') { try { self.onclose(ev); } catch (e) {} }
+        try { self.dispatchEvent(ev); } catch (e) {}
       });
     }
-    send(data) { /* drop; no real socket */ }
+    _pump() {
+      if (this._rid === null || this.readyState >= 2) return;
+      const self = this;
+      __obscuraCore.ops.op_ws_recv(this._rid).then(function(raw) {
+        if (self._rid === null || self.readyState >= 3) return;
+        if (raw === null || raw === 'null') {
+          // Pump exited without a terminal frame (abort).
+          return;
+        }
+        let msg;
+        try { msg = JSON.parse(raw); } catch (e) { return; }
+        if (msg.type === 'text') {
+          const ev = new MessageEvent('message');
+          ev.data = msg.data;
+          if (typeof self.onmessage === 'function') { try { self.onmessage(ev); } catch (e) {} }
+          try { self.dispatchEvent(ev); } catch (e) {}
+        } else if (msg.type === 'binary') {
+          const bytes = Uint8Array.from(atob(msg.data), function(c) { return c.charCodeAt(0); });
+          let data = bytes.buffer;
+          if (self.binaryType === 'blob') {
+            data = new Blob([bytes]);
+          } else if (self.binaryType === 'arraybuffer') {
+            data = bytes.buffer;
+          } else {
+            data = bytes;
+          }
+          const ev = new MessageEvent('message');
+          ev.data = data;
+          if (typeof self.onmessage === 'function') { try { self.onmessage(ev); } catch (e) {} }
+          try { self.dispatchEvent(ev); } catch (e) {}
+        } else if (msg.type === 'close') {
+          self.readyState = 3;
+          const ev = new Event('close');
+          ev.code = msg.code; ev.reason = msg.reason || ''; ev.wasClean = true;
+          if (typeof self.onclose === 'function') { try { self.onclose(ev); } catch (e) {} }
+          try { self.dispatchEvent(ev); } catch (e) {}
+        } else if (msg.type === 'error') {
+          self._emitError(msg.message || 'WebSocket error');
+          self.readyState = 3;
+          const ev = new Event('close');
+          ev.code = 1006; ev.reason = ''; ev.wasClean = false;
+          if (typeof self.onclose === 'function') { try { self.onclose(ev); } catch (e) {} }
+          try { self.dispatchEvent(ev); } catch (e) {}
+        }
+        self._pump();
+      }).catch(function() {});
+    }
+    _emitError(msg) {
+      const ev = new Event('error');
+      if (typeof this.onerror === 'function') { try { this.onerror(ev); } catch (e) {} }
+      try { this.dispatchEvent(ev); } catch (e) {}
+    }
+    send(data) {
+      if (this._rid === null || this.readyState !== 1) return;
+      const self = this;
+      let bytes, binary;
+      if (typeof data === 'string') {
+        binary = false;
+        bytes = new TextEncoder().encode(data);
+      } else if (data instanceof ArrayBuffer) {
+        binary = true;
+        bytes = new Uint8Array(data);
+      } else if (ArrayBuffer.isView(data)) {
+        binary = true;
+        bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+      } else if (data instanceof Blob) {
+        binary = true;
+        // Synchronous read not available; use a file reader pattern.
+        // For now, send empty and let the caller handle Blob separately.
+        return;
+      } else {
+        return;
+      }
+      __obscuraCore.ops.op_ws_send(this._rid, binary, bytes).catch(function() {});
+    }
     close(code, reason) {
       if (this.readyState >= 2) return;
-      this.readyState = 3; // CLOSED
-      const ev = new Event('close');
-      ev.code = code || 1000; ev.reason = reason || ''; ev.wasClean = true;
-      if (typeof this.onclose === 'function') { try { this.onclose(ev); } catch (e) {} }
-      try { this.dispatchEvent(ev); } catch (e) {}
+      this.readyState = 2; // CLOSING
+      const c = code || 1000;
+      const r = reason || '';
+      if (this._rid !== null) {
+        __obscuraCore.ops.op_ws_close(this._rid, c, r).catch(function() {});
+      }
+      const self = this;
+      // Fallback: if the close handshake doesn't complete, force close.
+      setTimeout(function() {
+        if (self.readyState === 2) {
+          self.readyState = 3;
+          const ev = new Event('close');
+          ev.code = c; ev.reason = r; ev.wasClean = false;
+          if (typeof self.onclose === 'function') { try { self.onclose(ev); } catch (e) {} }
+          try { self.dispatchEvent(ev); } catch (e) {}
+        }
+      }, 5000);
     }
     static CONNECTING = 0; static OPEN = 1; static CLOSING = 2; static CLOSED = 3;
   };
@@ -20404,8 +20527,458 @@ if (typeof SharedWorker === 'undefined') {
     constructor() { this.port = { postMessage(){}, onmessage:null, start(){}, close(){}, addEventListener(){}, removeEventListener(){} }; this.onerror = null; }
   };
 }
-if (typeof ServiceWorkerContainer === 'undefined') {
-  globalThis.ServiceWorkerContainer = class { register(){return Promise.resolve();} getRegistrations(){return Promise.resolve([]);} };
+// ---------------------------------------------------------------------------
+// Service workers, P1: registration + install/activate lifecycle +
+// fetch()/XHR interception. Deviations from Chromium, deliberate for P1:
+//  - the SW realm runs inside the page isolate (same technique as the Worker
+//    shim), so isolation is weaker than a dedicated worker thread.
+//  - Obscura activates a worker as soon as install completes, so the
+//    registering page's controller is set within register(); Chrome defers
+//    activation until the registering client releases.
+//  - importScripts() loads its scripts asynchronously, so top-level code
+//    that immediately uses an imported global races the load; handlers that
+//    use imported globals are fine.
+//  - scope may not be broader than the script's directory (Chrome allows a
+//    broader scope only with a Service-Worker-Allowed response header).
+//  - SW-served responses bypass the network layer, so they emit no CDP
+//    Network events; navigation interception is out of scope for P1.
+// ---------------------------------------------------------------------------
+const _swJsMime = /^(?:application\/(?:x-)?javascript|text\/(?:javascript|ecmascript|x-jscript)|application\/ecmascript)(?:\s*;.*)?$/i;
+
+function _swDirOf(pathname) {
+  const p = pathname.replace(/\/+$/, '');
+  const i = p.lastIndexOf('/');
+  return i === -1 ? '/' : p.slice(0, i + 1);
+}
+
+// Longest matching scope wins; scope '/' matches everything under the origin.
+function _swScopeMatches(scopeUrl, url) {
+  try {
+    const s = new URL(scopeUrl), u = new URL(url);
+    if (s.origin !== u.origin) return false;
+    const sp = s.pathname.replace(/\/+$/, '');
+    const up = u.pathname;
+    if (sp === '') return true;
+    return up === sp || up.startsWith(sp + '/');
+  } catch (e) { return false; }
+}
+
+function _swControllingRegistration(docUrl, origin) {
+  const byOrigin = globalThis.__obscuraSW && globalThis.__obscuraSW.registrations;
+  if (!byOrigin) return null;
+  const mine = byOrigin.get(origin);
+  if (!mine) return null;
+  let best = null;
+  for (const reg of mine.values()) {
+    if (reg.state !== 'activated') continue;
+    if (_swScopeMatches(reg.scope, docUrl) && (!best || reg.scope.length > best.scope.length)) best = reg;
+  }
+  return best;
+}
+
+class _SWExtendableEvent {
+  constructor(type) {
+    this.type = type;
+    this._waitUntil = [];
+  }
+  waitUntil(p) {
+    if (p && typeof p.then === 'function') this._waitUntil.push(p);
+    return p;
+  }
+}
+
+class _SWFetchEvent extends _SWExtendableEvent {
+  constructor(type) {
+    super(type);
+    this.request = null;
+    this._responded = false;
+    this._respondWithPromise = null;
+  }
+  respondWith(p) {
+    if (this._responded) throw new TypeError('FetchEvent.respondWith() already called');
+    // WebIDL conversion: any value is accepted and wrapped, like Chrome.
+    this._responded = true;
+    this._respondWithPromise = Promise.resolve(p);
+  }
+}
+
+// Minimal in-memory CacheStorage: enough for addAll/match/put offline
+// patterns; no persistence across reloads.
+function _makeSWCacheStorage() {
+  const cacheStores = new Map();
+  const keyOf = (input) => {
+    if (typeof input === 'string') return input;
+    if (input && typeof input.url === 'string') return input.url;
+    return String(input);
+  };
+  const cacheStorage = {
+    async open(name) {
+      if (!cacheStores.has(name)) {
+        const store = new Map();
+        const cache = {
+          async put(input, response) {
+            if (!(response instanceof Response)) throw new TypeError('Cache.put() requires a Response');
+            store.set(keyOf(input), { url: keyOf(input), response: response.clone() });
+          },
+          async match(input) {
+            const entry = store.get(keyOf(input));
+            return entry ? entry.response.clone() : undefined;
+          },
+          async delete(input) { return store.delete(keyOf(input)); },
+          async keys() { return [...store.keys()]; },
+          async add(request) {
+            const response = await _fetch(request, {}, 'Cache', {});
+            await cache.put(request, response);
+            return undefined;
+          },
+          async addAll(requests) {
+            const responses = await Promise.all(requests.map(r => _fetch(r, {}, 'Cache', {})));
+            for (let i = 0; i < requests.length; i++) {
+              try { await cache.put(requests[i], responses[i]); } catch (e) { await cache.delete(requests[i]); throw e; }
+            }
+            return undefined;
+          },
+        };
+        cacheStores.set(name, cache);
+      }
+      return cacheStores.get(name);
+    },
+    async has(name) { return cacheStores.has(name); },
+    async delete(name) { return cacheStores.delete(name); },
+    async keys() { return [...cacheStores.keys()]; },
+  };
+  return cacheStorage;
+}
+
+function _makeServiceWorkerScope(scriptUrl, scopeUrl, registration) {
+  const scope = {
+    location: (function () {
+      const parsed = new URL(scriptUrl);
+      const loc = {};
+      for (const name of ['href', 'origin', 'protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash']) {
+        Object.defineProperty(loc, name, { value: parsed[name], enumerable: true });
+      }
+      Object.defineProperty(loc, 'toString', { value: _markNative({ toString() { return parsed.href; } }.toString) });
+      return loc;
+    })(),
+    registration,
+    clients: {
+      matchAll() {
+        return Promise.resolve([{
+          id: _swClientId(), url: _domParse('document_url') || '', focused: true, type: 'window',
+          frameType: 'top-level', dedicated: true,
+        }]);
+      },
+      get(id) {
+        if (id === _swClientId()) return this.matchAll().then(list => list[0]);
+        return Promise.resolve(undefined);
+      },
+      claim() { return Promise.resolve(); },
+    },
+    skipWaiting() { scope._skipWaiting = true; },
+    caches: _makeSWCacheStorage(),
+    importScripts: function () {
+      // Asynchronous load (see the P1 deviation note above).
+      const urls = [...arguments].map(u => /^[a-z][a-z0-9+.-]*:/i.test(u) ? u : new URL(u, scriptUrl).href);
+      (async () => {
+        for (const u of urls) {
+          const resp = await _fetch(u, { method: 'GET', mode: 'same-origin', credentials: 'same-origin' }, 'Script', { bypassSW: true });
+          _swEvalInScope(scope, await resp.text());
+        }
+      })().catch(e => console.error('Service worker importScripts failed:', e && e.message));
+    },
+    oninstall: null,
+    onactivate: null,
+    onfetch: null,
+    onmessage: null,
+    onmessageerror: null,
+    onerror: null,
+    addEventListener(type, fn) {
+      (scope._ev ||= {})[type] ||= [];
+      scope._ev[type].push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = scope._ev && scope._ev[type];
+      if (list) scope._ev[type] = list.filter(h => h !== fn);
+    },
+    dispatchEvent(event) {
+      if (!event || !event.type) return false;
+      const type = event.type;
+      const handlers = (scope._ev && scope._ev[type]) ? scope._ev[type].slice() : [];
+      const onx = scope['on' + type];
+      if (typeof onx === 'function') handlers.unshift(onx);
+      for (const h of handlers) {
+        try { h.call(scope, event); } catch (e) { console.error('Service worker event handler error:', e && e.message); }
+      }
+      return true;
+    },
+    // Worker-visible globals, same approach as the Worker shim: bare
+    // identifiers resolve through `with (scope)`.
+    console: globalThis.console,
+    setTimeout: globalThis.setTimeout,
+    setInterval: globalThis.setInterval,
+    clearTimeout: globalThis.clearTimeout,
+    clearInterval: globalThis.clearInterval,
+    crypto: globalThis.crypto,
+    TextEncoder: globalThis.TextEncoder,
+    TextDecoder: globalThis.TextDecoder,
+    atob: globalThis.atob,
+    btoa: globalThis.btoa,
+    URL: globalThis.URL,
+    URLSearchParams: globalThis.URLSearchParams,
+    fetch: (input, init) => _fetch(input, init, 'Fetch', { bypassSW: true }),
+    _ev: {},
+    _skipWaiting: false,
+  };
+  for (const name of ['Event', 'CustomEvent', 'ErrorEvent', 'Promise', 'JSON', 'Object', 'Array', 'String', 'Number', 'Boolean', 'Math', 'Date', 'Map', 'Set', 'WeakMap', 'WeakSet', 'Symbol', 'Reflect', 'parseInt', 'parseFloat', 'isNaN', 'isFinite', 'encodeURIComponent', 'decodeURIComponent', 'encodeURI', 'decodeURI', 'escape', 'unescape', 'Intl', 'queueMicrotask', 'structuredClone', 'Blob', 'File', 'FormData', 'Headers', 'Request', 'Response', 'AbortController', 'AbortSignal', 'DOMException', 'ReadableStream', 'WritableStream', 'TransformStream', 'MessageChannel', 'MessagePort', 'Worker', 'WebSocket', 'XMLHttpRequest', 'navigator', 'performance', 'crypto', 'setTimeout', 'setInterval', 'Buffer', 'EventTarget']) {
+    if (!(name in scope) && name in globalThis) {
+      try { Object.defineProperty(scope, name, { value: globalThis[name], writable: true, configurable: true }); } catch (e) {}
+    }
+  }
+  Object.defineProperty(scope, 'self', { value: scope, writable: true, configurable: true });
+  Object.defineProperty(scope, 'globalThis', { value: scope, writable: true, configurable: true });
+  _markNative(scope.addEventListener);
+  _markNative(scope.removeEventListener);
+  _markNative(scope.dispatchEvent);
+  _markNative(scope.fetch);
+  _markNative(scope.registration);
+  _markNative(scope.clients);
+  _markNative(scope.caches);
+  _markNative(scope.skipWaiting);
+  _markNative(scope.importScripts);
+  return scope;
+}
+
+function _swEvalInScope(scope, source) {
+  const fn = new Function('scope', 'source', 'with (scope) { eval(source); }');
+  fn.call(scope, scope, source);
+}
+
+// Dispatch one fetch event into an activated worker's realm. Resolves with
+// {response}, {rejected}, {timeout}, or null (no respondWith).
+function _swDispatchFetch(scope, url, method, headersObj, bodyBytes) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value) => { if (!settled) { settled = true; clearTimeout(timer); resolve(value); } };
+    const event = new _SWFetchEvent('fetch');
+    event.request = new Request(url, { method, headers: headersObj, body: bodyBytes || null });
+    const timer = setTimeout(() => finish({ timeout: true }), 5000);
+    Promise.resolve().then(() => {
+      scope.dispatchEvent(event);
+      if (!event._responded) { finish(null); return; }
+      Promise.resolve(event._respondWithPromise).then(
+        (response) => finish({ response }),
+        (error) => finish({ rejected: error }));
+    }).catch((error) => finish({ rejected: error }));
+  });
+}
+
+// Page-side entry point called from _fetch. Returns an internal Response for
+// an SW-served request, or null to use the network. A rejected respondWith
+// throws (Chrome propagates it as a failed fetch); a dispatch timeout falls
+// through to the network so a hung worker cannot wedge every request.
+async function __obscuraSWFetch(url, method, headersObj, bodyBytes, pageOrigin) {
+  const reg = _swControllingRegistration(_domParse('document_url') || 'about:blank', pageOrigin);
+  if (!reg || !reg._scope || reg.state !== 'activated') return null;
+  let result;
+  try {
+    result = await _swDispatchFetch(reg._scope, url, method, headersObj, bodyBytes);
+  } catch (e) {
+    throw new TypeError('Failed to fetch');
+  }
+  if (!result || result.timeout || !result.response) {
+    if (result && result.rejected) throw new TypeError('Failed to fetch');
+    return null;
+  }
+  const sw = result.response;
+  if (!(sw instanceof Response)) throw new TypeError('Service worker responded with a non-Response');
+  const bytes = await sw.arrayBuffer();
+  return _createInternalResponse(bytes, {
+    status: sw.status,
+    statusText: sw.statusText || '',
+    headers: sw.headers,
+    type: 'basic',
+    url,
+  });
+}
+
+class ServiceWorkerRegistration {
+  constructor(scope, scriptUrl) {
+    this.scope = scope;
+    this.scriptURL = scriptUrl;
+    this.updateViaCache = 'imports';
+    this.state = 'installing';
+    this.installing = null;
+    this.waiting = null;
+    this.active = null;
+    this._scope = null;
+    this._ev = {};
+  }
+  addEventListener(type, fn) { (this._ev[type] ||= []).push(fn); }
+  removeEventListener(type, fn) {
+    const list = this._ev[type];
+    if (list) this._ev[type] = list.filter(h => h !== fn);
+  }
+}
+
+class ServiceWorkerContainer {
+  constructor() {
+    this._controller = null;
+    this._readyPromise = null;
+    this._ev = {};
+    this.oncontrollerchange = null;
+  }
+  get controller() { return this._controller; }
+  get ready() {
+    if (this._controller) return Promise.resolve(this._controller);
+    if (!this._readyPromise) {
+      this._readyPromise = new Promise((resolve) => { this._readyResolve = resolve; });
+    }
+    return this._readyPromise;
+  }
+  async register(scriptURL, options) {
+    options = options || {};
+    const base = _domParse('document_url') || 'about:blank';
+    let script;
+    try { script = new URL(String(scriptURL), base); } catch (e) {
+      throw new TypeError('Failed to execute \'register\': Failed to resolve script URL');
+    }
+    if (!/^https?:$/.test(script.protocol)) {
+      throw new TypeError('Failed to execute \'register\': Script URL must be http(s)');
+    }
+    let baseOrigin = 'null';
+    try { baseOrigin = new URL(base).origin; } catch (e) {}
+    if (script.origin !== baseOrigin) {
+      throw new TypeError('Failed to execute \'register\': Script URL and scope URL must be same origin');
+    }
+    let scopeUrl;
+    try {
+      scopeUrl = new URL(options.scope || '.', script.href);
+    } catch (e) {
+      throw new TypeError('Failed to execute \'register\': Failed to resolve scope URL');
+    }
+    if (!/^https?:$/.test(scopeUrl.protocol) || scopeUrl.origin !== baseOrigin) {
+      throw new TypeError('Failed to execute \'register\': Scope URL must be same origin');
+    }
+    const scriptDir = _swDirOf(script.pathname);
+    const scopeDir = _swDirOf(scopeUrl.pathname);
+    // P1: reject scopes broader than the script's directory (Chrome allows
+    // them only behind Service-Worker-Allowed).
+    if (scopeDir !== scriptDir && !scriptDir.startsWith(scopeDir)) {
+      throw new TypeError('Failed to execute \'register\': Scope exceeds script directory');
+    }
+    const sw = globalThis.__obscuraSW;
+    const byOrigin = sw.registrations;
+    const mine = byOrigin.get(baseOrigin) || new Map();
+    const existing = mine.get(scopeUrl.href);
+    if (existing) return existing;
+    // The SW script itself must never be routed through a service worker.
+    const resp = await _fetch(script.href, { method: 'GET', mode: 'same-origin', credentials: 'same-origin' }, 'ServiceWorkerScript', { bypassSW: true });
+    const ct = resp.headers.get('content-type') || '';
+    if (!_swJsMime.test(ct)) {
+      throw new TypeError('Failed to execute \'register\': The script has an unsupported MIME type (' + ct + ')');
+    }
+    const source = await resp.text();
+    const registration = new ServiceWorkerRegistration(scopeUrl.href, script.href);
+    registration._scope = null;
+    const worker = { scriptURL: script.href, state: 'installing' };
+    registration.installing = worker;
+    const scope = _makeServiceWorkerScope(script.href, scopeUrl.href, registration);
+    registration._scope = scope;
+    try {
+      _swEvalInScope(scope, source);
+    } catch (e) {
+      mine.delete(scopeUrl.href);
+      throw e;
+    }
+    // install, then activate. Obscura activates eagerly (P1 deviation).
+    const installEvent = new _SWExtendableEvent('install');
+    scope.dispatchEvent(installEvent);
+    try {
+      await _swAwaitBounded(installEvent, 30000);
+    } catch (e) {
+      mine.delete(scopeUrl.href);
+      throw new TypeError('Service worker installation failed: ' + (e && e.message));
+    }
+    const activateEvent = new _SWExtendableEvent('activate');
+    scope.dispatchEvent(activateEvent);
+    try {
+      await _swAwaitBounded(activateEvent, 30000);
+    } catch (e) {
+      mine.delete(scopeUrl.href);
+      throw new TypeError('Service worker activation failed: ' + (e && e.message));
+    }
+    registration.state = 'activated';
+    worker.state = 'activated';
+    registration.installing = null;
+    registration.active = worker;
+    byOrigin.set(baseOrigin, mine);
+    mine.set(scopeUrl.href, registration);
+    const container = globalThis.__obscuraSW.container;
+    container._controller = registration;
+    if (container._readyResolve) { container._readyResolve(registration); container._readyResolve = null; }
+    container.dispatchEvent({ type: 'controllerchange' });
+    return registration;
+  }
+  async getRegistrations() {
+    const base = _domParse('document_url') || 'about:blank';
+    let origin = 'null';
+    try { origin = new URL(base).origin; } catch (e) {}
+    const mine = (globalThis.__obscuraSW.registrations.get(origin)) || new Map();
+    return [...mine.values()];
+  }
+  addEventListener(type, fn) { (this._ev[type] ||= []).push(fn); }
+  removeEventListener(type, fn) {
+    const list = this._ev[type];
+    if (list) this._ev[type] = list.filter(h => h !== fn);
+  }
+  dispatchEvent(event) {
+    if (!event || !event.type) return false;
+    _demoteAuthorEvent(event);
+    const type = event.type;
+    const handlers = (this._ev[type] || []).slice();
+    const onx = this['on' + type];
+    if (typeof onx === 'function') handlers.unshift(onx);
+    for (const h of handlers) {
+      try { h.call(this, event); } catch (e) { console.error('ServiceWorkerContainer event handler error:', e && e.message); }
+    }
+    return true;
+  }
+}
+
+function _swAwaitBounded(event, ms) {
+  const waits = event._waitUntil.length
+    ? event._waitUntil.slice()
+    : [Promise.resolve()];
+  let timer;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(new Error('Service worker event exceeded ' + ms + 'ms')), ms);
+  });
+  return Promise.race([Promise.all(waits), timeout]).finally(() => clearTimeout(timer));
+}
+
+function _swClientId() {
+  const sw = globalThis.__obscuraSW;
+  if (!sw._clientId) {
+    // Lazy: crypto.randomUUID reaches op_random_bytes, which is absent in
+    // the snapshot-build runtime.
+    try { sw._clientId = globalThis.crypto.randomUUID(); } catch (e) {
+      sw._clientId = 'client-' + Math.random().toString(36).slice(2);
+    }
+  }
+  return sw._clientId;
+}
+
+globalThis.__obscuraSW = globalThis.__obscuraSW || {
+  registrations: new Map(),
+  container: null,
+};
+globalThis.ServiceWorkerRegistration = ServiceWorkerRegistration;
+globalThis.ServiceWorkerContainer = ServiceWorkerContainer;
+if (globalThis.navigator && !globalThis.navigator.serviceWorker) {
+  const container = new ServiceWorkerContainer();
+  globalThis.__obscuraSW.container = container;
+  globalThis.navigator.serviceWorker = container;
 }
 
 if (typeof URLPattern === 'undefined') {
