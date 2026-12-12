@@ -17,6 +17,8 @@ stealth = ["obscura-net/stealth"]
 render = ["dep:obscura-render", "obscura-render/paint"]
 # Experimental WebGL1; runtime activation also requires OBSCURA_WEBGL_ENABLE=1.
 native-webgl = ["render", "dep:obscura-webgl"]
+# Real WebSocket transport for page JS (`new WebSocket()` with actual I/O).
+websocket = ["obscura-net/websocket"]
 
 [build-dependencies]
 deno_core = "0.414"

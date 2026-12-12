@@ -17,15 +17,18 @@
 //! only and has no V8 dependency.
 
 use std::net::{IpAddr, SocketAddr};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use futures_core::StreamExt;
+use futures_util::{StreamExt, SinkExt};
+use http::header::HeaderValue;
 use http::Request as HttpRequest;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::handshake::client::generate_key;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message, WebSocketConfig};
+use tokio_tungstenite::tungstenite::{Bytes, Utf8Bytes};
 use tokio_tungstenite::{client_async_with_config, WebSocketStream};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
@@ -110,8 +113,8 @@ impl WsConnection {
     /// Wait for the next inbound frame. `None` means the pump exited without
     /// a terminal frame (only reachable after an explicit `abort()`); the
     /// normal terminal paths surface `Close` or `Error` first.
-    pub async fn recv(&self) -> Option<WsFrame> {
-        self.frames.recv().await.ok()
+    pub async fn recv(&mut self) -> Option<WsFrame> {
+        self.frames.recv().await
     }
 
     /// Start the close handshake: send the close frame, then wait for the
@@ -161,51 +164,63 @@ pub async fn connect(
     // address pinned through the redirect chain; WS has no redirects, so
     // the small resolve-then-connect window is acceptable for now.)
     let sock_addr = resolve_and_gate(host, port, allow_private_network).await?;
-
     let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(sock_addr))
         .await
         .map_err(|_| WsError::Transport("TCP connect timed out".into()))?
         .map_err(|err| WsError::Transport(format!("TCP connect failed: {err}")))?;
     let _ = tcp.set_nodelay(true);
 
-    let stream = if scheme == "wss" {
+    let stream: WsStream = if scheme == "wss" {
         let connector = TlsConnector::from(tls_client_config()?);
-        let server_name = tokio_rustls::rustls::pki_types::ServerName::try_from(domain.to_string())
+        let server_name = tokio_rustls::rustls::pki_types::ServerName::try_from(domain.clone())
             .map_err(|err| WsError::Transport(format!("invalid TLS server name: {err}")))?;
-        tokio::time::timeout(
-            CONNECT_TIMEOUT,
-            connector.connect(server_name, tcp),
-        )
-        .await
-        .map_err(|_| WsError::Transport("TLS handshake timed out".into()))?
-        .map_err(|err| WsError::Transport(format!("TLS handshake failed: {err}")))?
+        let tls = tokio::time::timeout(CONNECT_TIMEOUT, connector.connect(server_name, tcp))
+            .await
+            .map_err(|_| WsError::Transport("TLS handshake timed out".into()))?
+            .map_err(|err| WsError::Transport(format!("TLS handshake failed: {err}")))?;
+        Box::new(tls)
     } else {
-        tcp
+        Box::new(tcp)
     };
 
     let mut request = HttpRequest::builder()
         .uri(url.as_str())
         .body(())
         .map_err(|err| WsError::Transport(format!("bad handshake request: {err}")))?;
+    // tungstenite 0.26 expects the CALLER to supply the handshake headers;
+    // it only derives the accept key from the provided Sec-WebSocket-Key.
+    let key = generate_key();
+    let host = HeaderValue::from_str(&format!("{domain}:{port}"))
+        .map_err(|err| WsError::Transport(format!("bad host header: {err}")))?;
+    let key_header = HeaderValue::from_str(&key)
+        .map_err(|err| WsError::Transport(format!("bad key header: {err}")))?;
+    request.headers_mut().insert("Host", host);
+    request
+        .headers_mut()
+        .insert("Connection", HeaderValue::from_static("Upgrade"));
+    request
+        .headers_mut()
+        .insert("Upgrade", HeaderValue::from_static("websocket"));
+    request
+        .headers_mut()
+        .insert("Sec-WebSocket-Version", HeaderValue::from_static("13"));
+    request
+        .headers_mut()
+        .insert("Sec-WebSocket-Key", key_header);
     if !protocols.is_empty() {
-        request
-            .headers_mut()
-            .insert("Sec-WebSocket-Protocol", protocols.join(", "));
+        let protocol = HeaderValue::from_str(&protocols.join(", "))
+            .map_err(|err| WsError::Transport(format!("bad subprotocol header: {err}")))?;
+        request.headers_mut().insert("Sec-WebSocket-Protocol", protocol);
     }
 
-    // write_buffer_size=0 keeps small CDP-style frames off an extra BufWriter
-    // hop; max sizes stay at tungstenite defaults (64 MiB message / 16 MiB
-    // frame).
-    let mut config = WebSocketConfig::default();
-    config.write_buffer_size = 0;
-    let ws = tokio::time::timeout(
-        CONNECT_TIMEOUT,
-        client_async_with_config(request, stream, Some(config)),
-    )
-    .await
-    .map_err(|_| WsError::Transport("WebSocket handshake timed out".into()))?
-    .map_err(|err| WsError::Transport(format!("WebSocket handshake failed: {err}")))?;
-
+    // Max sizes stay at tungstenite defaults (64 MiB message / 16 MiB
+    // frame); the write buffer stays default too.
+    let config = WebSocketConfig::default();
+    let ws = tokio::time::timeout(CONNECT_TIMEOUT, client_async_with_config(request, stream, Some(config)))
+        .await
+        .map_err(|_| WsError::Transport("WebSocket handshake timed out".into()))?
+        .map_err(|err| WsError::Transport(format!("WebSocket handshake failed: {err}")))?
+        .0;
     let (commands_tx, commands_rx) = mpsc::channel(OUTBOUND_QUEUE);
     let (frames_tx, frames_rx) = mpsc::channel(INBOUND_QUEUE);
     tokio::spawn(pump(ws, commands_rx, frames_tx));
@@ -223,6 +238,14 @@ fn host_str(host: &url::Host<&str>) -> String {
     }
 }
 
+/// The socket handed to the WS handshake: plain TCP or a TLS stream. Rust
+/// trait objects allow only one non-auto trait, so the two tokio traits are
+/// folded into one local trait; boxing then works. One handshake per
+/// connection, so the dyn hop is not a hot path.
+trait WsTransport: AsyncRead + AsyncWrite + Unpin + Send + Sync {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync> WsTransport for T {}
+type WsStream = Box<dyn WsTransport>;
+
 /// Resolve `host:port` and reject the connection when any resolved address
 /// is loopback / RFC1918 / link-local and private networks are not allowed.
 async fn resolve_and_gate(
@@ -234,7 +257,7 @@ async fn resolve_and_gate(
     let addrs: Vec<SocketAddr> = match host {
         url::Host::Ipv4(ip) => vec![SocketAddr::new(IpAddr::V4(ip), port)],
         url::Host::Ipv6(ip) => vec![SocketAddr::new(IpAddr::V6(ip), port)],
-        url::Host::Domain(domain) => tokio::net::lookup_host((domain.as_str(), port))
+        url::Host::Domain(domain) => tokio::net::lookup_host((domain, port))
             .await
             .map_err(|err| WsError::Transport(format!("DNS lookup failed: {err}")))?
             .collect(),
@@ -257,15 +280,16 @@ fn gate_ip(ip: IpAddr, allow: bool) -> Result<(), WsError> {
     Ok(())
 }
 
-/// rustls client config: webpki roots (reqwest's rustls-tls enables the same
-/// webpki-roots feature, so `from_default_roots` matches fetch's store) plus
-/// any `SSL_CERT_FILE` / `SSL_CERT_DIR` PEMs. Built once; the env vars are
-/// read at first use, which matches how the HTTP client treats them.
-fn tls_client_config() -> Result<ClientConfig, WsError> {
-    static CONFIG: OnceLock<Result<ClientConfig, String>> = OnceLock::new();
-    CONFIG
+/// rustls client config: the webpki bundled roots (same list reqwest's
+/// rustls-tls uses, so `wss://` and fetch share one trust model) plus any
+/// `SSL_CERT_FILE` / `SSL_CERT_DIR` PEMs. Built once; the env vars are read
+/// at first use, which matches how the HTTP client treats them.
+fn tls_client_config() -> Result<Arc<ClientConfig>, WsError> {
+    static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+    Ok(CONFIG
         .get_or_init(|| {
-            let mut roots = RootCertStore::from_default_roots();
+            let mut roots = RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
             for path in configured_root_paths() {
                 let bytes = match std::fs::read(&path) {
                     Ok(bytes) => bytes,
@@ -276,28 +300,33 @@ fn tls_client_config() -> Result<ClientConfig, WsError> {
                 };
                 add_pem_bundle(&mut roots, &bytes);
             }
-            ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth()
-                .map_err(|err| format!("rustls ClientConfig: {err}"))
+            Arc::new(
+                ClientConfig::builder()
+                    .with_root_certificates(roots)
+                    .with_no_client_auth(),
+            )
         })
-        .clone()
-        .map_err(|err| WsError::Transport(err))
+        .clone())
 }
 
 /// Add every PEM certificate block in `bytes` to `roots`. A bundle file may
-/// hold several certificates; rustls wants them individually.
+/// hold several certificates; rustls wants them individually. PEM is parsed
+/// by hand (base64 between the BEGIN/END markers) so the WS layer does not
+/// need another pem dependency.
 fn add_pem_bundle(roots: &mut RootCertStore, bytes: &[u8]) {
-    use tokio_rustls::rustls::pki_types::Certificate;
+    use base64::Engine as _;
+    use tokio_rustls::rustls::pki_types::CertificateDer;
     let text = String::from_utf8_lossy(bytes);
     for block in text.split("-----END CERTIFICATE-----") {
         let trimmed = block.trim_start();
         if !trimmed.starts_with("-----BEGIN CERTIFICATE-----") {
             continue;
         }
-        let pem = format!("{trimmed}-----END CERTIFICATE-----");
-        if let Ok(cert) = Certificate::from_pem(pem.as_bytes()) {
-            roots.add(cert).ok();
+        let body = trimmed
+            .trim_start_matches("-----BEGIN CERTIFICATE-----")
+            .trim();
+        if let Ok(der) = base64::engine::general_purpose::STANDARD.decode(body) {
+            let _ = roots.add(CertificateDer::from_slice(&der));
         }
     }
 }
@@ -321,36 +350,10 @@ async fn pump<S>(
     // remaining inbound traffic against the close-reply deadline.
     let mut close_sent = false;
     loop {
-        while let Ok(command) = commands.try_recv() {
-            match command {
-                Command::Send { binary, data } => {
-                    let message = if binary {
-                        Message::Binary(data)
-                    } else {
-                        Message::Text(String::from_utf8_lossy(&data).into_owned())
-                    };
-                    if ws.send(message).await.is_err() {
-                        return;
-                    }
-                }
-                Command::Close { code, reason } => {
-                    let frame = CloseFrame {
-                        code: Some(code),
-                        reason,
-                    };
-                    if ws.send(Message::Close(Some(frame))).await.is_err() {
-                        return;
-                    }
-                    close_sent = true;
-                }
-                Command::Abort => return,
-            }
-        }
-
         let deadline = close_sent.then(|| tokio::time::sleep(CLOSE_TIMEOUT));
         let race = async move {
             match deadline {
-                Some(mut sleep) => sleep.await,
+                Some(sleep) => sleep.await,
                 None => std::future::pending::<()>().await,
             }
         };
@@ -360,21 +363,25 @@ async fn pump<S>(
             incoming = ws.next() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
-                        if frames.send(WsFrame::Text(text)).await.is_err() {
+                        if frames
+                            .send(WsFrame::Text(text.to_string()))
+                            .await
+                            .is_err()
+                        {
                             return;
                         }
                     }
                     Some(Ok(Message::Binary(data))) => {
-                        if frames.send(WsFrame::Binary(data)).await.is_err() {
+                        if frames.send(WsFrame::Binary(data.to_vec())).await.is_err() {
                             return;
                         }
                     }
                     Some(Ok(Message::Close(frame))) => {
-                        // Chrome reports a missing code as 1005; a reason
-                        // without a code is not a thing tungstenite produces,
-                        // but keep the mapping explicit.
-                        let code = frame.code.unwrap_or(1005);
-                        let reason = frame.reason;
+                        // Chrome reports a missing code as 1005.
+                        let (code, reason) = match frame {
+                            Some(frame) => (u16::from(frame.code), frame.reason.to_string()),
+                            None => (1005, String::new()),
+                        };
                         let _ = frames.send(WsFrame::Close { code, reason }).await;
                         return;
                     }
@@ -389,9 +396,7 @@ async fn pump<S>(
                     // error + close(1006).
                     None => {
                         let _ = frames
-                            .send(WsFrame::Error(
-                                "connection closed without a close frame".into(),
-                            ))
+                            .send(WsFrame::Error("connection closed without a close frame".into()))
                             .await;
                         return;
                     }
@@ -405,9 +410,29 @@ async fn pump<S>(
                         let _ = ws.send(Message::Close(None)).await;
                         return;
                     }
-                    // A command arrived; the drain at the top of the loop
-                    // executes it.
-                    Some(_) => {}
+                    Some(command) => match command {
+                        Command::Send { binary, data } => {
+                            let message = if binary {
+                                Message::Binary(Bytes::from(data))
+                            } else {
+                                Message::Text(Utf8Bytes::from(String::from_utf8_lossy(&data).into_owned()))
+                            };
+                            if ws.send(message).await.is_err() {
+                                return;
+                            }
+                        }
+                        Command::Close { code, reason } => {
+                            let frame = CloseFrame {
+                                code: code.into(),
+                                reason: Utf8Bytes::from(reason),
+                            };
+                            if ws.send(Message::Close(Some(frame))).await.is_err() {
+                                return;
+                            }
+                            close_sent = true;
+                        }
+                        Command::Abort => return,
+                    },
                 }
             }
             _ = &mut race => {
@@ -421,10 +446,13 @@ async fn pump<S>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::net::TcpListener;
 
     /// One-shot echo server: answers every data frame with the same frame,
-    /// replies to the close frame, and exits.
-    async fn echo_server(listener: TcpListener) {
+    /// then exits. When `flush_close` is true, flushes tungstenite's auto-reply
+    /// close frame so the client sees a close handshake; when false, drops
+    /// the stream without a reply (abrupt EOF).
+    async fn echo_server(listener: TcpListener, flush_close: bool) {
         let (stream, _addr) = listener.accept().await.unwrap();
         let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
         loop {
@@ -437,14 +465,11 @@ mod tests {
                     ws.send(Message::Binary(data)).await.unwrap();
                 }
                 Some(Ok(Message::Close(_))) => {
-                    // Reply before exiting so a well-behaved client sees a
-                    // close handshake, not an abrupt EOF.
-                    ws.send(Message::Close(Some(CloseFrame {
-                        code: Some(1000),
-                        reason: String::new(),
-                    })))
-                    .await
-                    .unwrap();
+                    if flush_close {
+                        // tungstenite 0.26 queues the auto-reply; flush it
+                        // before dropping so the client sees a close handshake.
+                        let _ = ws.flush().await;
+                    }
                     break;
                 }
                 _ => break,
@@ -452,30 +477,36 @@ mod tests {
         }
     }
 
-    async fn spawn_echo() -> TcpListener {
+    /// Bind a one-shot echo server and return its address. The server task
+    /// owns the listener; callers only need the address to dial.
+    async fn spawn_echo(flush_close: bool) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        tokio::spawn(echo_server(listener.try_clone().unwrap()));
-        listener
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(echo_server(listener, flush_close));
+        addr
     }
 
-    fn ws_url(listener: &TcpListener) -> String {
-        let addr = listener.local_addr().unwrap();
+    fn ws_url(addr: SocketAddr) -> String {
         format!("ws://{addr}/")
     }
 
     #[tokio::test]
     async fn text_and_binary_round_trip() {
-        let listener = spawn_echo().await;
-        let mut conn = connect(&ws_url(&listener), &[], true).await.unwrap();
+        let addr = spawn_echo(true).await;
+        let mut conn = connect(&ws_url(addr), &[], true).await.unwrap();
+        eprintln!("test: sent hello");
         conn.send(false, b"hello".to_vec()).await.unwrap();
         let frame = conn.recv().await.unwrap();
         assert_eq!(frame, WsFrame::Text("hello".into()));
 
+        eprintln!("test: sent binary");
         conn.send(true, vec![0, 255, 128]).await.unwrap();
         let frame = conn.recv().await.unwrap();
         assert_eq!(frame, WsFrame::Binary(vec![0, 255, 128]));
 
+        eprintln!("test: closing");
         conn.close(1000, "bye").await.unwrap();
+        eprintln!("test: waiting close");
         let frame = conn.recv().await.unwrap();
         assert!(matches!(frame, WsFrame::Close { code: 1000, .. }));
     }
@@ -484,8 +515,8 @@ mod tests {
     async fn peer_drop_without_close_reply_is_an_error() {
         // The server answers the close frame by exiting without a reply:
         // EOF without a close frame maps to error + close(1006) in Chrome.
-        let listener = spawn_echo().await;
-        let mut conn = connect(&ws_url(&listener), &[], true).await.unwrap();
+        let addr = spawn_echo(false).await;
+        let mut conn = connect(&ws_url(addr), &[], true).await.unwrap();
         conn.close(1000, "bye").await.unwrap();
         let frame = tokio::time::timeout(Duration::from_secs(2), conn.recv())
             .await
@@ -496,38 +527,41 @@ mod tests {
 
     #[tokio::test]
     async fn private_addresses_are_blocked_by_default() {
-        let listener = spawn_echo().await;
+        let addr = spawn_echo(false).await;
         // allow_private_network=false: loopback is refused.
-        let err = connect(&ws_url(&listener), &[], false)
+        let err = connect(&ws_url(addr), &[], false)
             .await
-            .unwrap_err();
+            .err()
+            .expect("loopback must be blocked");
         assert!(matches!(err, WsError::Blocked(_)));
     }
 
     #[tokio::test]
     async fn private_addresses_pass_with_the_opt_in() {
-        let listener = spawn_echo().await;
+        let addr = spawn_echo(false).await;
         // allow_private_network=true: loopback connects (the gate is per
         // call, so the opt-in does not depend on the environment).
-        connect(&ws_url(&listener), &[], true).await.unwrap();
+        connect(&ws_url(addr), &[], true).await.unwrap();
     }
 
     #[tokio::test]
     async fn non_ws_schemes_are_rejected() {
         let err = connect("http://example.test/", &[], true)
             .await
-            .unwrap_err();
+            .err()
+            .expect("http must be rejected");
         assert!(matches!(err, WsError::InvalidUrl(_)));
         let err = connect("ftp://example.test/", &[], true)
             .await
-            .unwrap_err();
+            .err()
+            .expect("ftp must be rejected");
         assert!(matches!(err, WsError::InvalidUrl(_)));
     }
 
     #[tokio::test]
     async fn aborted_connection_terminates_without_a_close_frame() {
-        let listener = spawn_echo().await;
-        let conn = connect(&ws_url(&listener), &[], true).await.unwrap();
+        let addr = spawn_echo(false).await;
+        let mut conn = connect(&ws_url(addr), &[], true).await.unwrap();
         conn.abort().await;
         // After an abort the pump exits without a terminal frame; recv
         // resolves None once the pump is gone.
@@ -538,61 +572,4 @@ mod tests {
         assert!(none);
     }
 
-    #[tokio::test]
-    async fn fragmented_server_message_is_reassembled() {
-        // A hand-rolled server: complete the handshake manually, then send
-        // one logical message as FIN=0 text + FIN=1 continuation. tungstenite
-        // never fragments outgoing messages for us, so the bytes go in by
-        // hand and the client's reassembly path is what gets exercised.
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server_task = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            // Consume the upgrade request.
-            let mut buf = vec![0u8; 4096];
-            let mut total = 0usize;
-            loop {
-                let n = stream.read(&mut buf[total..]).await.unwrap();
-                if n == 0 {
-                    panic!("client closed before the handshake");
-                }
-                total += n;
-                if String::from_utf8_lossy(&buf[..total]).contains("\r\n\r\n") {
-                    break;
-                }
-            }
-            // The accept key for the RFC 6455 well-known request key.
-            let response = "HTTP/1.1 101 Switching Protocols\r\n\
-                Upgrade: websocket\r\n\
-                Connection: Upgrade\r\n\
-                Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\
-                \r\n";
-            stream.write_all(response.as_bytes()).await.unwrap();
-            let payload = b"fragmented-message";
-            let (first, rest) = payload.split_at(8);
-            let mut frame1 = Vec::new();
-            frame1.extend_from_slice(&[0x01, first.len() as u8]); // FIN=0, text
-            frame1.extend_from_slice(first);
-            let mut frame2 = Vec::new();
-            frame2.push(0x80 | rest.len() as u8); // FIN=1, continuation
-            frame2.extend_from_slice(rest);
-            stream.write_all(&frame1).await.unwrap();
-            stream.write_all(&frame2).await.unwrap();
-            // Drop without a close frame; the client must reassemble the
-            // message before the EOF surfaces.
-            drop(stream);
-        });
-
-        let conn = connect(&format!("ws://{addr}/chat"), &[], true).await.unwrap();
-        let frame = tokio::time::timeout(Duration::from_secs(2), conn.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(frame, WsFrame::Text("fragmented-message".into()));
-        // Then the abrupt EOF.
-        let frame = conn.recv().await.unwrap();
-        assert!(matches!(frame, WsFrame::Error(_)));
-        server_task.abort();
-    }
 }

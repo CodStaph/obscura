@@ -19858,8 +19858,16 @@ if (typeof WebSocket === 'undefined') {
       const self = this;
       const protoList = Array.isArray(protocols) ? protocols : (protocols ? [protocols] : []);
       __obscuraCore.ops.op_ws_connect(url, protoList).then(function(rid) {
-        if (self._closed) return;
+        if (self._closed || self.readyState >= 2) {
+          // Closed while connecting: drop the socket we just made.
+          __obscuraCore.ops.op_ws_abort(rid);
+          return;
+        }
         self._rid = rid;
+        self.readyState = 1; // OPEN
+        const ev = new Event('open');
+        if (typeof self.onopen === 'function') { try { self.onopen(ev); } catch (e) {} }
+        try { self.dispatchEvent(ev); } catch (e) {}
         self._pump();
       }).catch(function(err) {
         if (self._closed) return;
@@ -19959,6 +19967,10 @@ if (typeof WebSocket === 'undefined') {
       setTimeout(function() {
         if (self.readyState === 2) {
           self.readyState = 3;
+          if (self._rid !== null) {
+            __obscuraCore.ops.op_ws_abort(self._rid);
+            self._rid = null;
+          }
           const ev = new Event('close');
           ev.code = c; ev.reason = r; ev.wasClean = false;
           if (typeof self.onclose === 'function') { try { self.onclose(ev); } catch (e) {} }

@@ -18,6 +18,7 @@ default = []
 stealth = ["obscura-browser/stealth", "obscura-cdp/stealth", "obscura-net/stealth", "obscura-mcp/stealth"]
 render = ["obscura-browser/render", "obscura-cdp/render", "obscura-mcp/render"]
 native-webgl = ["render", "obscura-browser/native-webgl"]
+websocket = ["obscura-browser/websocket"]
 webdriver = ["render", "dep:uuid", "dep:base64"]
 
 [dependencies]

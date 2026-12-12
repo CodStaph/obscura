@@ -8,9 +8,10 @@ repository.workspace = true
 [features]
 default = []
 stealth = ["wreq", "wreq-util", "futures-util"]
-# WebSocket transport (websocket.rs) is WIP and not yet compile-clean against
-# the pinned tungstenite; keep it out of default builds until it is.
-websocket = ["tokio-tungstenite", "futures-core", "http"]
+# Real WebSocket transport for page JS (`new WebSocket()` with actual I/O).
+# Uses tokio-tungstenite for the RFC 6455 state machine and tokio-rustls
+# for wss://. Off by default so the scraping build stays lean.
+websocket = ["tokio-tungstenite", "futures-core", "futures-util", "http"]
 
 [dependencies]
 obscura-ssrf = { workspace = true }

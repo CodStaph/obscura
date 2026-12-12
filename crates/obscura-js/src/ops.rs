@@ -9390,7 +9390,165 @@ fn op_frame_name(state: &OpState, context_id: u32, #[string] value: Option<Strin
     })
 }
 
+#[cfg(feature = "websocket")]
+use obscura_net::websocket::{self, WsConnection, WsFrame};
+
+/// A live WebSocket connection stored in the resource table.
+///
+/// The mutex is a tokio lock, not a `RefCell`: every accessor below awaits
+/// inside the critical section, and a `RefMut` held across an await point
+/// makes any concurrent op (or the resource's own `close`) panic with
+/// "already borrowed". A panic raised here unwinds through V8's FFI frame and
+/// aborts the process, so the borrow must not be a `RefCell`.
+#[cfg(feature = "websocket")]
+struct WsResource(tokio::sync::Mutex<Option<WsConnection>>);
+
+#[cfg(feature = "websocket")]
+impl Resource for WsResource {
+    fn close(self: Rc<Self>) {
+        if let Ok(mut slot) = self.0.try_lock() {
+            slot.take();
+        }
+    }
+}
+
+/// Look up the connection resource for `rid`, or a JS error when it is gone.
+#[cfg(feature = "websocket")]
+fn ws_resource(
+    state: &Rc<RefCell<OpState>>,
+    rid: u32,
+) -> Result<Rc<WsResource>, deno_error::JsErrorBox> {
+    state
+        .borrow()
+        .resource_table
+        .get::<WsResource>(rid)
+        .map(|resource| resource.clone())
+        .map_err(|_| deno_error::JsErrorBox::generic("WebSocket resource not found"))
+}
+
+/// Connect to `url` and return a resource id for the live connection.
+#[cfg(feature = "websocket")]
+#[op2]
+async fn op_ws_connect(
+    state: Rc<RefCell<OpState>>,
+    #[string] url: String,
+    #[serde] protocols: Vec<String>,
+) -> Result<u32, deno_error::JsErrorBox> {
+    // deno_core polls this op inside a V8 FFI frame. Reaching tokio I/O
+    // (hostname resolution, socket connect) without a runtime current panics,
+    // and that panic cannot unwind through V8: it aborts the process instead
+    // of surfacing as a JS error. Enter one for the length of the op.
+    let _tokio = crate::runtime::enter_tokio_context();
+    let allow_private_network = state
+        .borrow()
+        .borrow::<SharedState>()
+        .borrow()
+        .http_client
+        .as_ref()
+        .is_some_and(|client| client.allow_private_network);
+    let proto_refs: Vec<&str> = protocols.iter().map(|s| s.as_str()).collect();
+    let conn = websocket::connect(&url, &proto_refs, allow_private_network)
+        .await
+        .map_err(|e| deno_error::JsErrorBox::generic(e.to_string()))?;
+    let rid = state.borrow_mut().resource_table.add(WsResource(tokio::sync::Mutex::new(Some(conn))));
+    Ok(rid)
+}
+
+/// Send a data frame. `binary` selects binary vs text.
+#[cfg(feature = "websocket")]
+#[op2]
+async fn op_ws_send(
+    state: Rc<RefCell<OpState>>,
+    rid: u32,
+    binary: bool,
+    #[buffer] data: JsBuffer,
+) -> Result<(), deno_error::JsErrorBox> {
+    // deno_core polls this op inside a V8 FFI frame. Reaching tokio I/O
+    // (hostname resolution, socket connect) without a runtime current panics,
+    // and that panic cannot unwind through V8: it aborts the process instead
+    // of surfacing as a JS error. Enter one for the length of the op.
+    let _tokio = crate::runtime::enter_tokio_context();
+    let resource = ws_resource(&state, rid)?;
+    let mut slot = resource.0.lock().await;
+    let conn = slot
+        .as_mut()
+        .ok_or_else(|| deno_error::JsErrorBox::generic("WebSocket connection already closed"))?;
+    conn.send(binary, data.to_vec())
+        .await
+        .map_err(|e| deno_error::JsErrorBox::generic(e.to_string()))
+}
+
+/// Receive the next inbound frame. Returns a JSON string.
+/// Returns "null" when the pump exited without a terminal frame.
+#[cfg(feature = "websocket")]
+#[op2]
+#[string]
+async fn op_ws_recv(
+    state: Rc<RefCell<OpState>>,
+    rid: u32,
+) -> Result<String, deno_error::JsErrorBox> {
+    // deno_core polls this op inside a V8 FFI frame. Reaching tokio I/O
+    // (hostname resolution, socket connect) without a runtime current panics,
+    // and that panic cannot unwind through V8: it aborts the process instead
+    // of surfacing as a JS error. Enter one for the length of the op.
+    let _tokio = crate::runtime::enter_tokio_context();
+    let resource = ws_resource(&state, rid)?;
+    let mut slot = resource.0.lock().await;
+    let conn = slot
+        .as_mut()
+        .ok_or_else(|| deno_error::JsErrorBox::generic("WebSocket connection already closed"))?;
+    let frame = match conn.recv().await {
+        None => return Ok("null".to_string()),
+        Some(WsFrame::Text(text)) => serde_json::json!({"type":"text","data":text}),
+        Some(WsFrame::Binary(data)) => serde_json::json!({"type":"binary","data":BASE64.encode(&data)}),
+        Some(WsFrame::Close { code, reason }) => serde_json::json!({"type":"close","code":code,"reason":reason}),
+        Some(WsFrame::Error(msg)) => serde_json::json!({"type":"error","message":msg}),
+    };
+    Ok(serde_json::to_string(&frame).unwrap_or_else(|_| "null".to_string()))
+}
+
+/// Start the close handshake.
+#[cfg(feature = "websocket")]
+#[op2]
+async fn op_ws_close(
+    state: Rc<RefCell<OpState>>,
+    rid: u32,
+    code: u16,
+    #[string] reason: String,
+) -> Result<(), deno_error::JsErrorBox> {
+    // deno_core polls this op inside a V8 FFI frame. Reaching tokio I/O
+    // (hostname resolution, socket connect) without a runtime current panics,
+    // and that panic cannot unwind through V8: it aborts the process instead
+    // of surfacing as a JS error. Enter one for the length of the op.
+    let _tokio = crate::runtime::enter_tokio_context();
+    let resource = ws_resource(&state, rid)?;
+    let mut slot = resource.0.lock().await;
+    let conn = slot
+        .as_mut()
+        .ok_or_else(|| deno_error::JsErrorBox::generic("WebSocket connection already closed"))?;
+    conn.close(code, &reason)
+        .await
+        .map_err(|e| deno_error::JsErrorBox::generic(e.to_string()))
+}
+
+/// Drop the socket immediately.
+#[cfg(feature = "websocket")]
+#[op2]
+async fn op_ws_abort(state: Rc<RefCell<OpState>>, rid: u32) {
+    let Ok(resource) = ws_resource(&state, rid) else {
+        return;
+    };
+    if let Ok(mut slot) = resource.0.try_lock() {
+        slot.take();
+    };
+}
+
 pub fn build_extension() -> Extension {
+    // deno_core polls this op inside a V8 FFI frame. Reaching tokio I/O
+    // (hostname resolution, socket connect) without a runtime current panics,
+    // and that panic cannot unwind through V8: it aborts the process instead
+    // of surfacing as a JS error. Enter one for the length of the op.
+    let _tokio = crate::runtime::enter_tokio_context();
     let mut ops = vec![
         op_dom(),
         op_dom_link(),
@@ -9499,6 +9657,14 @@ pub fn build_extension() -> Extension {
         ops.push(op_scroll_to());
         ops.push(op_waapi_create());
         ops.push(op_waapi_control());
+    }
+    #[cfg(feature = "websocket")]
+    {
+        ops.push(op_ws_connect());
+        ops.push(op_ws_send());
+        ops.push(op_ws_recv());
+        ops.push(op_ws_close());
+        ops.push(op_ws_abort());
     }
     ops.push(op_frame_preload_scripts());
     Extension {
