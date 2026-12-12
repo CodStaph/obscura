@@ -110,12 +110,15 @@ static SUPPORTED_SIG_ALGS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms
         // src/rsa1024.rs). These must come FIRST: webpki scans the list
         // linearly and ring's 2048+ algorithms return a plain InvalidSignature
         // for a 1024-bit key, which short-circuits the scan before later
-        // entries are tried. Only needed for certificate chain verification;
-        // the handshake-signature `mapping` below intentionally stays at 2048+
-        // so a 1024-bit *leaf* key still cannot sign TLS handshakes.
-        webpki_algs::RSA_PKCS1_1024_2048_SHA256,
-        webpki_algs::RSA_PKCS1_1024_2048_SHA384,
-        webpki_algs::RSA_PKCS1_1024_2048_SHA512,
+        // entries are tried. The 1024_8192 variants cover the full 1024-8192
+        // key range via the pure-Rust `rsa` crate (ring refuses below 2048),
+        // so issuer keys of any size in that window verify here; only needed
+        // for certificate chain verification; the handshake-signature
+        // `mapping` below intentionally stays at 2048+ so a 1024-bit
+        // *leaf* key still cannot sign TLS handshakes.
+        webpki_algs::RSA_PKCS1_1024_8192_SHA256,
+        webpki_algs::RSA_PKCS1_1024_8192_SHA384,
+        webpki_algs::RSA_PKCS1_1024_8192_SHA512,
         webpki_algs::ECDSA_P256_SHA256,
         webpki_algs::ECDSA_P256_SHA384,
         webpki_algs::ECDSA_P384_SHA256,

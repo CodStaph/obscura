@@ -121,7 +121,7 @@ pub mod ring {
     // Obscura-local: 1024-bit RSA verification (see src/rsa1024.rs).
     #[cfg(feature = "alloc")]
     pub use super::rsa1024::{
-        RSA_PKCS1_1024_2048_SHA256, RSA_PKCS1_1024_2048_SHA384, RSA_PKCS1_1024_2048_SHA512,
+        RSA_PKCS1_1024_8192_SHA256, RSA_PKCS1_1024_8192_SHA384, RSA_PKCS1_1024_8192_SHA512,
     };
 }
 
@@ -146,11 +146,11 @@ pub mod aws_lc_rs {
 pub static ALL_VERIFICATION_ALGS: &[&dyn pki_types::SignatureVerificationAlgorithm] = &[
     // Obscura-local: 1024-bit RSA PKCS#1 v1.5 (see src/rsa1024.rs).
     #[cfg(feature = "alloc")]
-    rsa1024::RSA_PKCS1_1024_2048_SHA256,
+    rsa1024::RSA_PKCS1_1024_8192_SHA256,
     #[cfg(feature = "alloc")]
-    rsa1024::RSA_PKCS1_1024_2048_SHA384,
+    rsa1024::RSA_PKCS1_1024_8192_SHA384,
     #[cfg(feature = "alloc")]
-    rsa1024::RSA_PKCS1_1024_2048_SHA512,
+    rsa1024::RSA_PKCS1_1024_8192_SHA512,
     #[cfg(feature = "ring")]
     ring::ECDSA_P256_SHA256,
     #[cfg(feature = "ring")]

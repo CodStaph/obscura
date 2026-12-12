@@ -19857,7 +19857,18 @@ if (typeof WebSocket === 'undefined') {
       // Kick off the async connect; the pump starts once we have a rid.
       const self = this;
       const protoList = Array.isArray(protocols) ? protocols : (protocols ? [protocols] : []);
-      __obscuraCore.ops.op_ws_connect(url, protoList).then(function(rid) {
+      // Engine built without the `websocket` feature: no transport op exists
+      // and the call throws synchronously. Degrade like a failed connection
+      // (async error + close via the catch path below) instead of letting
+      // the TypeError escape the constructor, which would break page JS
+      // that merely constructs a socket it never uses.
+      let connect;
+      try {
+        connect = __obscuraCore.ops.op_ws_connect(url, protoList);
+      } catch (err) {
+        connect = Promise.reject(err);
+      }
+      connect.then(function(rid) {
         if (self._closed || self.readyState >= 2) {
           // Closed while connecting: drop the socket we just made.
           __obscuraCore.ops.op_ws_abort(rid);

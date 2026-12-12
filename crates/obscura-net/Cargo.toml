@@ -45,7 +45,7 @@ http = { version = "1", optional = true }
 # The bundled root list, to tell "this issuer is not trusted" apart from
 # "this issuer is trusted but the DER differs". Same crate version reqwest's
 # rustls-tls pulls, so no extra build.
-webpki-roots = "0.26"
+webpki-roots = "1"
 psl = "2"
 futures-util = { version = "0.3", optional = true }
 # wreq and wreq-util are pre-release crates whose API changes between rc builds

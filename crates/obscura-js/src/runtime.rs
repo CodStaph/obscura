@@ -26796,6 +26796,13 @@ mod tests {
     }
 
     #[test]
+    // Requires the `websocket` feature: the snippet constructs a real
+    // `new WebSocket()`, whose constructor calls `op_ws_connect` (registered
+    // only under that feature). Without it the constructor throws a
+    // TypeError that the eval wrapper swallows as null. The demotion
+    // semantics under test are still covered by the other nine targets when
+    // the feature is on; run this test with `--features websocket`.
+    #[cfg(feature = "websocket")]
     fn custom_event_targets_demote_redispatched_browser_events() {
         let mut rt = setup_runtime("<html><body></body></html>");
         let result = rt.evaluate(r#"(() => {
@@ -26815,6 +26822,33 @@ mod tests {
         })()"#).unwrap();
         assert_eq!(result, serde_json::json!([[true,false],[true,false],[true,false],[true,false],[true,false],
             [true,false],[true,false],[true,false],[true,false],[true,false]]));
+    }
+
+    // Engine built without the `websocket` feature: the constructor must
+    // not throw; it degrades like a failed connection (async error +
+    // close 1006) via the Promise.reject path in bootstrap.js.
+    #[cfg(not(feature = "websocket"))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn websocket_constructor_degrades_without_transport_op() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt
+            .evaluate_for_cdp(
+                r#"(() => {
+                    const log = [];
+                    const ws = new WebSocket('ws://example.test/');
+                    log.push(['state_after_construct', ws.readyState]);
+                    ws.addEventListener('error', e => log.push(['error'])); 
+                    ws.addEventListener('close', e => log.push(['close', e.code, e.wasClean]));
+                    return new Promise(resolve => setTimeout(() => resolve(log), 0));
+                })()"#,
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(!result.thrown);
+        let log = result.value.expect("log array returned");
+        assert_eq!(log, serde_json::json!([["state_after_construct", 0], ["error"], ["close", 1006, false]]));
     }
 
     #[test]

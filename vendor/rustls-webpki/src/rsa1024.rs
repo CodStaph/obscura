@@ -23,11 +23,13 @@ use rsa::signature::Verifier;
 use rsa::traits::PublicKeyParts;
 use rsa::RsaPublicKey;
 
-/// Key-size window this module accepts: 1024 to 2048 bits. Larger keys are
-/// already covered by the upstream 2048_8192 algorithms; smaller keys stay
+/// Key-size window this module accepts: 1024 to 8192 bits. Upstream's
+/// 2048_8192 algorithms cover 2048+ via ring, but ring refuses to verify
+/// below 2048, so this module (pure-Rust `rsa` crate, which accepts any key
+/// size) covers the full 1024-8192 range itself; keys above 8192 stay
 /// rejected everywhere.
 const MIN_BITS: usize = 1024;
-const MAX_BITS: usize = 2048;
+const MAX_BITS: usize = 8192;
 
 struct Rsa1024Algorithm<D> {
     public_key_alg_id: AlgorithmIdentifier,
@@ -77,24 +79,24 @@ where
     }
 }
 
-/// RSA PKCS#1 1.5 signatures using SHA-256 for keys of 1024-2048 bits.
-pub static RSA_PKCS1_1024_2048_SHA256: &dyn SignatureVerificationAlgorithm =
+/// RSA PKCS#1 1.5 signatures using SHA-256 for keys of 1024-8192 bits.
+pub static RSA_PKCS1_1024_8192_SHA256: &dyn SignatureVerificationAlgorithm =
     &Rsa1024Algorithm::<rsa::sha2::Sha256> {
         public_key_alg_id: alg_id::RSA_ENCRYPTION,
         signature_alg_id: alg_id::RSA_PKCS1_SHA256,
         _digest: core::marker::PhantomData,
     };
 
-/// RSA PKCS#1 1.5 signatures using SHA-384 for keys of 1024-2048 bits.
-pub static RSA_PKCS1_1024_2048_SHA384: &dyn SignatureVerificationAlgorithm =
+/// RSA PKCS#1 1.5 signatures using SHA-384 for keys of 1024-8192 bits.
+pub static RSA_PKCS1_1024_8192_SHA384: &dyn SignatureVerificationAlgorithm =
     &Rsa1024Algorithm::<rsa::sha2::Sha384> {
         public_key_alg_id: alg_id::RSA_ENCRYPTION,
         signature_alg_id: alg_id::RSA_PKCS1_SHA384,
         _digest: core::marker::PhantomData,
     };
 
-/// RSA PKCS#1 1.5 signatures using SHA-512 for keys of 1024-2048 bits.
-pub static RSA_PKCS1_1024_2048_SHA512: &dyn SignatureVerificationAlgorithm =
+/// RSA PKCS#1 1.5 signatures using SHA-512 for keys of 1024-8192 bits.
+pub static RSA_PKCS1_1024_8192_SHA512: &dyn SignatureVerificationAlgorithm =
     &Rsa1024Algorithm::<rsa::sha2::Sha512> {
         public_key_alg_id: alg_id::RSA_ENCRYPTION,
         signature_alg_id: alg_id::RSA_PKCS1_SHA512,
