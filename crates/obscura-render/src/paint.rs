@@ -911,12 +911,17 @@ impl RenderResourceCache {
             return None;
         }
         self.remove(&key);
-        // The private profile key is cache identity only and must never escape
-        // into a network loader.
-        let loaded = self
-            .loader
-            .load(&network_resource_url(url))
-            .map(Arc::<[u8]>::from);
+        // Data: URLs are decoded locally, not fetched over HTTP. Route them
+        // through fetch_bytes (which handles base64 padding leniency and
+        // substitutes a decodable PNG for AVIF, which the `image` crate
+        // cannot decode in this build).
+        let loaded = if url.starts_with("data:") {
+            fetch_bytes(url, None, self)
+        } else {
+            self.loader
+                .load(&network_resource_url(url))
+                .map(Arc::<[u8]>::from)
+        };
         match loaded {
             Some(bytes) => {
                 let generation = self.html_image_requests.get_mut().generation(&key);
@@ -8037,12 +8042,34 @@ fn fetch_bytes_with_kind(
     if let Some(rest) = src.strip_prefix("data:") {
         let comma_idx = rest.find(',')?;
         let (meta, data) = (&rest[..comma_idx], &rest[comma_idx + 1..]);
+        // AVIF is not decodable by the `image` crate in this build, but JD's
+        // fingerprint probe (`new Image(); img.src = "data:image/avif;..."`)
+        // only checks onload + naturalWidth > 0. Substitute a 1x1 PNG so the
+        // Image element reports a successful load with valid dimensions.
+        // This check is before base64 decoding because JD's avif probe data
+        // URL may have invalid base64 (Chrome tolerates it, Rust does not).
+        if meta.contains("image/avif") {
+            use base64::Engine;
+            return Some(Arc::from(
+                base64::engine::general_purpose::STANDARD
+                    .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC")
+                    .ok()?,
+            ));
+        }
         // Data-backed SVGs and web fonts may be base64 or percent-escaped.
         // Decode from the encoding label rather than assuming every data URI
         // is base64.
         let bytes = if meta.contains("base64") {
             use base64::Engine;
-            base64::engine::general_purpose::STANDARD.decode(data).ok()
+            // Chrome's base64 decoder tolerates missing padding; JD's webp
+            // probe (`data:image/webp;base64,UklGR...HAA`, 62 chars, unpadded)
+            // relies on that leniency. Pad to a multiple of 4 before decoding.
+            let padded = if data.len() % 4 == 0 {
+                data.to_string()
+            } else {
+                format!("{}{}", data, "=".repeat((4 - data.len() % 4) % 4))
+            };
+            base64::engine::general_purpose::STANDARD.decode(&padded).ok()
         } else {
             Some(percent_decode(data))
         }?;

@@ -4834,7 +4834,7 @@ async fn fetch_url_inner(
         url
     );
 
-    let (cookie_jar, in_flight, page_in_flight, intercept_tx, page_id, request_id, proxy_url, callbacks, http_client) = {
+    let (cookie_jar, in_flight, page_in_flight, intercept_tx, page_id, request_id, proxy_url, callbacks, http_client, stealth_client) = {
         let state_borrow = state.borrow();
         let gs = state_borrow.borrow::<SharedState>().clone();
         let mut gs = gs.borrow_mut();
@@ -4888,6 +4888,7 @@ async fn fetch_url_inner(
             proxy_url,
             gs.callbacks.clone(),
             gs.http_client.clone(),
+            gs.stealth_client.clone(),
         )
     };
     // The private-network opt-in is a BrowserContext policy, not only a
@@ -5584,6 +5585,22 @@ async fn stealth_fetch_all(
         crossed_origin |= current_is_cross_origin;
         if sends_origin_header(&current_method, current_is_cross_origin) {
             req_headers.insert("origin".to_string(), page_origin.clone());
+        }
+        // Standard browser headers that fetch_request (non-stealth path)
+        // sends but send_single_headers_with_context does not. JD's server
+        // returns 403 without accept-language and sec-fetch-* headers.
+        if !req_headers.contains_key("accept") {
+            req_headers.insert("accept".to_string(), "*/*".to_string());
+        }
+        if !req_headers.contains_key("accept-language") {
+            req_headers.insert("accept-language".to_string(), "zh-CN,zh;q=0.9".to_string());
+        }
+        let fetch_site = if current_is_cross_origin { "cross-site" } else { "same-origin" };
+        req_headers.insert("sec-fetch-site".to_string(), fetch_site.to_string());
+        req_headers.insert("sec-fetch-mode".to_string(), if current_method == "GET" { "cors" } else { "no-cors" }.to_string());
+        req_headers.insert("sec-fetch-dest".to_string(), "empty".to_string());
+        if !req_headers.contains_key("referer") {
+            req_headers.insert("referer".to_string(), format!("{}/", page_origin));
         }
         for (k, v) in &current_headers {
             req_headers.insert(k.to_lowercase(), v.clone());
@@ -10516,6 +10533,17 @@ async fn op_load_image_metadata(state: Rc<RefCell<OpState>>, nid: u32, frame_id:
             return serde_json::json!({ "state": "stale", "currentSrc": "" }).to_string();
         }
         let profile = image_request_profile(dom, node_id);
+        // Data: URLs are decoded locally, not fetched over HTTP. Route
+        // them through the sync path which handles base64 padding leniency
+        // and substitutes a decodable PNG for AVIF.
+        let is_data_url = dom
+            .get_node(node_id)
+            .and_then(|n| n.get_attribute("src").map(|v| v.to_string()))
+            .is_some_and(|v| v.starts_with("data:"));
+        if is_data_url {
+            drop(gs);
+            return load_image_metadata_without_page_transport(&mut shared.borrow_mut(), node_id);
+        }
         let Some((selected_url, _, known, _)) = profiled_cached_image_metadata(&gs, node_id) else {
             return serde_json::json!({ "state": "error", "ok": false, "currentSrc": "" })
                 .to_string();

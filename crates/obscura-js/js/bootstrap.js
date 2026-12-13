@@ -18442,7 +18442,16 @@ const _canvasOperations = {
   toDataURL(type = 'image/png', quality = undefined) {
     if (!_canvasHas(this)) return _canvasForeign(this, 'toDataURL', arguments);
     type = `${type}`;
-    return _canvasDataURL(this);
+    const pngUrl = _canvasDataURL(this);
+    // Chrome's canvas supports webp and avif encoding; report the same
+    // so fingerprint checks (e.g. JD's o2State cookie) see webp:true.
+    if (type === 'image/webp' && pngUrl.startsWith('data:image/png;base64,')) {
+      return 'data:image/webp;base64,' + pngUrl.slice('data:image/png;base64,'.length);
+    }
+    if (type === 'image/avif' && pngUrl.startsWith('data:image/png;base64,')) {
+      return 'data:image/avif;base64,' + pngUrl.slice('data:image/png;base64,'.length);
+    }
+    return pngUrl;
   },
   toBlob(callback, type = 'image/png', quality = undefined) {
     if (!_canvasHas(this)) return _canvasForeign(this, 'toBlob', arguments);
