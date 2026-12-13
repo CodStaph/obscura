@@ -1,5 +1,8 @@
+use std::net::IpAddr;
+
 use obscura_browser::lifecycle::WaitUntil;
 use serde_json::{json, Value};
+use url::Url;
 
 use crate::dispatch::CdpContext;
 use crate::types::CdpEvent;
@@ -967,6 +970,9 @@ pub fn emit_navigation_events(
 
     for (i, net_event) in network_events.iter().enumerate() {
         let rid = &nav_request_ids[i];
+        let remote_ip = ctx
+            .get_page(page_id)
+            .and_then(|page| page.remote_ip_for(&net_event.url));
         if Some(i) != nav_idx && !net_event.intercepted {
             ctx.pending_events.push(CdpEvent {
                 method: "Network.requestWillBeSent".into(),
@@ -980,10 +986,15 @@ pub fn emit_navigation_events(
                 continue;
             }
         }
+        let mut response = json!({"url": net_event.url, "status": net_event.status, "statusText": "",
+            "headers": &*net_event.response_headers,
+            "mimeType": net_event.response_headers.get("content-type").cloned().unwrap_or_default()});
+        merge_response_connection_fields(&mut response, &net_event.url, remote_ip);
         ctx.pending_events.push(CdpEvent {
             method: "Network.responseReceived".into(),
             params: json!({"requestId": rid, "loaderId": if net_event.resource_type == "Document" && net_event.intercepted
-                && net_event.request_id.strip_prefix(page_id).is_some_and(|suffix| suffix.starts_with('.')) { rid.as_str() } else { loader_id }, "timestamp": net_event.timestamp, "type": net_event.resource_type, "response": {"url": net_event.url, "status": net_event.status, "statusText": "", "headers": &*net_event.response_headers, "mimeType": net_event.response_headers.get("content-type").cloned().unwrap_or_default()}, "frameId": frame_id}),
+                && net_event.request_id.strip_prefix(page_id).is_some_and(|suffix| suffix.starts_with('.')) { rid.as_str() } else { loader_id },
+                "timestamp": net_event.timestamp, "type": net_event.resource_type, "response": response, "frameId": frame_id}),
             session_id: es.clone(),
         });
         if let Some(error_text) = &net_event.error_text {
@@ -1195,6 +1206,9 @@ pub(crate) fn emit_runtime_network_events(
         .unwrap_or_else(|| format!("loader-blank-{page_id}"));
     for network_event in network_events {
         let request_id = &network_event.request_id;
+        let remote_ip = ctx
+            .get_page(page_id)
+            .and_then(|page| page.remote_ip_for(&network_event.url));
         if !network_event.intercepted {
             ctx.pending_events.push(CdpEvent {
                 method: "Network.requestWillBeSent".into(),
@@ -1220,6 +1234,17 @@ pub(crate) fn emit_runtime_network_events(
             ctx.pending_events.push(network_loading_failed(network_event, request_id, session_id.clone(), error_text));
             continue;
         }
+        let mut response = json!({
+            "url": network_event.url,
+            "status": network_event.status,
+            "statusText": "",
+            "headers": &*network_event.response_headers,
+            "mimeType": network_event.response_headers
+                .get("content-type")
+                .cloned()
+                .unwrap_or_default(),
+        });
+        merge_response_connection_fields(&mut response, &network_event.url, remote_ip);
         ctx.pending_events.push(CdpEvent {
             method: "Network.responseReceived".into(),
             params: json!({
@@ -1227,16 +1252,7 @@ pub(crate) fn emit_runtime_network_events(
                 "loaderId": loader_id,
                 "timestamp": network_event.timestamp,
                 "type": network_event.resource_type,
-                "response": {
-                    "url": network_event.url,
-                    "status": network_event.status,
-                    "statusText": "",
-                    "headers": &*network_event.response_headers,
-                    "mimeType": network_event.response_headers
-                        .get("content-type")
-                        .cloned()
-                        .unwrap_or_default(),
-                },
+                "response": response,
                 "frameId": frame_id,
             }),
             session_id: session_id.clone(),
@@ -1264,6 +1280,34 @@ fn network_loading_failed(
             "type": event.resource_type, "errorText": error_text,
             "canceled": error_text == "net::ERR_ABORTED"}),
         session_id,
+    }
+}
+
+/// Chrome's `Network.Response` connection fields. `protocol` is the transport
+/// (both reqwest and wreq are HTTP/1.1-only here); `remoteIPAddress` /
+/// `remotePort` come from the address the SSRF resolver recorded at connect
+/// time. Null for non-network schemes or when no address was recorded.
+fn response_connection_fields(url: &str, remote_ip: Option<IpAddr>) -> Value {
+    let mut fields = serde_json::Map::new();
+    let Ok(parsed) = Url::parse(url) else { return Value::Null };
+    if matches!(parsed.scheme(), "http" | "https") {
+        fields.insert("protocol".into(), json!("http/1.1"));
+        if let Some(ip) = remote_ip {
+            fields.insert("remoteIPAddress".into(), json!(ip.to_string()));
+            if let Some(port) = parsed.port() {
+                fields.insert("remotePort".into(), json!(port));
+            }
+        }
+    }
+    Value::Object(fields)
+}
+
+fn merge_response_connection_fields(response: &mut Value, url: &str, remote_ip: Option<IpAddr>) {
+    let fields = response_connection_fields(url, remote_ip);
+    if let (Some(obj), Some(new)) = (response.as_object_mut(), fields.as_object()) {
+        for (key, value) in new {
+            obj.insert(key.clone(), value.clone());
+        }
     }
 }
 

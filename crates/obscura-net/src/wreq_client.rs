@@ -3,7 +3,9 @@ use std::collections::HashMap;
 #[cfg(feature = "stealth")]
 use std::error::Error;
 #[cfg(feature = "stealth")]
-use std::sync::Arc;
+use std::net::IpAddr;
+#[cfg(feature = "stealth")]
+use std::sync::{Arc, OnceLock};
 #[cfg(feature = "stealth")]
 use std::time::Duration;
 
@@ -18,9 +20,9 @@ use url::Url;
 use crate::client::{
     chrome_client_hints, cors_required, env_allows_private_network, error_chain, request_error, fetch_file_url, is_forbidden_ip,
     redirect_taints_origin, request_fetch_site, request_origin_header, request_referrer, response_too_large,
-    same_site_context, serialized_request_origin, validate_cors_response, validate_request_mode,
+    same_site_context, serialized_request_origin, resolve_proxy_peer, url_host_ip, validate_cors_response, validate_request_mode,
     validate_url, CallbackRegistry, InFlightGuard, ObscuraNetError, RequestInfo, RequestMode,
-    BodyReadFailure, ResourceRequest, Response, SsrfGuardResolver,
+    BodyReadFailure, ResourceRequest, ResolvedHosts, Response, SsrfGuardResolver,
 };
 #[cfg(feature = "stealth")]
 use crate::cookies::{CookieJar, SameSiteContext};
@@ -36,6 +38,7 @@ impl wreq::dns::Resolve for SsrfGuardResolver {
     fn resolve(&self, name: wreq::dns::Name) -> wreq::dns::Resolving {
         let allow = self.allow_private || env_allows_private_network();
         let host = name.as_str().to_string();
+        let resolved = self.resolved.clone();
         Box::pin(async move {
             let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
                 .await
@@ -49,6 +52,11 @@ impl wreq::dns::Resolve for SsrfGuardResolver {
                         bad.ip()
                     )).into());
                 }
+            }
+            // Record the address the pool dials so CDP can report the peer
+            // (Chrome's remoteIPAddress) without a per-response socket hook.
+            if let Some(first) = addrs.first() {
+                resolved.record(&host, first.ip());
             }
             let iter: wreq::dns::Addrs = Box::new(addrs.into_iter());
             Ok(iter)
@@ -210,6 +218,11 @@ pub struct StealthHttpClient {
     /// The configured proxy, so the TLS diagnosis can skip the chain probe
     /// (a direct connection would not reach the same server).
     proxy_url: Option<String>,
+    /// Host -> dialed address, recorded by the SSRF resolver, so CDP can
+    /// report `Network.Response`'s remoteIPAddress.
+    resolved: Arc<ResolvedHosts>,
+    /// Cached proxy peer address, resolved on first use.
+    proxy_peer: OnceLock<Option<IpAddr>>,
     user_agent: Option<String>,
     user_agent_hints: Option<(String, String)>,
 }
@@ -238,6 +251,7 @@ impl StealthHttpClient {
             .platform(wreq_util::Platform::Windows)
             .build();
 
+        let resolved = Arc::new(ResolvedHosts::default());
         let mut builder = wreq::Client::builder()
             .emulation(emulation_opts)
             // Read a folded header line (obs-fold) as Chrome does instead of
@@ -253,7 +267,7 @@ impl StealthHttpClient {
             // IP. Use the same opt-in as the `validate_url` calls below so
             // `--allow-private-network` reaches this transport (#793); the
             // resolver still honours OBSCURA_ALLOW_PRIVATE_NETWORK on its own.
-            .dns_resolver(Arc::new(SsrfGuardResolver::new(allow_private_network)))
+            .dns_resolver(Arc::new(SsrfGuardResolver::new(allow_private_network, Arc::clone(&resolved))))
             .redirect(wreq::redirect::Policy::none());
 
         // Honor SSL_CERT_FILE / SSL_CERT_DIR in the stealth client too.
@@ -302,6 +316,8 @@ impl StealthHttpClient {
             client,
             allow_private_network,
             proxy_url: proxy_url.map(str::to_string),
+            resolved,
+            proxy_peer: OnceLock::new(),
             allow_file_access: false,
             block_trackers: tracker_blocking_enabled(
                 std::env::var("OBSCURA_BLOCK_TRACKERS").ok().as_deref(),
@@ -320,6 +336,20 @@ impl StealthHttpClient {
         self.user_agent_hints = user_agent.as_deref().map(chrome_client_hints);
         self.user_agent = user_agent;
         self
+    }
+
+    /// The socket peer Chrome reports as `Network.Response`'s
+    /// `remoteIPAddress`. Mirrors `ObscuraHttpClient::remote_ip_for`: with a
+    /// proxy configured the peer is the proxy, otherwise the address the SSRF
+    /// resolver recorded for the URL's host.
+    pub fn remote_ip_for(&self, url: &Url) -> Option<IpAddr> {
+        if let Some(proxy) = self.proxy_url.as_deref().and_then(|proxy| Url::parse(proxy).ok()) {
+            return *self.proxy_peer.get_or_init(|| resolve_proxy_peer(&proxy));
+        }
+        if let Some(ip) = url.host_str().and_then(url_host_ip) {
+            return Some(ip);
+        }
+        url.host_str().and_then(|host| self.resolved.lookup(host))
     }
 
     /// Browser-generated requests use the same identity as navigation.
@@ -779,6 +809,8 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use url::Url;
 
+    use crate::client::ResolvedHosts;
+
     use super::{
         StealthHttpClient, is_tracker_blocked, send_get_with_connection_reset_retry,
         tracker_blocking_enabled,
@@ -911,7 +943,7 @@ mod tests {
     // public name points inward, so the stealth client needs the same resolver.
     #[tokio::test]
     async fn stealth_resolver_blocks_hostname_that_resolves_to_loopback() {
-        let resolver = SsrfGuardResolver::new(false);
+        let resolver = SsrfGuardResolver::new(false, Arc::new(ResolvedHosts::default()));
         let res = resolver.resolve(Name::from("localtest.me")).await;
         assert!(res.is_err(), "localtest.me -> 127.0.0.1 must be blocked");
     }
@@ -919,7 +951,7 @@ mod tests {
     #[tokio::test]
     async fn stealth_resolver_does_not_block_public_host() {
         // Tolerate a no-network sandbox: only an actual SSRF rejection fails.
-        let resolver = SsrfGuardResolver::new(false);
+        let resolver = SsrfGuardResolver::new(false, Arc::new(ResolvedHosts::default()));
         match resolver.resolve(Name::from("example.com")).await {
             Ok(_) => {}
             Err(e) => assert!(
@@ -1127,6 +1159,8 @@ mod tests {
         let client = StealthHttpClient {
             client: wreq::Client::builder().no_proxy().build().unwrap(),
             allow_private_network: true,
+            resolved: Arc::new(ResolvedHosts::default()),
+            proxy_peer: std::sync::OnceLock::new(),
             allow_file_access: false,
             block_trackers: true,
             cookie_jar: Arc::new(CookieJar::new()),

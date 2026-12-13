@@ -176,6 +176,18 @@ async fn managed_partial_document_reports_headers_once_without_load_completion()
         ws.collect_for(Duration::from_millis(100)).await;
         assert_no_completion(&ws.page_events(&session));
         successful(ws.command(Some(&session), "Page.navigate", json!({"url":format!("{origin}/healthy")})).await);
+        ws.barrier().await;
+        // Chrome reports the transport and socket peer on Network.Response.
+        let healthy = format!("{origin}/healthy");
+        let response = ws.page_events(&session).iter().rev()
+            .find(|event| event["method"] == "Network.responseReceived"
+                && event["params"]["response"]["url"] == healthy)
+            .copied()
+            .expect("healthy document response");
+        let port: u16 = origin.rsplit_once(':').unwrap().1.parse().unwrap();
+        assert_eq!(response["params"]["response"]["protocol"], "http/1.1");
+        assert_eq!(response["params"]["response"]["remoteIPAddress"], "127.0.0.1");
+        assert_eq!(response["params"]["response"]["remotePort"], port);
         assert_eq!(evaluate(&mut ws, &session, "[document.title,document.readyState,healthyRan,preloadRan]").await,
             json!(["healthy","complete",true,true]));
         ws.inner.close(None).await.unwrap();

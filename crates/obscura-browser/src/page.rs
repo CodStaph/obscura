@@ -9,6 +9,7 @@ use obscura_net::{
     CallbackRegistry, DocumentInterruption, DocumentProgress, DocumentRequest, InterruptedDocument,
     ObscuraHttpClient, ObscuraNetError, RequestCallback, ResourceRequest, ResourceType, Response, ResponseCallback,
 };
+use std::net::IpAddr;
 use url::Url;
 
 use crate::context::BrowserContext;
@@ -4903,6 +4904,19 @@ impl Page {
                 error_text: ev.error_text,
             });
         }
+    }
+
+    /// The socket peer Chrome reports as `Network.Response`'s
+    /// `remoteIPAddress`: the stealth transport when `--stealth` is on (its
+    /// fetches own the connections), otherwise the reqwest client's recorded
+    /// dial address. None for non-network schemes.
+    pub fn remote_ip_for(&self, url: &str) -> Option<IpAddr> {
+        let Ok(url) = Url::parse(url) else { return None };
+        #[cfg(feature = "stealth")]
+        if let Some(client) = &self.stealth_client {
+            return client.remote_ip_for(&url);
+        }
+        self.http_client.remote_ip_for(&url)
     }
 
     pub fn dom(&self) -> Option<&DomTree> {

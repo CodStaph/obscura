@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, USER_AGENT};
@@ -613,6 +613,42 @@ impl Default for CallbackRegistry {
 
 pub use obscura_ssrf::{env_allows_private_network, is_forbidden_ip};
 
+/// Host -> address the transport dialed, recorded by the SSRF resolver at
+/// connect time. Chrome reports the socket peer as `Network.Response`'s
+/// `remoteIPAddress`; reqwest and wreq expose no per-response peer hook, so the
+/// resolver's answer is the closest signal available: it is the exact set of
+/// addresses the pool may dial, and the first entry is the one the dialer tries
+/// first. A host resolving to several addresses can therefore report an
+/// address the socket did not end up using; single-address hosts (the common
+/// case) are exact.
+#[derive(Default)]
+pub struct ResolvedHosts {
+    hosts: Mutex<HashMap<String, IpAddr>>,
+}
+
+impl Clone for ResolvedHosts {
+    fn clone(&self) -> Self {
+        Self {
+            hosts: Mutex::new(self.hosts.lock().expect("resolved hosts poisoned").clone()),
+        }
+    }
+}
+
+impl ResolvedHosts {
+    /// Record the first address a host resolved to. A later resolution of the
+    /// same host overwrites, so the value tracks the address the pool would
+    /// dial now.
+    pub fn record(&self, host: &str, ip: IpAddr) {
+        self.hosts.lock().expect("resolved hosts poisoned")
+            .insert(host.to_ascii_lowercase(), ip);
+    }
+
+    pub fn lookup(&self, host: &str) -> Option<IpAddr> {
+        self.hosts.lock().expect("resolved hosts poisoned")
+            .get(&host.to_ascii_lowercase()).copied()
+    }
+}
+
 /// DNS resolver that performs the lookup and then rejects the whole request if
 /// ANY resolved address is in the SSRF deny-set. This closes the DNS-rebinding
 /// bypass a host-string check alone cannot: a public name that resolves to
@@ -626,11 +662,12 @@ pub use obscura_ssrf::{env_allows_private_network, is_forbidden_ip};
 /// guard away for a better TLS fingerprint.
 pub struct SsrfGuardResolver {
     pub(crate) allow_private: bool,
+    pub(crate) resolved: Arc<ResolvedHosts>,
 }
 
 impl SsrfGuardResolver {
-    pub fn new(allow_private: bool) -> Self {
-        Self { allow_private }
+    pub fn new(allow_private: bool, resolved: Arc<ResolvedHosts>) -> Self {
+        Self { allow_private, resolved }
     }
 }
 
@@ -638,6 +675,7 @@ impl Resolve for SsrfGuardResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let allow = self.allow_private || env_allows_private_network();
         let host = name.as_str().to_string();
+        let resolved = self.resolved.clone();
         Box::pin(async move {
             let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
                 .await
@@ -651,6 +689,11 @@ impl Resolve for SsrfGuardResolver {
                         bad.ip()
                     )).into());
                 }
+            }
+            // Record the address the pool dials so CDP can report the peer
+            // (Chrome's remoteIPAddress) without a per-response socket hook.
+            if let Some(first) = addrs.first() {
+                resolved.record(&host, first.ip());
             }
             let iter: Addrs = Box::new(addrs.into_iter());
             Ok(iter)
@@ -712,6 +755,25 @@ pub(crate) fn validate_url(url: &Url, allow_private_network: bool) -> Result<(),
     }
 
     Ok(())
+}
+
+/// IP-literal hosts connect straight to that address: hyper-util parses them
+/// itself and never calls the resolver, so the peer is known without a
+/// lookup.
+pub(crate) fn url_host_ip(host: &str) -> Option<IpAddr> {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.parse::<IpAddr>().ok()
+}
+
+/// Resolve a proxy URL's host once: with a proxy configured the TCP peer is
+/// the proxy, so `remote_ip_for` reports its address rather than the origin's
+/// (which the transport never resolves through a proxy).
+pub(crate) fn resolve_proxy_peer(proxy: &Url) -> Option<IpAddr> {
+    let host = proxy.host_str()?;
+    let port = proxy.port().unwrap_or(80);
+    (host, port).to_socket_addrs().ok()?
+        .next()
+        .map(|socket_addr| socket_addr.ip())
 }
 
 /// The only reader of local files in the net layer. It checks the opt-in
@@ -903,6 +965,12 @@ pub struct ObscuraHttpClient {
     /// Lets `fetch_file_url` read local files. Off by default. Atomic because
     /// `BrowserContext` flips it after the client is already shared.
     allow_file_access: AtomicBool,
+    /// Host -> dialed address, recorded by the SSRF resolver, so CDP can report
+    /// `Network.Response`'s remoteIPAddress.
+    resolved: Arc<ResolvedHosts>,
+    /// Cached proxy peer address (the TCP peer is the proxy when one is
+    /// configured), resolved on first use.
+    proxy_peer: OnceLock<Option<IpAddr>>,
 }
 
 const RESOURCE_CACHE_MAX_ENTRIES: usize = 256;
@@ -1200,7 +1268,24 @@ impl ObscuraHttpClient {
             resource_loader: Mutex::new(ResourceLoaderState::default()),
             allow_private_network,
             allow_file_access: AtomicBool::new(false),
+            resolved: Arc::new(ResolvedHosts::default()),
+            proxy_peer: OnceLock::new(),
         }
+    }
+
+    /// The socket peer Chrome reports as `Network.Response`'s
+    /// `remoteIPAddress`. With a proxy configured the peer is the proxy, so
+    /// its host is resolved (once, then cached); otherwise the address the SSRF
+    /// resolver recorded for the URL's host. None for `file://` and other
+    /// non-network schemes.
+    pub fn remote_ip_for(&self, url: &Url) -> Option<IpAddr> {
+        if let Some(proxy) = self.proxy_url.as_deref().and_then(|proxy| Url::parse(proxy).ok()) {
+            return *self.proxy_peer.get_or_init(|| resolve_proxy_peer(&proxy));
+        }
+        if let Some(ip) = url.host_str().and_then(url_host_ip) {
+            return Some(ip);
+        }
+        url.host_str().and_then(|host| self.resolved.lookup(host))
     }
 
     pub fn allow_file_access(&self) -> bool {
@@ -1221,7 +1306,7 @@ impl ObscuraHttpClient {
                 // failing the response.
                 .http1_allow_obsolete_multiline_headers_in_responses(true)
                 // SSRF guard: reject hostnames that resolve to a private/loopback IP.
-                .dns_resolver(Arc::new(SsrfGuardResolver::new(self.allow_private_network)))
+                .dns_resolver(Arc::new(SsrfGuardResolver::new(self.allow_private_network, Arc::clone(&self.resolved))))
 ;
 
             if std::env::var_os("SSL_CERT_FILE").is_some()
@@ -2215,7 +2300,7 @@ mod ssrf_tests {
     use super::{
         is_forbidden_ip, merge_response_header, request_fetch_site, request_referrer, validate_url,
         CallbackRegistry, ObscuraHttpClient, ObscuraNetError, RequestCredentials, RequestMode,
-        ResourceRequest, ResourceType, Response, SsrfGuardResolver,
+        ResourceRequest, ResourceType, Response, ResolvedHosts, SsrfGuardResolver,
     };
     use crate::cookies::CookieJar;
     use reqwest::dns::{Name, Resolve};
@@ -3485,16 +3570,41 @@ mod ssrf_tests {
         // canonical DNS-rebinding test. The guard must reject it. If DNS is
         // unavailable the lookup itself errors (also Err), so the assertion
         // holds either way.
-        let r = SsrfGuardResolver::new(false);
+        let r = SsrfGuardResolver::new(false, Arc::new(ResolvedHosts::default()));
         let res = r.resolve(Name::from_str("localtest.me").unwrap()).await;
         assert!(res.is_err(), "localtest.me -> 127.0.0.1 must be blocked");
+    }
+
+    #[test]
+    fn resolved_hosts_round_trip_case_insensitively() {
+        let hosts = ResolvedHosts::default();
+        assert_eq!(hosts.lookup("example.com"), None);
+        hosts.record("Example.COM", "93.184.216.34".parse().unwrap());
+        assert_eq!(hosts.lookup("example.com"), Some("93.184.216.34".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn remote_ip_for_reports_the_address_the_transport_dialed() {
+        std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+        let client = ObscuraHttpClient::new();
+        // IP literals need no lookup: the peer is the literal itself.
+        let literal = Url::parse("http://127.0.0.1:1/").unwrap();
+        assert_eq!(client.remote_ip_for(&literal), Some("127.0.0.1".parse().unwrap()));
+        // A hostname goes through the SSRF resolver, which records the address
+        // the pool dials even when the dial itself fails (nothing listens).
+        let named = Url::parse("http://localhost:1/").unwrap();
+        assert!(client.fetch(&named).await.is_err());
+        let ip = client.remote_ip_for(&named).expect("recorded dial address");
+        assert!(ip.is_loopback());
+        // Non-network schemes carry no peer.
+        assert_eq!(client.remote_ip_for(&Url::parse("file:///tmp/x").unwrap()), None);
     }
 
     #[tokio::test]
     async fn resolver_does_not_ssrf_block_public_host() {
         // A public host must not be SSRF-blocked. Tolerate a no-network sandbox
         // by only failing on an actual SSRF rejection, not a lookup failure.
-        let r = SsrfGuardResolver::new(false);
+        let r = SsrfGuardResolver::new(false, Arc::new(ResolvedHosts::default()));
         match r.resolve(Name::from_str("example.com").unwrap()).await {
             Ok(_) => {}
             Err(e) => assert!(
