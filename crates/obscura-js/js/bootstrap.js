@@ -412,13 +412,50 @@ function _decodeDataScriptUrl(url, encoding) {
 globalThis.__markParserScripts = function(nids) {
   for (const nid of nids || []) __obscuraCore.ops.op_script_mark_started(+nid, _realmFrameId);
 };
+// Chrome's default referrer policy ("strict-origin-when-cross-origin"):
+// same-origin sends the full document URL (credentials/fragment stripped),
+// cross-origin sends origin only, and an https->http hop sends nothing.
+// Opaque origins (about:blank, data:, sandboxed) send nothing. Mirrors
+// obscura_net::request_referrer so subresource requests look like Chrome's.
+function _obscuraReferer(targetUrl) {
+  try {
+    const doc = new URL(_domParse("document_url") || "about:blank");
+    const target = new URL(targetUrl);
+    if (doc.origin === "null" || target.origin === "null") return "";
+    if (doc.protocol !== "http:" && doc.protocol !== "https:") return "";
+    if (target.protocol !== "http:" && target.protocol !== "https:") return "";
+    if (doc.protocol === "https:" && target.protocol === "http:") return "";
+    if (doc.origin === target.origin) {
+      const copy = new URL(doc.href);
+      copy.username = "";
+      copy.password = "";
+      copy.hash = "";
+      return copy.href;
+    }
+    return doc.origin + "/";
+  } catch (e) { return ""; }
+}
+
+// Merge the engine-derived Referer into a headers JSON payload without
+// clobbering an explicit page-supplied value.
+function _headersWithReferer(headersJson, targetUrl) {
+  const referer = _obscuraReferer(targetUrl);
+  if (!referer) return headersJson;
+  try {
+    const h = JSON.parse(headersJson || "{}");
+    let has = Object.prototype.hasOwnProperty;
+    if (!has.call(h, "Referer") && !has.call(h, "referer")) h["Referer"] = referer;
+    return JSON.stringify(h);
+  } catch (e) { return headersJson; }
+}
+
 async function __fetchDynClassicScript(task) {
   let body;
   if (task.url.startsWith('data:')) {
     body = _decodeDataScriptUrl(task.url);
   } else {
     const raw = await __obscuraCore.ops.op_fetch_url(
-      task.url, "GET", "{}", new Uint8Array(0), task.pageOrigin, "no-cors", "same-origin", "Script"
+      task.url, "GET", _headersWithReferer("{}", task.url), new Uint8Array(0), task.pageOrigin, "no-cors", "same-origin", "Script"
     );
     const parsed = JSON.parse(raw);
     // The HTML script-fetch algorithm treats an unsuccessful HTTP response
@@ -655,7 +692,7 @@ async function _fetchLinkedCss(url, pageOrigin, depth = 0, seen = new Set()) {
   }
   seen.add(url);
   const raw = await __obscuraCore.ops.op_fetch_url(
-    url, "GET", "{}", new Uint8Array(0), pageOrigin, "no-cors", "same-origin", "Stylesheet"
+    url, "GET", _headersWithReferer("{}", url), new Uint8Array(0), pageOrigin, "no-cors", "same-origin", "Stylesheet"
   );
   const parsed = JSON.parse(raw);
   if (parsed.blocked || parsed.status >= 400 || parsed.status === 0) {
@@ -5529,7 +5566,7 @@ class Element extends Node {
           return JSON.stringify({ status: 200, body: html, url: fullUrl });
         })
       : __obscuraCore.ops.op_fetch_url(
-      fullUrl, method, headers, body, pageOrigin,
+      fullUrl, method, _headersWithReferer(headers, fullUrl), body, pageOrigin,
       'no-cors', submission ? 'include' : 'same-origin', 'Document'
     );
     load.then(raw => {
@@ -9174,7 +9211,7 @@ const _fetch = (async function _fetch(input, init = {}, resourceType = "Fetch", 
     }
   }
   try {
-    raw = await __obscuraCore.ops.op_fetch_url(url, method, hdrs, body, pageOrigin, fetchMode, fetchCredentials,
+    raw = await __obscuraCore.ops.op_fetch_url(url, method, _headersWithReferer(hdrs, url), body, pageOrigin, fetchMode, fetchCredentials,
       signal ? { cancel_rid: cancelRid, destination: resourceType } : resourceType);
   } catch (error) {
     cleanup();

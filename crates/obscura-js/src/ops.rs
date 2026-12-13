@@ -4582,6 +4582,12 @@ fn cors_unsafe_request_header_names(headers: &HashMap<String, String>) -> Vec<St
     let mut safelist_value_size = 0usize;
 
     for (name, value) in headers {
+        // The browser-generated Referer is added by the network layer after the
+        // CORS check, so it never appears in Access-Control-Request-Headers and
+        // must not turn a simple request into a preflight (Chrome behavior).
+        if name.eq_ignore_ascii_case("referer") {
+            continue;
+        }
         if is_cors_safelisted_request_header(name, value) {
             safelist_value_size = safelist_value_size.saturating_add(value.len());
         } else {
@@ -4789,13 +4795,14 @@ async fn op_fetch_url(
     let cancel = cancel_rid.map(|rid| state.borrow().resource_table.get::<FetchCancelResource>(rid)
         .map(|resource| resource.0.clone())
         .map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))).transpose()?;
-    let future = fetch_url_inner(state, url, method, headers_json, body, origin, mode, credentials,
+    let future = fetch_url_inner(state, url.clone(), method, headers_json, body, origin, mode, credentials,
         destination, cancel.clone());
-    match cancel {
+    let result = match cancel {
         Some(cancel) => future.or_cancel(cancel).await
-            .map_err(|_| deno_error::JsErrorBox::generic("Fetch was cancelled"))?,
+            .map_err(|_| deno_error::JsErrorBox::generic("Fetch was cancelled")).and_then(|r| r),
         None => future.await,
-    }
+    };
+    result
 }
 
 #[derive(serde::Deserialize)]
