@@ -25763,13 +25763,13 @@ mod tests {
         assert_eq!(
             result.value.unwrap(),
             serde_json::json!([
-                { "path": "/blob", "method": "POST", "headers": {}, "isUint8Array": true, "bytes": [0, 128, 255, 16] },
-                { "path": "/array-buffer", "method": "POST", "headers": {}, "isUint8Array": true, "bytes": [0, 128, 255, 16] },
-                { "path": "/typed-array-view", "method": "POST", "headers": {}, "isUint8Array": true, "bytes": [0, 128, 255, 16] },
-                { "path": "/request", "method": "POST", "headers": { "authorization": "Bearer test-token", "x-request-source": "request" }, "isUint8Array": true, "bytes": [0, 128, 255, 16] },
-                { "path": "/request", "method": "POST", "headers": { "x-init-override": "yes" }, "isUint8Array": true, "bytes": [0, 128, 255, 16] },
-                { "path": "/request-params-object", "method": "POST", "headers": {}, "isUint8Array": true, "bytes": [97, 61, 98] },
-                { "path": "/request-params-headers", "method": "POST", "headers": {}, "isUint8Array": true, "bytes": [97, 61, 98] },
+                { "path": "/blob", "method": "POST", "headers": { "Referer": "http://example.com/test" }, "isUint8Array": true, "bytes": [0, 128, 255, 16] },
+                { "path": "/array-buffer", "method": "POST", "headers": { "Referer": "http://example.com/test" }, "isUint8Array": true, "bytes": [0, 128, 255, 16] },
+                { "path": "/typed-array-view", "method": "POST", "headers": { "Referer": "http://example.com/test" }, "isUint8Array": true, "bytes": [0, 128, 255, 16] },
+                { "path": "/request", "method": "POST", "headers": { "authorization": "Bearer test-token", "x-request-source": "request", "Referer": "http://example.com/test" }, "isUint8Array": true, "bytes": [0, 128, 255, 16] },
+                { "path": "/request", "method": "POST", "headers": { "x-init-override": "yes", "Referer": "http://example.com/test" }, "isUint8Array": true, "bytes": [0, 128, 255, 16] },
+                { "path": "/request-params-object", "method": "POST", "headers": { "Referer": "http://example.com/test" }, "isUint8Array": true, "bytes": [97, 61, 98] },
+                { "path": "/request-params-headers", "method": "POST", "headers": { "Referer": "http://example.com/test" }, "isUint8Array": true, "bytes": [97, 61, 98] },
             ])
         );
     }
@@ -30642,5 +30642,65 @@ mod tests {
             serde_json::json!("true,true,1,true,1,true,0,0,true"),
             "label association must follow the HTML labelable-element rules"
         );
+    }
+
+    /// Regression: a pending page timer must not strand an in-flight fetch.
+    /// Both are event-loop work; the fetch op future has to keep being polled
+    /// while timers are queued (SW register awaits a script fetch while the
+    /// page keeps scheduling timers).
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_resolves_while_page_timers_are_pending() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = format!("http://{}/data", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            while let Ok(Ok((mut stream, _))) = tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                listener.accept(),
+            )
+            .await
+            {
+                let mut buffer = [0u8; 4096];
+                stream.read(&mut buffer).await.unwrap();
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                        Content-Length: 2\r\nAccess-Control-Allow-Origin: *\r\n\
+                        Connection: close\r\n\r\n{}",
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+        let mut rt = setup_runtime("<html><body></body></html>");
+        rt.set_http_client(std::sync::Arc::new(
+            obscura_net::ObscuraHttpClient::with_full_options(
+                std::sync::Arc::new(obscura_net::CookieJar::new()),
+                None,
+                true,
+            ),
+        ));
+        let script = r#"(function () {
+    globalThis.__fetchStatus = 'pending';
+    setTimeout(() => { globalThis.__timerFired = true; }, 50);
+    (async () => { try {
+        const r = await fetch(__TARGET__);
+        globalThis.__fetchStatus = r.status;
+    } catch (e) { globalThis.__fetchStatus = 'err:' + e.message; } })();
+})()"#
+            .replace("__TARGET__", &format!("{:?}", target));
+        rt.evaluate(&script).unwrap();
+        rt.run_event_loop_bounded(2000).await.unwrap();
+        let result = rt
+            .evaluate(
+                "JSON.stringify({fetch: globalThis.__fetchStatus, timer: globalThis.__timerFired})",
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!("{\"fetch\":200,\"timer\":true}"),
+            "a pending timer must not strand an in-flight fetch"
+        );
+        let _ = server.await.unwrap();
     }
 }

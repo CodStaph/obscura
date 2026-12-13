@@ -9,6 +9,9 @@ autotests = false
 [[test]]
 name = "integration"
 
+[[test]]
+name = "service_worker_fetch"
+
 [features]
 default = []
 stealth = ["obscura-browser/stealth"]
