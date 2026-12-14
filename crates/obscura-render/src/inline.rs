@@ -9,8 +9,11 @@
 //! whatever width taffy offers. Line wrapping, alignment, and intrinsic
 //! sizing then come from a real text engine instead of flexbox tricks.
 //!
-//! Fonts are loaded from embedded bytes by default, never implicitly from the
-//! OS, so layout remains deterministic unless the operator supplies fonts.
+//! Fonts are loaded from embedded bytes by default. On Windows the host's
+//! default font directory (`C:\Windows\Fonts`) is loaded as well, so
+//! installed faces, including CJK-capable ones, participate in shaping and
+//! glyph fallback; other platforms stay embedded-only so layout remains
+//! deterministic unless the operator supplies fonts.
 
 use std::{
     collections::{hash_map::DefaultHasher, HashMap, VecDeque},
@@ -258,10 +261,16 @@ pub fn configure_font_directories(directories: Vec<PathBuf>) -> bool {
     FONT_DIRECTORIES.set(directories).is_ok()
 }
 
-fn load_font_directories(
-    database: &mut cosmic_text::fontdb::Database,
-    directories: &[PathBuf],
-) -> Vec<cosmic_text::fontdb::ID> {
+/// Eagerly build the base font database (Windows: scan the host's default
+/// font directory once) so the one-time cost lands at runtime construction
+/// instead of inside a later time-bounded event loop.
+pub fn warm_up_fonts() {
+    let _ = base_font_database(false);
+}
+
+/// Scan `directories` recursively for font files (symlinks skipped) and
+/// return a sorted, de-duplicated list.
+fn collect_font_files(directories: &[PathBuf]) -> Vec<PathBuf> {
     let mut pending = directories.to_vec();
     let mut files = Vec::new();
     while let Some(directory) = pending.pop() {
@@ -296,14 +305,103 @@ fn load_font_directories(
 
     files.sort_unstable();
     files.dedup();
+    files
+}
+
+fn load_font_directories(
+    database: &mut cosmic_text::fontdb::Database,
+    directories: &[PathBuf],
+) -> Vec<cosmic_text::fontdb::ID> {
     let mut ids = Vec::new();
-    for path in files {
+    for path in collect_font_files(directories) {
         let Ok(data) = std::fs::read(path) else {
             continue;
         };
-        ids.extend(database.load_font_source(cosmic_text::fontdb::Source::Binary(Arc::new(data))));
+        ids.extend(
+            database
+                .load_font_source(cosmic_text::fontdb::Source::Binary(Arc::new(data))),
+        );
     }
     ids
+}
+
+/// Default font directories of the host environment.
+///
+/// Windows carries its faces in `%SystemRoot%\Fonts` (plus a per-user
+/// directory). Loading them lets shaping fall back to installed faces,
+/// including CJK-capable ones, instead of rendering Han runs as .notdef
+/// tofu. Other platforms return nothing and keep the embedded-only
+/// behavior so layout stays deterministic across hosts.
+#[cfg(target_os = "windows")]
+fn system_font_directories() -> Vec<PathBuf> {
+    let system_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let mut dirs = vec![system_root.join("Fonts")];
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        dirs.push(
+            PathBuf::from(local_app_data)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Fonts"),
+        );
+    }
+    dirs.retain(|dir| dir.is_dir());
+    dirs
+}
+
+#[cfg(not(target_os = "windows"))]
+fn system_font_directories() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+/// Load host-default fonts as file-backed sources.
+///
+/// Mirrors `load_font_directories` but registers `Source::File` so fontdb
+/// memory-maps each file instead of holding every byte in heap memory:
+/// the Windows system directory alone holds hundreds of faces worth
+/// hundreds of megabytes, which must not be copied into every process.
+fn load_system_font_directories(
+    database: &mut cosmic_text::fontdb::Database,
+    directories: &[PathBuf],
+) -> Vec<cosmic_text::fontdb::ID> {
+    collect_font_files(directories)
+        .into_iter()
+        .map(|path| database.load_font_source(cosmic_text::fontdb::Source::File(path)))
+        .flatten()
+        .collect()
+}
+
+/// cosmic-text fallback that consults the bundled color emoji face before
+/// the platform list. Windows system faces (Segoe UI Symbol and friends)
+/// cover many emoji codepoints as monochrome outlines; without this they
+/// preempt the bundled CBDT color face for emoji clusters. Script-specific
+/// lists delegate to the platform implementation.
+struct BundledEmojiFirstFallback;
+
+impl cosmic_text::Fallback for BundledEmojiFirstFallback {
+    fn common_fallback(&self) -> &[&'static str] {
+        &[
+            "Noto Color Emoji",
+            "Segoe UI",
+            "Segoe UI Emoji",
+            "Segoe UI Symbol",
+            "Segoe UI Historic",
+        ]
+    }
+
+    fn forbidden_fallback(&self) -> &[&'static str] {
+        &[]
+    }
+
+    fn script_fallback(
+        &self,
+        script: unicode_script::Script,
+        locale: &str,
+    ) -> &[&'static str] {
+        cosmic_text::PlatformFallback
+            .script_fallback(script, locale)
+    }
 }
 
 fn register_loaded_faces(
@@ -370,6 +468,13 @@ fn base_font_database(load_emoji: bool) -> &'static FontDatabase {
             )
             .into_iter()
             .map(|id| (id, None, None, None)),
+        );
+        // Windows: also load the host's default fonts so installed faces
+        // (CJK-capable ones included) can serve as shaping fallback.
+        declarations.extend(
+            load_system_font_directories(&mut database, &system_font_directories())
+                .into_iter()
+                .map(|id| (id, None, None, None)),
         );
         let loaded_families = register_loaded_faces(&database, declarations);
         database.set_sans_serif_family(FAMILY);
@@ -496,12 +601,19 @@ fn resolve_loaded_font(
         }
     }
     let fallback = resolve_font_family(fam);
-    ResolvedFont {
+    // Pin the resolved generic face (closest weight, per CSS missing-weight
+    // search) as the primary font: cosmic-text's weight-exact default-family
+    // lookup would otherwise miss it and its family-blind last-resort pass
+    // prefers any host face that happens to offer the exact weight.
+    let resolved = loaded
+        .get(&fallback.to_ascii_lowercase())
+        .and_then(|family| select_loaded_face(family, requested_weight, requested_italic));
+    resolved.unwrap_or(ResolvedFont {
         family: Arc::from(fallback),
         font_id: None,
         metrics: bundled_face_metrics(fallback),
         synthetic_italic: false,
-    }
+    })
 }
 
 fn select_loaded_face(
@@ -1393,7 +1505,11 @@ impl TextEngine {
             }
             cache_web_font_database(fonts, load_emoji, (db, loaded_families))
         };
-        let font_system = FontSystem::new_with_locale_and_db("en-US".to_string(), db);
+        let font_system = cosmic_text::FontSystem::new_with_locale_and_db_and_fallback(
+            "en-US".to_string(),
+            db,
+            BundledEmojiFirstFallback,
+        );
         TextEngine {
             font_system,
             loaded_families,
@@ -4475,6 +4591,42 @@ mod tests {
         assert_eq!(BASE_FONT_DATABASE_BUILDS.load(Ordering::Relaxed), 1);
     }
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_default_fonts_are_loaded_into_the_base_database() {
+        let dirs = system_font_directories();
+        assert!(!dirs.is_empty(), "system font directories must be discovered");
+        assert!(dirs.iter().all(|dir| dir.is_dir()));
+
+        let engine = TextEngine::new();
+        // Embedded faces contribute only Liberation Sans/Serif/Mono and
+        // DejaVu Sans; any further family proves host faces reached the
+        // database and can serve as shaping fallback for scripts the
+        // bundled faces do not cover (Han included).
+        let embedded = [
+            "liberation sans",
+            "liberation serif",
+            "liberation mono",
+            "dejavu sans",
+        ];
+        let host_families: Vec<_> = engine
+            .loaded_families
+            .keys()
+            .filter(|family| !embedded.contains(&family.as_str()))
+            .collect();
+        assert!(
+            !host_families.is_empty(),
+            "no host font families loaded: {:?}",
+            engine.loaded_families.keys().collect::<Vec<_>>()
+        );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn non_windows_builds_skip_system_font_directories() {
+        assert!(system_font_directories().is_empty());
+    }
+
     #[test]
     fn repeated_web_font_set_reuses_the_parsed_database() {
         let font = WebFont {
@@ -4761,13 +4913,18 @@ mod tests {
             "the normal DejaVu resource must retain the requested synthetic slant"
         );
 
-        let arial = resolve_loaded_font(
-            Some("Arial, sans-serif"),
-            600,
-            false,
-            &engine.loaded_families,
-        );
-        assert_eq!(arial.family.as_ref(), FAMILY);
+        // Chromium on Linux maps Arial to the metric-compatible bundled face;
+        // Windows hosts ship real Arial, which must win there.
+        #[cfg(not(target_os = "windows"))]
+        {
+            let arial = resolve_loaded_font(
+                Some("Arial, sans-serif"),
+                600,
+                false,
+                &engine.loaded_families,
+            );
+            assert_eq!(arial.family.as_ref(), FAMILY);
+        }
     }
 
     #[test]

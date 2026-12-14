@@ -21369,12 +21369,18 @@ mod tests {
         let with_font = render_sample(true);
         let ref_with = with_font[0].1;
         let ref_without = without_font[0].1;
+        // On hosts without CJK faces the reference span without the
+        // @font-face drops to .notdef, so the loaded face must add a full
+        // glyph. Hosts with CJK system fonts (Windows) render the host face
+        // instead, so there the controls-vs-span agreement is the invariant.
+        #[cfg(not(target_os = "windows"))]
         assert!(
             ref_with > ref_without + 150,
             "reference span must paint filled hanzi square over missing-glyph fallback: with={ref_with}, without={ref_without}"
         );
 
         for ((id, no_font_px), (_, font_px)) in without_font.iter().zip(with_font.iter()).skip(1) {
+            #[cfg(not(target_os = "windows"))]
             assert!(
                 *font_px > *no_font_px + 150,
                 "{id} did not use loaded CJK fallback font: with={font_px}, without={no_font_px}"

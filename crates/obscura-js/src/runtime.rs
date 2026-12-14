@@ -743,6 +743,12 @@ impl ObscuraJsRuntime {
     /// through `proxy_url` (#139). `None` is equivalent to `with_base_url`
     /// (direct connection).
     pub fn with_base_url_and_proxy(base_url: &str, proxy_url: Option<String>) -> Self {
+        // Windows scans the host's default font directory once per process;
+        // pay that at construction so it never lands inside a later
+        // time-bounded event loop (intersection observers, screenshot
+        // deadlines, ...).
+        #[cfg(feature = "render")]
+        obscura_render::warm_up_fonts();
         // A runtime is about to initialize the V8 platform; from here on a
         // set_v8_flags call must be refused rather than aborting the process.
         crate::v8_flags::mark_platform_started();

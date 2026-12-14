@@ -4878,6 +4878,10 @@ async fn fetch_url_inner(
         } else {
             None
         };
+        #[cfg(feature = "stealth")]
+        let stealth_client = gs.stealth_client.clone();
+        #[cfg(not(feature = "stealth"))]
+        let stealth_client: Option<std::sync::Arc<()>> = None;
         (
             jar,
             in_flight,
@@ -4888,7 +4892,7 @@ async fn fetch_url_inner(
             proxy_url,
             gs.callbacks.clone(),
             gs.http_client.clone(),
-            gs.stealth_client.clone(),
+            stealth_client,
         )
     };
     // The private-network opt-in is a BrowserContext policy, not only a
