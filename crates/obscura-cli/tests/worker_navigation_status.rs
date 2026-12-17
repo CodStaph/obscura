@@ -96,6 +96,14 @@ fn serve(mut stream: TcpStream) {
         "/assets" => (200, "", "<title>Main document</title><script src='/server-error'></script><iframe src='/missing'></iframe><p>Main body</p>"),
         "/client-redirect" => (200, "", "<script>location.href = '/missing';</script>"),
         "/same-document" => (201, "", "<title>Same document</title><script>history.pushState({}, '', '/changed');</script>"),
+        "/spa" => (
+            200,
+            "",
+            "<title>SPA</title><div id=\"skeleton\">Loading</div><script>\
+setTimeout(() => { document.getElementById('skeleton').remove(); \
+document.body.insertAdjacentHTML('beforeend', '<p id=\"ready\">READY</p>'); }, 300)\
+</script>",
+        ),
         _ => (200, "", "<title>Success</title><p>Worker body</p>"),
     };
     let response = format!(
@@ -117,13 +125,26 @@ impl Worker {
         Self::with_stealth(false)
     }
 
+    fn with_budget(settle_ms: u64) -> Self {
+        Self::with_extra(format!("OBSCURA_WORKER_SETTLE_MS={settle_ms}"))
+    }
+
     fn with_stealth(stealth: bool) -> Self {
+        Self::with_extra(if stealth {
+            "OBSCURA_STEALTH=1".to_string()
+        } else {
+            "OBSCURA_STEALTH=0".to_string()
+        })
+    }
+
+    fn with_extra(extra: String) -> Self {
+        let (key, value) = extra.split_once('=').unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_obscura-worker"))
             .env("OBSCURA_ALLOW_PRIVATE_NETWORK", "1")
-            .env("OBSCURA_STEALTH", if stealth { "1" } else { "0" })
             .env("OBSCURA_OBEY_ROBOTS", "0")
             .env("OBSCURA_NAV_TIMEOUT_MS", "5000")
             .env_remove("OBSCURA_PROXY")
+            .env(key, value)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -287,6 +308,41 @@ fn transport_failure_preserves_error_envelope_and_worker_recovers() {
         "Missing"
     );
     assert_eq!(worker.send(json!({ "cmd": "shutdown" }))["result"], "bye");
+}
+
+#[test]
+fn navigate_settles_so_spa_content_is_observed() {
+    // A load event only proves the document parsed; this SPA commits its
+    // real content 300ms after load through a timer. Without a settle pass
+    // in the navigate handler the dump below would observe the skeleton.
+    let server = Server::new();
+    let mut worker = Worker::new();
+    let result = worker.navigate(&server.url("/spa"));
+    assert_eq!(result["status"], 200, "{result}");
+    let ready = worker.send(json!({
+        "cmd": "evaluate",
+        "expression": "document.getElementById('ready') !== null",
+    }));
+    assert_eq!(
+        ready["result"], true,
+        "navigate must settle the event loop so the SPA's post-load commit lands before the page is read"
+    );
+}
+
+#[test]
+fn navigate_settle_budget_is_configurable() {
+    let server = Server::new();
+    let mut worker = Worker::with_budget(0);
+    let result = worker.navigate(&server.url("/spa"));
+    assert_eq!(result["status"], 200, "{result}");
+    let ready = worker.send(json!({
+        "cmd": "evaluate",
+        "expression": "document.getElementById('ready') !== null",
+    }));
+    assert_eq!(
+        ready["result"], false,
+        "OBSCURA_WORKER_SETTLE_MS=0 must skip the settle pass; the SPA commit must not have run"
+    );
 }
 
 #[cfg(feature = "stealth")]

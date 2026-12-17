@@ -4201,6 +4201,10 @@ impl Page {
             self.wait_for_network_idle_until(threshold, deadline).await?;
         }
 
+        if wait_until == crate::lifecycle::WaitUntil::ContentStable && std::env::var_os("OBSCURA_DISABLE_CONTENT_STABLE").is_none() {
+            self.wait_for_content_stable(deadline).await?;
+        }
+
         Ok(())
     }
 
@@ -4271,6 +4275,63 @@ impl Page {
             self.lifecycle = LifecycleState::Failed;
             Err(PageError::NetworkError("network idle exceeded the navigation deadline".into()))
         }
+    }
+
+    /// Wait until the document loaded AND the page stopped declaring itself
+    /// busy: a settle window passes with no `[aria-busy="true"]` /
+    /// `[role="progressbar"]` matches (plus any selectors configured through
+    /// `OBSCURA_CONTENT_STABLE_BUSY_SELECTORS`). Skeleton screens and spinners
+    /// produce no JS activity, so event-loop quiescence alone cannot see them;
+    /// this waits on the page's own load-state signals instead. Bounded by
+    /// the navigation deadline, like the network-idle waits.
+    async fn wait_for_content_stable(
+        &mut self,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), PageError> {
+        let busy_selectors = content_stable_busy_selectors();
+        let quiet_ms = std::env::var("OBSCURA_CONTENT_STABLE_QUIET_MS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(400);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                self.lifecycle = LifecycleState::Failed;
+                return Err(PageError::NetworkError(
+                    "content did not stabilize before the navigation deadline".into(),
+                ));
+            }
+            let budget = quiet_ms.min(remaining.as_millis() as u64);            // Let timers, fetch promises and mutations run, then inspect the
+            // page's own busy signals. This pumps the event loop directly
+            // instead of going through settle(): settle commits queued
+            // navigations, which would re-enter this navigation and make the
+            // future recursive; the outer navigation loop already handles a
+            // pending navigation after this wait returns.
+            if let Some(js) = &mut self.js {
+                let _ = js.run_event_loop_until_quiescent(budget, 150).await;
+            }
+            #[cfg(feature = "render")]
+            {
+                self.queue_pending_render_resources();
+            }
+            let _ = self.advance_frames().await;
+            if self.busy_indicator_count(&busy_selectors) == 0 {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Count busy-signal elements against the live DOM tree. `with_dom`
+    /// reaches the tree the runtime owns (init_js moves it out of Page), and
+    /// a JS `evaluate` mid-navigation is not reliable there, so the count
+    /// goes through the native accessor instead of the realm.
+    fn busy_indicator_count(&self, selectors: &[String]) -> usize {
+        if selectors.is_empty() {
+            return 0;
+        }
+        let list = selectors.join(",");
+        self.with_dom(|dom| dom.query_selector_all(&list).map(|nodes| nodes.len()).unwrap_or(0))
+            .unwrap_or(0)
     }
 
     /// Builds the child frames of the document that just loaded.
@@ -4593,6 +4654,70 @@ impl Page {
             "prepared screenshot resources through page transport"
         );
         loaded
+    }
+
+    /// Prepare capture resources AND require a stability window, instead of a
+    /// time budget alone. After pending render resources drain, a short
+    /// quiescent window must pass with no newly discovered pending render
+    /// resources and no DOM geometry change (document height, body child
+    /// count, summed body-child heights). A page still shifting, through late
+    /// images, webfont swaps, or async commits, repeats the cycle; the total
+    /// stays bounded by `max_ms`. `OBSCURA_SHOT_STABILITY_WINDOW_MS` tunes the
+    /// window (default 250; 0 keeps the plain prepare).
+    #[cfg(feature = "render")]
+    pub async fn prepare_screenshot_resources_until_stable(&mut self, max_ms: u64) -> usize {
+        if max_ms == 0 {
+            return 0;
+        }
+        let started = std::time::Instant::now();
+        let deadline = started + std::time::Duration::from_millis(max_ms);
+        let window_ms = std::env::var("OBSCURA_SHOT_STABILITY_WINDOW_MS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(250);
+        let mut loaded = 0;
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now())
+                .as_millis() as u64;
+            if remaining == 0 {
+                break;
+            }
+            loaded += self.prepare_screenshot_resources(remaining).await;
+            if window_ms == 0 {
+                break;
+            }
+            let before = self.dom_geometry_fingerprint();
+            let window = window_ms.min(remaining);
+            self.settle(window).await;
+            let after = self.dom_geometry_fingerprint();
+            if !self.has_pending_render_resources() && before == after {
+                break;
+            }
+        }
+        loaded
+    }
+
+    /// Cheap geometry fingerprint of the laid-out document: document scroll
+    /// height, body child count, and the summed body-child heights. Layout
+    /// reads are synchronous with mutation in this engine, so an unchanged
+    /// fingerprint plus drained pending resources means the painted geometry
+    /// cannot shift again without new page work.
+    fn dom_geometry_fingerprint(&mut self) -> Option<Vec<f64>> {
+        let value = self.evaluate(
+            "(()=>{const b=document.body;const cs=b?b.children:[];let s=0;\
+for(let i=0;i<cs.length;i++){s+=cs[i].offsetHeight;}\
+return [document.documentElement.scrollHeight,cs.length,s];})()",
+        );
+        match value {
+            serde_json::Value::Array(items) => {
+                let fingerprint = items
+                    .iter()
+                    .filter_map(serde_json::Value::as_f64)
+                    .collect::<Vec<_>>();
+                if fingerprint.len() == items.len() { Some(fingerprint) } else { None }
+            }
+            _ => None,
+        }
     }
 
     /// Rasterize the current DOM to PNG bytes at `viewport` (CSS pixels), when
@@ -7372,6 +7497,136 @@ mod tests {
         let mut page = super::Page::new(name.to_string(), context);
         page.set_navigation_chain_limit(limit);
         page
+    }
+
+    /// A capture must not paint the pre-shift geometry: this page appends an
+    /// image 300ms after load, which changes both the pending-resource queue
+    /// and the layout. The stability gate must discover and load that image
+    /// before returning; a plain resource prepare returns the moment its
+    /// initial scan finds nothing pending.
+    #[cfg(feature = "render")]
+    #[tokio::test]
+    async fn screenshot_stability_gate_waits_for_late_resources_and_geometry() {
+        std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/shift", listener.local_addr().unwrap());
+        const PIXEL: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+            0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+            0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+            0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+            0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            // Document first, then the image the script appends after load.
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 2048];
+                socket.read(&mut request).await.unwrap();
+                let path = std::str::from_utf8(&request)
+                    .unwrap()
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap();
+                if path == "/pixel.png" {
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        PIXEL.len()
+                    );
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                    socket.write_all(PIXEL).await.unwrap();
+                } else {
+                    let body = r#"<title>Shift</title><script>setTimeout(()=>{document.body.insertAdjacentHTML('beforeend','<img src="/pixel.png">')},100)</script>"#.to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                }
+            }
+        });
+        let mut page = chain_page("shot-stability", 4);
+        page.navigate(&url).await.unwrap();
+        let _loaded = page.prepare_screenshot_resources_until_stable(2_000).await;
+        // The gate's contract is capture-readiness, not a load count: the
+        // image committed 100ms after load must be decoded by the time the
+        // gate returns. A plain prepare would have returned at t=0 with the
+        // image still pending (or absent), and the element would not even
+        // exist yet.
+        let complete = page.evaluate(
+            "(()=>{const i=document.querySelector('img');return i?i.complete:false})()",
+        );
+        assert_eq!(
+            complete, serde_json::json!(true),
+            "the late image must be decoded before the stability gate returns"
+        );
+        server.await.unwrap();
+    }
+
+    /// `contentstable` waits on the page's own load-state signals: a spinner
+    /// that the page removes 300ms after load must make the wait succeed, and
+    /// a permanent progressbar must make it fail on the navigation deadline
+    /// instead of returning a skeleton as ready.
+    #[tokio::test]
+    async fn content_stable_wait_tracks_page_busy_signals() {
+        std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+        let spinner_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let spinner_url = format!("http://{}/spinner", spinner_listener.local_addr().unwrap());
+        let spinner = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut socket, _) = spinner_listener.accept().await.unwrap();
+            let mut request = [0u8; 2048];
+            socket.read(&mut request).await.unwrap();
+            let body = r#"<title>Spinner</title><div role="progressbar"></div><script>setTimeout(()=>document.querySelector('[role=progressbar]').remove(),300)</script>"#.to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let permanent_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let permanent_url = format!("http://{}/permanent", permanent_listener.local_addr().unwrap());
+        let permanent = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut socket, _) = permanent_listener.accept().await.unwrap();
+            let mut request = [0u8; 2048];
+            socket.read(&mut request).await.unwrap();
+            let body = "<title>Permanent</title><div role=\"progressbar\"></div>".to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let mut page = chain_page("content-stable", 4);
+        page.set_navigation_timeout(std::time::Duration::from_millis(2_000));
+        page.navigate_with_wait(&spinner_url, crate::lifecycle::WaitUntil::ContentStable)
+            .await
+            .expect("the spinner page must stabilize once the page removes its busy indicator");
+        let busy = page
+            .with_dom(|dom| {
+                dom.query_selector_all("[aria-busy=\"true\"],[role=\"progressbar\"]")
+                    .map(|nodes| nodes.len())
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+        assert_eq!(busy, 0, "the busy indicator must be gone");
+
+        let mut page = chain_page("content-stable-timeout", 4);
+        page.set_navigation_timeout(std::time::Duration::from_millis(1_000));
+        let error = page
+            .navigate_with_wait(&permanent_url, crate::lifecycle::WaitUntil::ContentStable)
+            .await
+            .expect_err("a permanent busy indicator must fail the wait, not return a skeleton");
+        assert!(error.to_string().contains("navigation") || error.to_string().contains("stabilize"), "{error}");
+
+        spinner.await.unwrap();
+        permanent.await.unwrap();
     }
 
     async fn assert_timer_reload_commits_during_settle(fixed_duration: bool) {
@@ -13129,6 +13384,26 @@ impl From<ObscuraNetError> for PageError {
     fn from(e: ObscuraNetError) -> Self {
         PageError::NetworkError(e.to_string())
     }
+}
+
+/// Default busy-signal predicates for `WaitUntil::ContentStable`, plus any
+/// comma-separated extras from `OBSCURA_CONTENT_STABLE_BUSY_SELECTORS`.
+/// These are spec-level accessibility signals, not hostname-specific
+/// heuristics: a page that is still loading announces it through them.
+fn content_stable_busy_selectors() -> Vec<String> {
+    let mut selectors = vec![
+        "[aria-busy=\"true\"]".to_string(),
+        "[role=\"progressbar\"]".to_string(),
+    ];
+    if let Some(configured) = std::env::var("OBSCURA_CONTENT_STABLE_BUSY_SELECTORS").ok() {
+        for extra in configured.split(',') {
+            let trimmed = extra.trim();
+            if !trimmed.is_empty() && !selectors.contains(&trimmed.to_string()) {
+                selectors.push(trimmed.to_string());
+            }
+        }
+    }
+    selectors
 }
 
 /// Lowercased MIME type of a Content-Type header, without parameters.

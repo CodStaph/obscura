@@ -25,6 +25,27 @@ subcommand.
 -V, --version                Version
 ```
 
+## `fetch` and `serve`: which one
+
+Both run the same engine: V8, DOM, HTTP client pool, cookie jar, and rendering
+pipeline are the same code, so what a page sees is identical. They differ in
+lifecycle, protocol surface, and defaults.
+
+| | `fetch` | `serve` (CDP) |
+| --- | --- | --- |
+| Shape | One-shot process: navigate, extract, exit | Long-lived WebSocket server |
+| Pages | One, discarded after the run | Many, alive as long as the client keeps them |
+| Output | `--dump`, `--selector`, `--eval`, `--screenshot` | The client drives it: DOM reads, `Runtime.evaluate`, screencast streams, screenshots |
+| Concurrency | Single page, serial | `--workers N` process pool with connection recycling |
+| Settle policy | Adaptive quiescence (5 s cap) or fixed `--wait`; applied automatically | None applied: the client controls timing via `waitUntil` and lifecycle events |
+| `file://` access | Allowed by default (local-user workflow) | Refused unless `--allow-file-access` (network-facing daemon default) |
+| Hard deadline | Process-level backstop kills a wedged run | Per-command watchdog; a hung page does not take down other sessions |
+
+Use `fetch` (or `scrape` for batches) when the job is "load this URL, give me
+this content". Use `serve` when the job is interactive: login flows, multi-step
+driving, simulated input, watching behavior over time, or capturing output on
+the client's schedule.
+
 ## `obscura fetch <URL>`
 
 Load a URL and print its content or an evaluated expression.
@@ -38,7 +59,7 @@ Load a URL and print its content or an evaluated expression.
     --selector <CSS>         Wait for a CSS selector; output still covers the page
     --wait <SECONDS>         Fixed post-load delay; omitted uses adaptive settle (5s cap)
     --timeout <SECONDS>      Navigation timeout (default 30)
-    --wait-until <LEVEL>     domcontentloaded | load | networkidle2 | networkidle0
+    --wait-until <LEVEL>     domcontentloaded | load | networkidle2 | networkidle0 | contentstable
                              (default load)
     --user-agent <UA>        Override the User-Agent
     --proxy <URL>            HTTP or SOCKS5 proxy
@@ -281,10 +302,16 @@ one response per command to stdout. Select a readiness mode per navigation:
 {"cmd":"navigate","url":"https://example.com","waitUntil":"domcontentloaded"}
 ```
 
-`waitUntil` accepts `load`, `domcontentloaded`, `networkidle0`, or `networkidle2`.
+`waitUntil` accepts `load`, `domcontentloaded`, `networkidle0`, `networkidle2`,
+or `contentstable` (load plus a quiet window with no `[aria-busy="true"]` /
+`[role="progressbar"]` left; for SPA pages whose skeleton outlives the load event).
 Omitting it preserves the existing `load` default. The option applies only to
 that request. Invalid values return an `ok: false` response without navigating;
 the worker remains available for subsequent commands.
+
+Every navigation settles the event loop afterwards (adaptive quiescence, 5s cap,
+`OBSCURA_WORKER_SETTLE_MS` to tune or disable), so `dump_html` / `evaluate`
+observe the committed content rather than the load-time skeleton.
 
 These modes use the existing `Page::navigate_with_wait` behavior. Parser scripts
 run in every mode. Network-idle modes additionally drive the event loop until

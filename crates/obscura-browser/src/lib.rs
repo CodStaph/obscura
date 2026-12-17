@@ -4,6 +4,7 @@ mod fork_virtual_url;
 mod idle_deadline;
 pub mod lifecycle;
 pub mod page;
+pub mod script;
 #[cfg(feature = "render")]
 pub mod pdf;
 pub mod profiles;

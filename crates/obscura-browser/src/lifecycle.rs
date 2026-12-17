@@ -28,6 +28,11 @@ pub enum WaitUntil {
     DomContentLoaded,
     NetworkIdle0,
     NetworkIdle2,
+    /// Load plus a quiet window with no page-declared busy indicators
+    /// (`[aria-busy="true"]`, `[role="progressbar"]`, plus any selectors in
+    /// `OBSCURA_CONTENT_STABLE_BUSY_SELECTORS`). The SPA skeleton case: the
+    /// document loaded long before its content stopped loading.
+    ContentStable,
 }
 
 impl WaitUntil {
@@ -36,6 +41,7 @@ impl WaitUntil {
             "domcontentloaded" => WaitUntil::DomContentLoaded,
             "networkidle0" | "networkIdle" | "networkidle" => WaitUntil::NetworkIdle0,
             "networkidle2" => WaitUntil::NetworkIdle2,
+            "contentstable" | "content-stable" => WaitUntil::ContentStable,
             _ => WaitUntil::Load,
         }
     }

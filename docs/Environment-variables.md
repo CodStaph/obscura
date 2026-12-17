@@ -125,6 +125,22 @@ an unset `--proxy` clears the inherited worker value. Use `--proxy` for `fetch`,
 OBSCURA_PROXY=http://proxy.example.com:8080 obscura serve
 ```
 
+### `SSL_CERT_FILE` / `SSL_CERT_DIR`
+
+Standard OpenSSL trust-store variables, honored by both transports. `SSL_CERT_FILE` points at one certificate file (a PEM bundle or a single DER certificate); `SSL_CERT_DIR` points at a directory whose files are all loaded. Use them to trust an internal CA, such as one serving intranet sites behind a private PKI.
+
+The default transport (reqwest/rustls) appends these certificates to the bundled webpki roots, so public sites keep working while an internal CA is added. A variable set to an empty string is treated as unset, which also avoids the stealth path below building a near-empty store.
+
+The stealth transport (`--stealth`, wreq/BoringSSL) replaces the bundled roots with the store built from these paths instead of appending to them. A file containing only an internal CA therefore breaks every public HTTPS request. For a stealth deployment that needs both, concatenate the public root bundle with the internal CA into one file and point `SSL_CERT_FILE` at it.
+
+```bash
+SSL_CERT_FILE=/etc/obscura/certs/internal-ca.pem obscura fetch https://intranet.example
+```
+
+The vendored rustls provider accepts 1024-bit internal CA chains (see the RSA-1024 patch in `vendor/rustls-webpki`); the BoringSSL path is not covered by that patch, so test the stealth build separately if your internal CA is 1024-bit.
+
+When a certificate fails verification, Obscura logs a warning naming the issuer that matched no anchor in the store, so a wrong path or a missing intermediate shows up there rather than as a generic verification error.
+
 ## Resource limits
 
 Values below are non-negative integers. Byte limits use bytes, not MiB.
@@ -155,6 +171,10 @@ These settings require a render-enabled build.
 | `OBSCURA_RENDER_RESOURCE_WARMUP_MS` | 1000 | Resource preparation budget before navigation scripts, in milliseconds. |
 | `OBSCURA_RENDER_RESOURCE_POST_SCRIPT_WARMUP_MS` | 1000 | Resource preparation budget after navigation scripts, in milliseconds. |
 | `OBSCURA_RENDER_RESOURCE_SETTLE_WARMUP_MS` | 1000 | Resource preparation budget after settling, bounded by its remaining time. |
+| `OBSCURA_SHOT_STABILITY_WINDOW_MS` | 250 | Quiet window the CLI/MCP screenshot gate requires with no new pending render resources and no DOM geometry change; 0 keeps the plain resource prepare. |
+| `OBSCURA_WORKER_SETTLE_MS` | 5000 | Post-navigation adaptive settle budget inside `obscura-worker`; 0 disables it. |
+| `OBSCURA_CONTENT_STABLE_QUIET_MS` | 400 | Quiet window `--wait-until contentstable` requires with no busy indicators left. |
+| `OBSCURA_CONTENT_STABLE_BUSY_SELECTORS` | `[aria-busy="true"]`, `[role="progressbar"]` | Comma-separated extra CSS selectors that count as "still loading" for `contentstable`. |
 
 For example:
 

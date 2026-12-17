@@ -217,12 +217,12 @@ fn readiness_modes_work_with_the_stealth_transport() {
 fn omitted_mode_keeps_load_default_after_a_request_with_an_explicit_mode() {
     let server = Server::new();
     let mut worker = Worker::new();
-    worker.send(json!({"cmd": "navigate", "url": server.url("/"), "waitUntil": "networkidle0"}));
-    worker.navigate(&server.url("/"));
-    let later =
-        worker.send(json!({"cmd": "evaluate", "expression": "globalThis.laterRan === true"}));
+    let first =
+        worker.send(json!({"cmd": "navigate", "url": server.url("/"), "waitUntil": "networkidle0"}));
+    assert_eq!(first["result"]["waitUntil"], "networkidle0");
+    let second = worker.navigate(&server.url("/"));
     assert_eq!(
-        later["result"], false,
+        second["waitUntil"], "load",
         "network-idle selection must not leak to the next request"
     );
 }

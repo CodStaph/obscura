@@ -38,6 +38,8 @@ enum NavigationWaitUntil {
     NetworkIdle0,
     #[serde(rename = "networkidle2")]
     NetworkIdle2,
+    #[serde(rename = "contentstable")]
+    ContentStable,
 }
 
 impl From<NavigationWaitUntil> for WaitUntil {
@@ -47,7 +49,20 @@ impl From<NavigationWaitUntil> for WaitUntil {
             NavigationWaitUntil::DomContentLoaded => Self::DomContentLoaded,
             NavigationWaitUntil::NetworkIdle0 => Self::NetworkIdle0,
             NavigationWaitUntil::NetworkIdle2 => Self::NetworkIdle2,
+            NavigationWaitUntil::ContentStable => Self::ContentStable,
         }
+    }
+}
+
+/// Echo the effective readiness mode in the navigate response so clients can
+/// verify that a per-request mode does not leak into the next navigation.
+fn wait_until_name(wait_until: &NavigationWaitUntil) -> &'static str {
+    match wait_until {
+        NavigationWaitUntil::Load => "load",
+        NavigationWaitUntil::DomContentLoaded => "domcontentloaded",
+        NavigationWaitUntil::NetworkIdle0 => "networkidle0",
+        NavigationWaitUntil::NetworkIdle2 => "networkidle2",
+        NavigationWaitUntil::ContentStable => "contentstable",
     }
 }
 
@@ -131,8 +146,22 @@ async fn main() {
 
         let resp = match cmd {
             WorkerCommand::Navigate { url, wait_until } => {
+                let mode = wait_until_name(&wait_until);
                 match page.navigate_with_wait(&url, wait_until.into()).await {
                     Ok(()) => {
+                        // A load event only proves the document parsed. SPA
+                        // pages commonly commit their real content afterwards
+                        // through timers and fetch promises, so without a
+                        // settle pass every following dump/evaluate observed
+                        // the load-time skeleton (pseudo-load). Settle the
+                        // event loop; adaptive quiescence returns early on
+                        // static pages, so this costs one quiet window.
+                        // OBSCURA_WORKER_SETTLE_MS=0 disables it.
+                        let settle_ms = std::env::var("OBSCURA_WORKER_SETTLE_MS")
+                            .ok()
+                            .and_then(|value| value.parse::<u64>().ok())
+                            .unwrap_or(5_000);
+                        page.settle(settle_ms).await;
                         // Navigation clears the event list and records the main
                         // Document response before scripts and child frames.
                         // Its status is the final response after HTTP redirects.
@@ -148,6 +177,7 @@ async fn main() {
                             "title": page.title,
                             "url": page.url_string(),
                             "status": status,
+                            "waitUntil": mode,
                         }))
                     },
                     Err(e) => WorkerResponse::error(e.to_string()),

@@ -888,9 +888,24 @@ fn handle_tools_list(id: Value, slim: bool) -> RpcResponse {
                     },
                     "required": ["state"]
                 }
-            }
+            },
+            json!({
+                "name": "browser_run_script",
+                "description": "Run a declarative automation script in one round trip: a steps array of navigate / wait_for_function / wait_for_text / extract / click / fill / type / select_option / press_key / scroll / screenshot / assert / repeat steps with per-step timeouts, a repeat cap, a step cap and a wall-clock budget. Returns a structured trace {ok, duration_ms, steps:[{i,op,ok,duration_ms,result?,error?}], error?} so the agent can diagnose a failed chain without re-running it. Navigate defaults to waitUntil contentstable; screenshot goes through the stability gate. Use this instead of a step-by-step tool loop whenever the chain is deterministic.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "script": { "type": "object", "description": "The script: {steps:[...]}" },
+                        "budget_ms": { "type": "number", "description": "Wall-clock budget for the whole script (default: none)" }
+                    },
+                    "required": ["script"]
+                }
+            })
     ]).as_array().cloned().expect("MCP tool list must be an array");
 
+    // Screenshot/PDF are render-only; run_script is not (its navigate /
+    // extract / click steps work without a rasterizer), so it lives in the
+    // always-on list above and only its screenshot step needs the feature.
     #[cfg(feature = "render")]
     {
         tools.extend([
@@ -948,7 +963,7 @@ fn handle_tools_list(id: Value, slim: bool) -> RpcResponse {
             Some("browser_navigate" | "browser_snapshot" | "browser_click" | "browser_fill"
                 | "browser_evaluate" | "browser_wait_for" | "browser_markdown"
                 | "browser_screenshot" | "browser_event_marker"
-                | "browser_read_events" | "browser_close")));
+                | "browser_read_events" | "browser_run_script" | "browser_close")));
     }
 
     RpcResponse::ok(id, json!({ "tools": tools }))
@@ -981,6 +996,7 @@ async fn handle_tool_call(id: Value, params: &Value, state: &mut BrowserState) -
 
     let result = match name {
         "browser_navigate" => tool_navigate(args, state).await,
+        "browser_run_script" => tool_run_script(args, state).await,
         "browser_snapshot" => tool_snapshot(args, state),
         "browser_click" => tool_click(args, state).await,
         "browser_fill" => tool_fill(args, state).await,
@@ -1094,13 +1110,25 @@ async fn tool_screenshot(args: &Value, state: &mut BrowserState) -> Result<Value
     validate_screenshot_viewport(viewport)?;
 
     let page = state.page_mut();
-    let _ = page.prepare_screenshot_resources(1_000).await;
+    let _ = page.prepare_screenshot_resources_until_stable(1_000).await;
     let png = page.screenshot(viewport).ok_or("the current page has no renderable viewport")?;
     Ok(json!({
         "type": "image",
         "data": BASE64.encode(png),
         "mimeType": "image/png"
     }))
+}
+
+async fn tool_run_script(args: &Value, state: &mut BrowserState) -> Result<String, String> {
+    let script = args
+        .get("script")
+        .ok_or("Missing script parameter")?;
+    let budget_ms = args
+        .get("budget_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let trace = obscura_browser::script::run_script(state.page_mut(), script, budget_ms).await;
+    serde_json::to_string(&trace).map_err(|error| error.to_string())
 }
 
 #[cfg(feature = "render")]
@@ -1121,7 +1149,7 @@ async fn tool_pdf(args: &Value, state: &mut BrowserState) -> Result<Value, Strin
     if let Some(value) = optional_number(args, "margin_right")? { options.margin_right_in = value; }
 
     let page = state.page_mut();
-    let _ = page.prepare_screenshot_resources(1_000).await;
+    let _ = page.prepare_screenshot_resources_until_stable(1_000).await;
     let pdf = page.raster_pdf(options).map_err(|error| error.to_string())?;
     Ok(json!({
         "type": "resource",
@@ -1245,15 +1273,7 @@ fn tool_snapshot(args: &Value, state: &mut BrowserState) -> Result<String, Strin
 async fn tool_click(args: &Value, state: &mut BrowserState) -> Result<String, String> {
     let selector = resolve_target(args, state)?;
 
-    let js = format!(
-        r#"(function(){{
-            var el = document.querySelector({sel});
-            if (!el) return "error:element not found";
-            el.click();
-            return "ok";
-        }})()"#,
-        sel = serde_json::to_string(&selector).unwrap()
-    );
+    let js = obscura_browser::script::click_js(&selector);
 
     let result = evaluate_tool_script(state.page_mut(), &js)?;
     if result.as_str() == Some("error:element not found") {
@@ -1269,18 +1289,7 @@ async fn tool_fill(args: &Value, state: &mut BrowserState) -> Result<String, Str
     let value = args.get("value").and_then(Value::as_str)
         .ok_or("Missing value parameter")?;
 
-    let js = format!(
-        r#"(function(){{
-            var el = document.querySelector({sel});
-            if (!el) return "error:element not found";
-            globalThis.__obscura_setFieldValue(el, "value", {val});
-            globalThis.__obscura_dispatchDomEvent(el, globalThis.__obscura_markTrusted(new Event("input", {{bubbles:true}})));
-            globalThis.__obscura_dispatchDomEvent(el, globalThis.__obscura_markTrusted(new Event("change", {{bubbles:true}})));
-            return "ok";
-        }})()"#,
-        sel = serde_json::to_string(&selector).unwrap(),
-        val = serde_json::to_string(value).unwrap()
-    );
+    let js = obscura_browser::script::fill_js(&selector, value);
 
     let result = evaluate_tool_script(state.page_mut(), &js)?;
     if result.as_str() == Some("error:element not found") {
@@ -3252,7 +3261,7 @@ mod tests {
         names.sort();
         let mut expected = vec!["browser_click", "browser_close", "browser_evaluate", "browser_event_marker",
             "browser_fill", "browser_markdown", "browser_navigate", "browser_read_events",
-            "browser_snapshot", "browser_wait_for"];
+            "browser_run_script", "browser_snapshot", "browser_wait_for"];
         if cfg!(feature = "render") { expected.push("browser_screenshot"); }
         expected.sort();
         assert_eq!(names, expected);

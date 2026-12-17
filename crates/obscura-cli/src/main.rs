@@ -186,6 +186,10 @@ enum Command {
         #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
         timeout: u64,
 
+        /// Lifecycle event to wait for: `load` (default), `domcontentloaded`,
+        /// `networkidle0`, `networkidle2`, or `contentstable` (load plus a
+        /// quiet window with no `[aria-busy="true"]`/`[role="progressbar"]`
+        /// left; for SPA pages whose skeleton outlives the load event).
         #[arg(long, default_value = "load")]
         wait_until: String,
 
@@ -1568,8 +1572,11 @@ async fn run_fetch(
                 .ok()
                 .and_then(|value| value.parse::<u64>().ok())
                 .unwrap_or(3_000);
+            // Resources plus a stability window: capture only once the page
+            // geometry has stopped shifting, not merely once the budget (or
+            // the resource queue) is exhausted.
             let _ = page
-                .prepare_screenshot_resources(resource_deadline_ms)
+                .prepare_screenshot_resources_until_stable(resource_deadline_ms)
                 .await;
             // Default CSS-pixel viewport, matching the engine's innerWidth/Height.
             // OBSCURA_SHOT_W / OBSCURA_SHOT_H override it (e.g. a tall viewport to

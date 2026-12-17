@@ -480,3 +480,56 @@ fn test_close_resets_state() {
     let snap = c.tool("browser_snapshot", serde_json::json!({}));
     assert!(snap["result"]["isError"].is_null());
 }
+
+use serde_json::json;
+
+#[test]
+fn run_script_tool_is_listed() {
+    let mut client = McpClient::spawn();
+    let tools = client.call("tools/list", serde_json::json!({}));
+    let names: Vec<&str> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"browser_run_script"), "tools: {names:?}");
+}
+
+#[test]
+fn run_script_executes_a_chain_in_one_round_trip() {
+    let mut client = McpClient::spawn();
+    let script = serde_json::json!({
+        "steps": [
+            { "op": "navigate", "url": "data:text/html,<title>Scripted</title><p id='t'>payload</p>" },
+            { "op": "wait_for_function", "expr": "document.getElementById('t') !== null", "timeout_ms": 3000 },
+            { "op": "extract", "expr": "document.getElementById('t').textContent" },
+            { "op": "assert", "expr": "document.title === 'Scripted'" }
+        ]
+    });
+    let resp = client.tool("browser_run_script", serde_json::json!({ "script": script }));
+    let text = content_text(&resp);
+    let trace: serde_json::Value =
+        serde_json::from_str(text).unwrap_or(serde_json::Value::Null);
+    assert_eq!(trace["ok"], true, "trace: {text}");
+    assert_eq!(trace["steps"][2]["result"], json!("payload"));
+    assert_eq!(trace["steps"][3]["ok"], true);
+}
+
+#[test]
+fn run_script_reports_a_failed_assert_without_running_the_rest() {
+    let mut client = McpClient::spawn();
+    let script = serde_json::json!({
+        "steps": [
+            { "op": "navigate", "url": "data:text/html,<p>one</p>" },
+            { "op": "assert", "expr": "false" },
+            { "op": "extract", "expr": "document.body.innerText" }
+        ]
+    });
+    let resp = client.tool("browser_run_script", serde_json::json!({ "script": script }));
+    let trace: serde_json::Value =
+        serde_json::from_str(content_text(&resp)).unwrap_or(serde_json::Value::Null);
+    assert_eq!(trace["ok"], false);
+    assert_eq!(trace["steps"].as_array().unwrap().len(), 2);
+    assert!(trace["error"].as_str().unwrap().contains("assert failed"));
+}
