@@ -4683,6 +4683,22 @@ impl Page {
             .unwrap_or_else(|| "about:blank".to_string())
     }
 
+    /// Computed accessibility styles for the document (empty map without the
+    /// render feature). Shared by the semantic snapshot and CDP accessibility
+    /// so both surfaces see the same hidden/visible decisions.
+    pub fn accessibility_styles(
+        &self,
+    ) -> std::collections::HashMap<obscura_dom::NodeId, obscura_js::runtime::AccessibilityStyle> {
+        #[cfg(feature = "render")]
+        {
+            self.js.as_ref().map(|js| js.accessibility_styles()).unwrap_or_default()
+        }
+        #[cfg(not(feature = "render"))]
+        {
+            std::collections::HashMap::new()
+        }
+    }
+
     pub fn with_dom<R>(&self, f: impl FnOnce(&DomTree) -> R) -> Option<R> {
         if let Some(js) = &self.js {
             return js.with_dom(f);

@@ -184,6 +184,13 @@ enum Command {
         #[arg(long)]
         file: Option<std::path::PathBuf>,
 
+        /// Import a Playwright storageState JSON (cookies + localStorage
+        /// origins) captured from a real browser, so a login taken once in
+        /// Chrome can be reused across headless runs (ego lite-style).
+        /// Works with `browser_set_storage_state` on the MCP surface too.
+        #[arg(long)]
+        storage_state: Option<std::path::PathBuf>,
+
         /// Number of URLs fetched concurrently in batch mode. Ignored without
         /// --file.
         #[arg(long, default_value_t = std::num::NonZeroUsize::new(1).unwrap())]
@@ -376,6 +383,9 @@ enum DumpFormat {
     /// HttpOnly cookies that are inaccessible via document.cookie.
     /// Useful for extracting session tokens set by anti-bot challenges.
     Cookies,
+    /// Compact semantic tree: one role-grouped line per meaningful node
+    /// (deduped), sized for a model context instead of raw HTML.
+    Semantic,
 }
 
 fn print_banner(port: u16) {
@@ -920,6 +930,7 @@ async fn run_cli() -> anyhow::Result<()> {
             file,
             concurrency,
             screenshot,
+            storage_state,
         }) => {
             let user_agent = merge_user_agent(global_user_agent.clone(), user_agent);
             let storage_dir = merge_storage_dir(global_storage_dir.clone(), storage_dir);
@@ -975,6 +986,7 @@ async fn run_cli() -> anyhow::Result<()> {
                     quiet,
                     global_proxy,
                     storage_dir,
+                    storage_state,
                     args.allow_private_network,
                     obey_robots,
                     screenshot,
@@ -1573,6 +1585,80 @@ fn configure_fetch_navigation_timeout(page: &mut Page, timeout_secs: u64) {
     page.set_navigation_timeout(Duration::from_secs(timeout_secs));
 }
 
+/// Import a Playwright storageState JSON (cookies + localStorage origins)
+/// captured from a real browser, so a login taken once in Chrome can be
+/// reused across headless runs without re-solving the challenge (ego
+/// lite/BrowserOS-style session reuse).
+fn apply_storage_state(
+    context: &BrowserContext,
+    path: &std::path::Path,
+) -> anyhow::Result<()> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| anyhow::anyhow!("cannot read storage state: {error}"))?;
+    let value: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|error| anyhow::anyhow!("invalid storage state JSON: {error}"))?;
+    let cookies = value
+        .get("cookies")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let parsed: Vec<obscura_net::CookieInfo> = cookies
+        .iter()
+        .map(|cookie| {
+            Some(obscura_net::CookieInfo {
+                name: cookie.get("name")?.as_str()?.to_string(),
+                value: cookie.get("value")?.as_str()?.to_string(),
+                domain: cookie.get("domain")?.as_str()?.to_string(),
+                path: cookie
+                    .get("path")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("/")
+                    .to_string(),
+                secure: cookie
+                    .get("secure")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+                http_only: cookie
+                    .get("http_only")
+                    .or_else(|| cookie.get("httpOnly"))
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+                same_site: cookie
+                    .get("same_site")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                expires: cookie.get("expires").and_then(serde_json::Value::as_i64),
+            })
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| anyhow::anyhow!("each cookie requires string name, value and domain"))?;
+    context.cookie_jar.set_cookies_from_cdp(parsed);
+    if let Some(origins) = value.get("origins").and_then(serde_json::Value::as_array) {
+        for origin_value in origins {
+            let Some(origin) = origin_value.get("origin").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            if let Some(entries) = origin_value
+                .get("localStorage")
+                .and_then(serde_json::Value::as_array)
+            {
+                for entry in entries {
+                    if let Some((key, value)) = entry.as_array().map(|pair| {
+                        (
+                            pair.first().and_then(serde_json::Value::as_str).unwrap_or("").to_string(),
+                            pair.get(1).and_then(serde_json::Value::as_str).unwrap_or("").to_string(),
+                        )
+                    }) {
+                        context.local_storage.set(origin, key, value);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn run_fetch(
     url_str: &str,
     dump: Option<DumpFormat>,
@@ -1589,6 +1675,7 @@ async fn run_fetch(
     quiet: bool,
     proxy: Option<String>,
     storage_dir: Option<std::path::PathBuf>,
+    storage_state: Option<std::path::PathBuf>,
     allow_private_network: bool,
     obey_robots: bool,
     screenshot: Option<std::path::PathBuf>,
@@ -1631,6 +1718,9 @@ async fn run_fetch(
     // intended case; only network-facing servers (serve, mcp) keep it off.
     context.set_allow_file_access(true);
     context.stealth_platform = platform;
+    if let Some(path) = storage_state {
+        apply_storage_state(&context, &path)?;
+    }
     let context = Arc::new(context);
     let mut page = Page::new("fetch-page".to_string(), context.clone());
     // Keep the browser's end-to-end navigation ceiling aligned with the CLI
@@ -1995,6 +2085,7 @@ async fn run_fetch(
         DumpFormat::Markdown => dump_markdown(&mut page),
         DumpFormat::Assets => dump_assets(&page),
         DumpFormat::Cookies => dump_cookies(&page),
+        DumpFormat::Semantic => dump_semantic(&page),
         // Handled above via the short-circuit branch; unreachable here.
         DumpFormat::Original => unreachable!("Original dump handled before page navigation"),
     };
@@ -2313,6 +2404,17 @@ fn dump_html(page: &Page) -> String {
         }
     })
     .unwrap_or_default()
+}
+
+/// Compact semantic tree for model consumption (grip/flashbrowse-style
+/// compression): one role-grouped line per meaningful node, deduped.
+fn dump_semantic(page: &Page) -> String {
+    let styles = page.accessibility_styles();
+    let header = format!("# {} | {}", page.url_string(), page.title);
+    let body = page.with_dom(|dom| {
+        obscura_browser::semantic::tree_text(dom, &styles, 128_000, false)
+    }).unwrap_or_default();
+    format!("{header}\n{body}")
 }
 
 fn dump_text(page: &mut Page) -> String {
@@ -3825,6 +3927,31 @@ mod tests {
     }
 
     #[test]
+    fn storage_state_flag_imports_a_playwright_login() {
+        let args = Args::try_parse_from([
+            "obscura", "fetch", "https://example.com", "--storage-state", "state.json",
+        ]).unwrap();
+        match &args.command {
+            Some(Command::Fetch { storage_state, .. }) => {
+                assert_eq!(storage_state, &Some(std::path::PathBuf::from("state.json")));
+            }
+            _ => panic!("expected Fetch command"),
+        }
+
+        let path = std::env::temp_dir().join("obscura-storage-state-test.json");
+        std::fs::write(&path, r#"{"cookies":[{"name":"sid","value":"sekret","domain":".example.com","path":"/","secure":true,"httpOnly":true}],"origins":[{"origin":"https://example.com","localStorage":[["theme","dark"]]}]}"#).unwrap();
+        let context = obscura_browser::BrowserContext::with_storage_and_network(
+            "cli-storage-state-test".to_string(), None, false, None, None, true,
+        );
+        crate::apply_storage_state(&context, &path).expect("apply storage state");
+        let cookies = context.cookie_jar.get_all_cookies();
+        assert!(cookies.iter().any(|c| c.name == "sid" && c.value == "sekret" && c.domain.contains("example.com")), "{cookies:?}");
+        let entries = context.local_storage.snapshot("https://example.com");
+        assert!(entries.iter().any(|(k, v)| k == "theme" && v == "dark"), "{entries:?}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn fetch_default_navigation_budget_remains_thirty_seconds() {
         let args = Args::try_parse_from(["obscura", "fetch", "https://example.com"]).unwrap();
         assert_eq!(
@@ -3850,6 +3977,7 @@ mod tests {
             output: None,
             storage_dir: None,
             screenshot: None,
+            storage_state: None,
         });
         assert!(is_quiet_command(&cmd));
     }

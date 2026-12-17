@@ -35,6 +35,11 @@ pub(crate) struct ScreencastState {
     /// The autonomous pump uses this as a cheap compositor-damage signal, so
     /// an idle screencast does not continuously rasterize identical frames.
     pub observed_activity_generation: u64,
+    /// Last DOM mutation generation observed by the frame producer. A
+    /// page can change structurally (evaluate-driven DOM edits, mutation
+    /// observer paths) without touching the JS activity counter, so the
+    /// pump treats a changed DOM generation as damage too.
+    pub observed_dom_generation: u64,
     /// A changed generation remains pending across sampling skips and
     /// acknowledgement backpressure. Once capacity returns, the newest page
     /// state is captured instead of losing the change.

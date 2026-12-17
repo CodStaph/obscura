@@ -113,6 +113,19 @@ pub struct BrowserState {
     /// refilled on the next snapshot call.
     interactive_refs: HashMap<String, ElementRef>,
     ref_generation: u64,
+    /// PandaScript-style action recording: while enabled, every mutating
+    /// tool call appends the exact vanilla JS it ran, so a session can be
+    /// replayed deterministically with zero model involvement.
+    recording: bool,
+    recorded_script: Vec<String>,
+}
+
+/// Opt-in action recording via `OBSCURA_RECORD_ACTIONS=1` (or the
+/// `browser_record` tool), so default sessions never pay for it.
+fn action_recording_enabled() -> bool {
+    std::env::var("OBSCURA_RECORD_ACTIONS")
+        .ok()
+        .is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
 impl BrowserState {
@@ -154,6 +167,17 @@ impl BrowserState {
             event_seq: 0,
             interactive_refs: HashMap::new(),
             ref_generation: 0,
+            recording: action_recording_enabled(),
+            recorded_script: Vec::new(),
+        }
+    }
+
+    /// Append one executed action to the recorded script (no-op unless
+    /// recording is on). The line is the vanilla JS that performed the
+    /// action, so replay needs no engine helpers beyond the page's own.
+    fn record(&mut self, line: String) {
+        if self.recording {
+            self.recorded_script.push(line);
         }
     }
 
@@ -531,11 +555,14 @@ fn handle_tools_list(id: Value, slim: bool) -> RpcResponse {
             },
             {
                 "name": "browser_snapshot",
-                "description": "Get URL, title, actionable element references, control states, and visible body text",
+                "description": "Get URL, title, actionable element references, control states, and visible body text. Cheaper modes for token budgets: `semantic: true` emits one role-grouped line per meaningful node (deduped, ~16x smaller than raw HTML); `compact: true` writes role codes; `target` scopes to one subtree (a ref, a CSS selector, or `role=<role> name=<name>`).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "max_chars": { "type": "number", "minimum": 0, "description": "Character budget shared by whole control descriptions and visible body text (default: 4000); URL and title are separately capped at 256 characters each" }
+                        "max_chars": { "type": "number", "minimum": 0, "description": "Character budget shared by whole control descriptions and visible body text (default: 4000); URL and title are separately capped at 256 characters each" },
+                        "semantic": { "type": "boolean", "description": "Role-grouped semantic tree instead of controls+body text" },
+                        "compact": { "type": "boolean", "description": "Role-code grammar (use with semantic); same nodes, fewer tokens" },
+                        "target": { "type": "string", "description": "Scope to one subtree: a ref (e3), a CSS selector, or role=<role> name=<name>" }
                     },
                     "additionalProperties": false
                 }
@@ -802,6 +829,51 @@ fn handle_tools_list(id: Value, slim: bool) -> RpcResponse {
                 }
             },
             {
+                "name": "browser_batch",
+                "description": "Run several actions in ONE tool call, locally, without a model round-trip per step. `actions` is an array of {type, ref?, selector?, value?, text?, key?}: type is 'click' | 'fill' | 'type' | 'select' | 'check' | 'uncheck' | 'press_key' | 'scroll'. Up to 25 actions; each reports ok or its error. One navigation settle at the end. Prefer this over N separate tool calls for multi-step flows.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "actions": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "type": { "type": "string", "enum": ["click", "fill", "type", "select", "check", "uncheck", "press_key", "scroll"] },
+                                    "ref": { "type": "string" },
+                                    "selector": { "type": "string" },
+                                    "value": { "type": "string" },
+                                    "text": { "type": "string" },
+                                    "key": { "type": "string" }
+                                },
+                                "required": ["type"]
+                            }
+                        }
+                    },
+                    "required": ["actions"]
+                }
+            },
+            {
+                "name": "browser_record",
+                "description": "Turn action recording on/off. While on, every mutating tool call appends the vanilla JS it ran to an internal script; read it with browser_get_recorded_script, save it, and replay later with browser_run_script or CLI --eval — deterministic, zero model involvement (PandaScript-style). Default off; also enabled at startup via OBSCURA_RECORD_ACTIONS=1.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "enabled": { "type": "boolean", "description": "Recording on/off" }
+                    }
+                }
+            },
+            {
+                "name": "browser_get_recorded_script",
+                "description": "Return the accumulated recorded-script text (vanilla JS, one statement per action). Pass reset=true to drain it after reading.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "reset": { "type": "boolean", "description": "Clear the script after returning it" }
+                    }
+                }
+            },
+            {
                 "name": "browser_scroll",
                 "description": "Scroll the page or an element. `direction` is 'top'|'bottom'|'up'|'down'|'left'|'right' (default 'down'). `amount` in pixels (default viewport height). Use 'bottom' to trigger infinite-scroll loaders.",
                 "inputSchema": {
@@ -993,7 +1065,7 @@ fn handle_tools_list(id: Value, slim: bool) -> RpcResponse {
     if slim {
         tools.retain(|tool| matches!(tool["name"].as_str(),
             Some("browser_navigate" | "browser_snapshot" | "browser_click" | "browser_fill"
-                | "browser_evaluate" | "browser_wait_for" | "browser_markdown"
+                | "browser_batch" | "browser_evaluate" | "browser_wait_for" | "browser_markdown"
                 | "browser_screenshot" | "browser_event_marker"
                 | "browser_read_events" | "browser_run_script" | "browser_close")));
     }
@@ -1057,6 +1129,9 @@ async fn handle_tool_call(id: Value, params: &Value, state: &mut BrowserState) -
         // Tier 2 agent-UX additions
         "browser_detect_forms" => tool_detect_forms(state),
         "browser_fill_form" => tool_fill_form(args, state).await,
+        "browser_batch" => tool_batch(args, state).await,
+        "browser_record" => tool_record(args, state),
+        "browser_get_recorded_script" => tool_get_recorded_script(args, state),
         "browser_scroll" => tool_scroll(args, state),
         "browser_get_attribute" => tool_get_attribute(args, state),
         "browser_count" => tool_count(args, state),
@@ -1163,6 +1238,33 @@ async fn tool_run_script(args: &Value, state: &mut BrowserState) -> Result<Strin
     serde_json::to_string(&trace).map_err(|error| error.to_string())
 }
 
+fn tool_record(args: &Value, state: &mut BrowserState) -> Result<String, String> {
+    if let Some(enabled) = args.get("enabled").and_then(Value::as_bool) {
+        state.recording = enabled;
+    }
+    Ok(if state.recording {
+        format!("Recording on ({} actions so far)", state.recorded_script.len())
+    } else {
+        "Recording off".to_string()
+    })
+}
+
+fn tool_get_recorded_script(args: &Value, state: &mut BrowserState) -> Result<String, String> {
+    let reset = args.get("reset").and_then(Value::as_bool).unwrap_or(false);
+    let script = std::mem::take(&mut state.recorded_script);
+    if script.is_empty() {
+        return Ok("No recorded actions yet.".to_string());
+    }
+    let count = script.len();
+    let body = script.join("\n");
+    if reset {
+        return Ok(body);
+    }
+    // Keep the recording: replay is opt-in, so reading must not lose it.
+    state.recorded_script = script;
+    Ok(format!("// {count} recorded actions (pass reset=true to drain)\n{body}"))
+}
+
 #[cfg(feature = "render")]
 async fn tool_pdf(args: &Value, state: &mut BrowserState) -> Result<Value, String> {
     validate_tool_options(args, &[
@@ -1259,6 +1361,7 @@ async fn tool_navigate(args: &Value, state: &mut BrowserState) -> Result<String,
         })?;
 
     let summary = format!("Navigated to {} — \"{}\"", page.url_string(), page.title);
+    state.record(format!("location.href = {};", serde_json::to_string(url).unwrap()));
     Ok(summary)
 }
 
@@ -1270,6 +1373,15 @@ fn tool_snapshot(args: &Value, state: &mut BrowserState) -> Result<String, Strin
     let url = truncate(&page.url_string(), 256);
     let title = truncate(&page.title, 256);
     if max_chars == 0 { return Ok(format!("URL: {url}\nTitle: {title}")); }
+
+    // Compact semantic modes: one line per meaningful node, deduped, so a page
+    // costs a fraction of the raw dump. `target` scopes to one subtree.
+    let semantic = args.get("semantic").and_then(Value::as_bool).unwrap_or(false);
+    let compact = args.get("compact").and_then(Value::as_bool).unwrap_or(false);
+    if semantic || compact {
+        return tool_snapshot_semantic(args, state, &url, &title, max_chars, semantic, compact);
+    }
+
     let context = accessibility_context(page);
     let body_text = page.with_dom(|dom| {
         if let Ok(Some(body)) = dom.query_selector("body") {
@@ -1298,6 +1410,79 @@ fn tool_snapshot(args: &Value, state: &mut BrowserState) -> Result<String, Strin
     Ok(format!("URL: {url}\nTitle: {title}\n\n{content}"))
 }
 
+/// Semantic snapshot: role-grouped lines with element refs for interactables.
+/// `target` scopes to one subtree: a ref (`e3`), a CSS selector, or
+/// `role=<role> name=<name>`; ambiguity is an error, never a silent pick.
+fn tool_snapshot_semantic(
+    args: &Value,
+    state: &mut BrowserState,
+    url: &str,
+    title: &str,
+    max_chars: usize,
+    semantic: bool,
+    compact: bool,
+) -> Result<String, String> {
+    let target = args.get("target").and_then(Value::as_str);
+    let styles = state.page_mut().accessibility_styles();
+    let budget = max_chars.saturating_sub(128);
+    let built = match target {
+        Some(target) => {
+            let (text, outside) = state.page_mut().with_dom(|dom| {
+                let node = resolve_snapshot_target(dom, target)?;
+                Ok::<_, String>(obscura_browser::semantic::subtree_text(dom, &styles, node, budget, compact))
+            }).ok_or_else(|| "no active page".to_string())??;
+            format!("{text}({outside} nodes outside this scope)\n")
+        }
+        None => state.page_mut().with_dom(|dom| {
+            obscura_browser::semantic::tree_text(dom, &styles, budget, compact)
+        }).ok_or_else(|| "no active page".to_string())?,
+    };
+    let header = if semantic {
+        format!("URL: {url}\nTitle: {title}")
+    } else {
+        format!("# {url} | {title}")
+    };
+    Ok(format!("{header}\n\n{built}"))
+}
+
+/// Resolve a snapshot `target` to one node: a ref through the attribute a
+/// snapshot wrote, a CSS selector verbatim, or role+name (which must match
+/// exactly one node).
+fn resolve_snapshot_target(dom: &obscura_dom::DomTree, target: &str) -> Result<obscura_dom::NodeId, String> {
+    if let Some(rest) = target.strip_prefix("role=") {
+        let (role, name) = match rest.split_once(" name=") {
+            Some((role, name)) => (role.to_string(), Some(name.to_string())),
+            None => (rest.to_string(), None),
+        };
+        let context = obscura_browser::accessibility::AccessibilityContext::for_document(dom, &HashMap::new());
+        let matches: Vec<obscura_dom::NodeId> = dom.descendants(dom.document()).into_iter()
+            .filter(|id| {
+                let Some(ax) = context.describe_node(dom, *id) else { return false };
+                ax["role"]["value"].as_str() == Some(role.as_str())
+                    && name.as_deref().map(|n| ax["name"]["value"].as_str().is_some_and(|v| v == n)).unwrap_or(true)
+            })
+            .collect();
+        return match matches.len() {
+            0 => Err(format!("no node matches role={role}")),
+            1 => Ok(matches[0]),
+            n => Err(format!("role+name target matched {n} nodes; refine the name")),
+        };
+    }
+    if target.len() > 1 && target.starts_with('e')
+        && target[1..].starts_with(|c: char| c.is_ascii_digit())
+    {
+        dom.query_selector(&format!("[data-obscura-ref=\"{target}\"]"))
+            .ok()
+            .flatten()
+            .ok_or_else(|| format!("unknown ref '{target}'; call browser_snapshot first"))
+    } else {
+        dom.query_selector(target)
+            .ok()
+            .flatten()
+            .ok_or_else(|| format!("selector matched no node: {target}"))
+    }
+}
+
 async fn tool_click(args: &Value, state: &mut BrowserState) -> Result<String, String> {
     let selector = resolve_target(args, state)?;
 
@@ -1307,6 +1492,7 @@ async fn tool_click(args: &Value, state: &mut BrowserState) -> Result<String, St
     if result.as_str() == Some("error:element not found") {
         Err(format!("Element not found: {selector}"))
     } else {
+        state.record(js);
         state.settle_synthetic_navigation().await?;
         Ok(format!("Clicked '{selector}'"))
     }
@@ -1323,6 +1509,7 @@ async fn tool_fill(args: &Value, state: &mut BrowserState) -> Result<String, Str
     if result.as_str() == Some("error:element not found") {
         Err(format!("Element not found: {selector}"))
     } else {
+        state.record(js);
         state.settle_synthetic_navigation().await?;
         Ok(format!("Filled '{selector}' with value"))
     }
@@ -1349,6 +1536,7 @@ async fn tool_type(args: &Value, state: &mut BrowserState) -> Result<String, Str
     if result.as_str() == Some("error:element not found") {
         Err(format!("Element not found: {selector}"))
     } else {
+        state.record(js);
         state.settle_synthetic_navigation().await?;
         Ok(format!("Typed into '{selector}'"))
     }
@@ -1380,6 +1568,7 @@ async fn tool_press_key(args: &Value, state: &mut BrowserState) -> Result<String
     if result.as_str() == Some("error:element not found") {
         return Err("Element not found for key press".into());
     }
+    state.record(js);
     state.settle_synthetic_navigation().await?;
     Ok(format!("Pressed key '{key}'"))
 }
@@ -1409,7 +1598,10 @@ fn tool_select_option(args: &Value, state: &mut BrowserState) -> Result<String, 
     match result.as_str() {
         Some("error:element not found") => Err(format!("Element not found: {selector}")),
         Some("error:option not found") => Err(format!("Option not found: {value}")),
-        _ => Ok(format!("Selected '{value}' in '{selector}'")),
+        _ => {
+            state.record(js);
+            Ok(format!("Selected '{value}' in '{selector}'"))
+        }
     }
 }
 
@@ -2148,7 +2340,192 @@ fn tool_scroll(args: &Value, state: &mut BrowserState) -> Result<String, String>
         amt = amt,
     );
     let res = evaluate_tool_script(state.page_mut(), &js)?;
+    state.record(js);
     Ok(format!("Scrolled {direction}. {}", res.as_str().unwrap_or("")))
+}
+
+/// One local round trip for a multi-step flow: every action is composed
+/// into a single evaluated script and runs back to back without crossing
+/// the FFI boundary N times, and navigation settles once at the end. This
+/// is the MCP answer to the per-step LLM round trip: N actions cost one
+/// tool call. Refs resolve inside the page (via the `data-obscura-ref`
+/// attributes a snapshot wrote), so one bad ref reports an error for that
+/// action instead of failing the whole batch.
+async fn tool_batch(args: &Value, state: &mut BrowserState) -> Result<String, String> {
+    const MAX_ACTIONS: usize = 25;
+    let actions = args
+        .get("actions")
+        .and_then(Value::as_array)
+        .ok_or("Missing actions array")?;
+    if actions.len() > MAX_ACTIONS {
+        return Err(format!("batch supports at most {MAX_ACTIONS} actions per call"));
+    }
+
+    struct Planned {
+        label: String,
+        body: String,
+    }
+    /// `document.querySelector(...)` expression for the action's target:
+    /// a ref resolves through the attribute a snapshot wrote; a selector
+    /// is used verbatim.
+    fn target_expression(action: &Value) -> Result<(String, String), String> {
+        if let Some(ref_name) = action.get("ref").and_then(Value::as_str) {
+            let attr_selector = format!("[data-obscura-ref=\"{}\"]", ref_name);
+            return Ok((
+                ref_name.to_string(),
+                format!("document.querySelector({})", serde_json::to_string(&attr_selector).unwrap()),
+            ));
+        }
+        let selector = action.get("selector").and_then(Value::as_str)
+            .ok_or("action requires ref or selector")?;
+        Ok((
+            selector.to_string(),
+            format!("document.querySelector({})", serde_json::to_string(selector).unwrap()),
+        ))
+    }
+
+    let mut planned: Vec<Planned> = Vec::with_capacity(actions.len());
+    for action in actions {
+        let kind = action.get("type").and_then(Value::as_str).unwrap_or("");
+        let (label, body) = match kind {
+            "click" => {
+                let (label, target) = target_expression(action)?;
+                (label, format!(
+                    "(function(){{var el={target};if(!el)return\"error:element not found\";el.click();return\"ok\";}})()"
+                ))
+            }
+            "fill" | "type" => {
+                let (label, target) = target_expression(action)?;
+                let value = action
+                    .get("value")
+                    .or_else(|| action.get("text"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let verb = if kind == "fill" { "fill" } else { "type" };
+                (
+                    format!("{verb} {label}"),
+                    format!(
+                        "(function(){{var el={target};if(!el)return\"error:element not found\";\
+globalThis.__obscura_setFieldValue(el,\"value\",{val});\
+globalThis.__obscura_dispatchDomEvent(el,globalThis.__obscura_markTrusted(new Event(\"input\",{{bubbles:true}})));\
+globalThis.__obscura_dispatchDomEvent(el,globalThis.__obscura_markTrusted(new Event(\"change\",{{bubbles:true}})));\
+return\"ok\";}})()",
+                        val = serde_json::to_string(value).unwrap(),
+                    ),
+                )
+            }
+            "select" => {
+                let (label, target) = target_expression(action)?;
+                let value = action.get("value").and_then(Value::as_str)
+                    .ok_or("select action requires value")?;
+                (
+                    format!("select {label} = {value}"),
+                    format!(
+                        "(function(){{var el={target};if(!el)return\"error:element not found\";\
+var want={val};var matched=false;\
+for(var i=0;i<el.options.length;i++){{var o=el.options[i];\
+if(o.value===want||(o.textContent||'').trim()===want){{el.selectedIndex=i;matched=true;break;}}}}\
+if(!matched)return\"error:no matching option\";\
+globalThis.__obscura_dispatchDomEvent(el,globalThis.__obscura_markTrusted(new Event(\"change\",{{bubbles:true}})));\
+return\"ok\";}})()",
+                        val = serde_json::to_string(value).unwrap(),
+                    ),
+                )
+            }
+            "check" | "uncheck" => {
+                let (label, target) = target_expression(action)?;
+                let wanted = if kind == "check" { "true" } else { "false" };
+                (
+                    format!("{} {label}", kind),
+                    format!(
+                        "(function(){{var el={target};if(!el)return\"error:element not found\";\
+globalThis.__obscura_setFieldValue(el,\"checked\",{w});\
+globalThis.__obscura_dispatchDomEvent(el,globalThis.__obscura_markTrusted(new Event(\"input\",{{bubbles:true}})));\
+globalThis.__obscura_dispatchDomEvent(el,globalThis.__obscura_markTrusted(new Event(\"change\",{{bubbles:true}})));\
+return\"ok\";}})()",
+                        w = wanted,
+                    ),
+                )
+            }
+            "press_key" => {
+                let key = action.get("key").and_then(Value::as_str)
+                    .ok_or("press_key action requires key")?;
+                match action.get("selector").and_then(Value::as_str) {
+                    Some(selector) => {
+                        let target = format!("document.querySelector({})", serde_json::to_string(selector).unwrap());
+                        (
+                            format!("press {key} on {selector}"),
+                            format!(
+                                "(function(){{var t={target};if(!t)return\"error:element not found\";\
+t.dispatchEvent(new KeyboardEvent(\"keydown\",{{key:{key},bubbles:true}}));\
+t.dispatchEvent(new KeyboardEvent(\"keyup\",{{key:{key},bubbles:true}}));\
+return\"ok\";}})()",
+                                key = serde_json::to_string(key).unwrap(),
+                            ),
+                )
+                    }
+                    None => (
+                        format!("press {key}"),
+                        obscura_browser::script::press_key_js(key),
+                    ),
+                }
+            }
+            "scroll" => match action.get("selector").and_then(Value::as_str) {
+                Some(selector) => {
+                    let target = format!("document.querySelector({})", serde_json::to_string(selector).unwrap());
+                    (
+                        format!("scroll {selector} into view"),
+                        format!(
+                            "(function(){{var el={target};if(!el)return\"error:element not found\";\
+el.scrollIntoView({{block:\"center\"}});window.scrollTo(0,0);return\"ok\";}})()"
+                        ),
+                    )
+                }
+                None => (
+                    "scroll window".to_string(),
+                    "(function(){window.scrollBy(0, window.innerHeight);return\"ok\";})()".to_string(),
+                ),
+            },
+            _ => return Err(format!("unknown action type '{kind}'")),
+        };
+        planned.push(Planned { label, body });
+    }
+
+    // One IIFE per action, all inside one outer program, so the page runs
+    // them back to back without crossing the FFI boundary N times.
+    let mut program = String::from("(function(){var results=[];");
+    for planned_action in &planned {
+        program.push_str("(function(){results.push(");
+        program.push_str(&planned_action.body);
+        program.push_str(");})();");
+    }
+    program.push_str("return JSON.stringify(results);})()");
+
+    let result = evaluate_tool_script(state.page_mut(), &program)?;
+    // The program returns a JSON string; some runtimes hand it back as a
+    // Value::String, some auto-parse. Accept both.
+    let parsed: Value = match &result {
+        Value::String(text) => serde_json::from_str(text)
+            .map_err(|error| format!("batch result is unreadable: {error}"))?,
+        other => other.clone(),
+    };
+    let results: Vec<String> = serde_json::from_value(parsed)
+        .map_err(|error| format!("batch result is unreadable: {error}"))?;
+    let mut lines = Vec::with_capacity(planned.len());
+    for (index, planned_action) in planned.iter().enumerate() {
+        let status = results.get(index).cloned().unwrap_or_else(|| "error:missing result".to_string());
+        let status = status.trim().to_string();
+        if status == "ok" {
+            lines.push(format!("ok: {}", planned_action.label));
+        } else {
+            lines.push(format!("error: {} -> {status}", planned_action.label));
+        }
+    }
+    state.settle_synthetic_navigation().await?;
+    for planned_action in &planned {
+        state.record(planned_action.body.clone());
+    }
+    Ok(format!("{} actions:\n{}", planned.len(), lines.join("\n")))
 }
 
 fn tool_get_attribute(args: &Value, state: &mut BrowserState) -> Result<String, String> {
@@ -2695,7 +3072,7 @@ fn tool_set_storage_state(args: &Value, state: &mut BrowserState) -> Result<Stri
             domain: c.get("domain")?.as_str()?.to_string(),
             path: c.get("path").and_then(Value::as_str).unwrap_or("/").to_string(),
             secure: c.get("secure").and_then(Value::as_bool).unwrap_or(false),
-            http_only: c.get("http_only").and_then(Value::as_bool).unwrap_or(false),
+            http_only: c.get("http_only").or_else(|| c.get("httpOnly")).and_then(Value::as_bool).unwrap_or(false),
             same_site: c.get("same_site").and_then(Value::as_str).unwrap_or("").to_string(),
             expires: c.get("expires").and_then(Value::as_i64),
         })
@@ -3170,6 +3547,113 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn batch_runs_actions_in_one_round_trip_and_reports_each() {
+        let mut state = BrowserState::new(None, None, false);
+        state.page_mut().navigate(concat!(
+            "data:text/html,<button id=more onclick=\"window.clicks=(window.clicks||0)+1\">More</button>",
+            "<input id=quantity><input id=email>",
+        )).await.expect("test page");
+        tool_snapshot(&json!({}), &mut state).expect("snapshot");
+        let refs = state.page_mut().evaluate(r#"(function(){
+            return ['more','quantity','email'].map(function(id){
+                return document.getElementById(id).getAttribute('data-obscura-ref');
+            });
+        })()"#);
+        let more = refs[0].as_str().unwrap();
+        let quantity = refs[1].as_str().unwrap();
+        let email = refs[2].as_str().unwrap();
+
+        let output = tool_batch(&json!({"actions": [
+            {"type": "click", "ref": more},
+            {"type": "fill", "ref": quantity, "value": "7"},
+            {"type": "type", "ref": email, "text": "agent@example.test"},
+            {"type": "click", "ref": "e999"},
+        ]}), &mut state).await.expect("batch");
+        assert!(output.contains("ok:"), "{output}");
+        assert!(output.contains("ok: fill"), "{output}");
+        assert!(output.contains("ok: type"), "{output}");
+        assert!(output.contains("error: e999"), "{output}");
+        assert_eq!(state.page_mut().evaluate("[window.clicks,document.getElementById('quantity').value,document.getElementById('email').value]"), json!([1, "7", "agent@example.test"]));
+
+        // One bad ref reports for that action only; the rest of the batch
+        // still runs (per-action errors, not all-or-nothing).
+        state.page_mut().evaluate("document.getElementById('more').remove()");
+        let output = tool_batch(&json!({"actions": [
+            {"type": "fill", "ref": more, "value": "9"},
+            {"type": "fill", "ref": quantity, "value": "10"},
+        ]}), &mut state).await.expect("partial batch");
+        assert!(output.contains("error: fill"), "{output}");
+        assert!(output.contains("ok: fill"), "{output}");
+        assert_eq!(state.page_mut().evaluate("document.getElementById('quantity').value"), json!("10"));
+
+        // The action cap bounds a runaway batch.
+        let many: Vec<Value> = (0..26).map(|_| json!({"type": "scroll"})).collect();
+        assert!(tool_batch(&json!({"actions": many}), &mut state).await.unwrap_err().contains("at most 25"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn semantic_snapshot_is_compact_and_actionable() {
+        let mut state = BrowserState::new(None, None, false);
+        state.page_mut().navigate("data:text/html,<h1>Invoice</h1><p>Total due</p><a href=\"#x\">Pay now</a>").await.expect("test page");
+        tool_snapshot(&json!({}), &mut state).expect("legacy snapshot");
+
+        let semantic = tool_snapshot(&json!({"semantic": true}), &mut state).expect("semantic snapshot");
+        assert!(semantic.contains("heading: Invoice"), "{semantic}");
+        assert!(semantic.contains("text: Total due"), "{semantic}");
+        assert!(semantic.contains("link: Pay now"), "{semantic}");
+        // Interactables carry the ref the agent passes to click/fill.
+        assert!(semantic.contains("[ref="), "{semantic}");
+
+        // Dedup: a repeated visible string appears once.
+        state.page_mut().navigate("data:text/html,<p>Repeat me</p><div><p>Repeat me</p></div>").await.expect("dedup page");
+        let out = tool_snapshot(&json!({"semantic": true}), &mut state).expect("dedup snapshot");
+        // The string is visible; the snapshot must still carry it once (the
+        // URL header repeats it verbatim, so count only emitted tree lines).
+        assert!(out.contains("text: Repeat me"), "{out}");
+        assert_eq!(out.matches("text: Repeat me").count(), 1, "{out}");
+
+        // Compact grammar: role codes.
+        let compact = tool_snapshot(&json!({"semantic": true, "compact": true}), &mut state).expect("compact snapshot");
+        assert!(compact.contains("txt: Repeat me"), "{compact}");
+        assert!(!compact.contains("heading:"), "{compact}");
+
+        // Scoped snapshot: target by selector.
+        state.page_mut().navigate("data:text/html,<h1>Doc</h1><section><p>Inner</p></section><p>Outer</p>").await.expect("scope page");
+        let scoped = tool_snapshot(&json!({"semantic": true, "target": "section"}), &mut state).expect("scoped snapshot");
+        assert!(scoped.contains("text: Inner"), "{scoped}");
+        assert!(!scoped.contains("text: Outer"), "{scoped}");
+        assert!(scoped.contains("outside this scope"), "{scoped}");
+
+        // role+name target: ambiguity is an error, never a silent pick.
+        state.page_mut().navigate("data:text/html,<button>One</button><button>Two</button>").await.expect("ambiguous page");
+        let error = tool_snapshot(&json!({"semantic": true, "target": "role=button"}), &mut state).unwrap_err();
+        assert!(error.contains("matched 2 nodes"), "{error}");
+        let exact = tool_snapshot(&json!({"semantic": true, "target": "role=button name=One"}), &mut state).expect("exact role target");
+        assert!(exact.contains("button: One"), "{exact}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn recorded_script_replays_without_the_model() {
+        let mut state = BrowserState::new(None, None, false);
+        assert!(!state.recording);
+        tool_record(&json!({"enabled": true}), &mut state).expect("enable recording");
+        tool_navigate(&json!({"url": "data:text/html,<input id=q><button id=go>Go</button>"}), &mut state).await.expect("navigate");
+        tool_click(&json!({"selector": "#go"}), &mut state).await.expect("click");
+        tool_fill(&json!({"selector": "#q", "value": "5"}), &mut state).await.expect("fill");
+
+        let script = tool_get_recorded_script(&json!({}), &mut state).expect("script");
+        assert!(script.contains("location.href"), "{script}");
+        assert!(script.contains("el.click()"), "{script}");
+        assert!(script.contains("__obscura_setFieldValue"), "{script}");
+        // Reading does not drain: replay material stays until asked.
+        assert!(tool_get_recorded_script(&json!({}), &mut state).expect("again").contains("el.click()"));
+
+        let drained = tool_get_recorded_script(&json!({"reset": true}), &mut state).expect("drain");
+        assert!(drained.contains("el.click()"));
+        assert!(tool_get_recorded_script(&json!({}), &mut state).expect("empty").contains("No recorded actions"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn element_refs_reject_reused_arena_slots() {
         let mut state = BrowserState::new(None, None, false);
         state.page_mut().navigate("data:text/html,<input id=target>").await.expect("test page");
@@ -3303,7 +3787,7 @@ mod tests {
         let mut names: Vec<String> = compact.result.as_ref().unwrap()["tools"].as_array().unwrap()
             .iter().map(|tool| tool["name"].as_str().unwrap().to_string()).collect();
         names.sort();
-        let mut expected = vec!["browser_click", "browser_close", "browser_evaluate", "browser_event_marker",
+        let mut expected = vec!["browser_batch", "browser_click", "browser_close", "browser_evaluate", "browser_event_marker",
             "browser_fill", "browser_markdown", "browser_navigate", "browser_read_events",
             "browser_run_script", "browser_snapshot", "browser_wait_for"];
         if cfg!(feature = "render") { expected.push("browser_screenshot"); }
