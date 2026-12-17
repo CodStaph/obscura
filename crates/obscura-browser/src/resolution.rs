@@ -100,7 +100,7 @@ fn read_config_file(path: Option<PathBuf>) -> Option<(f32, f32)> {
 }
 
 fn write_config_file(path: Option<PathBuf>, size: (f32, f32)) -> std::io::Result<()> {
-    let path = path?;
+    let path = path.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no config dir"))?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -118,6 +118,12 @@ fn write_config_file(path: Option<PathBuf>, size: (f32, f32)) -> std::io::Result
 
 fn is_usable(width: f32, height: f32) -> bool {
     (MIN_DIM..=MAX_DIM).contains(&width) && (MIN_DIM..=MAX_DIM).contains(&height)
+}
+
+/// Clamp a candidate resolution dimension into the usable range, so a
+/// document's own resolution requirements cannot request a absurd capture.
+pub fn clamp_dimension(value: f32) -> f32 {
+    value.clamp(MIN_DIM, MAX_DIM)
 }
 
 #[cfg(test)]

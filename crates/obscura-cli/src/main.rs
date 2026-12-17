@@ -1385,24 +1385,33 @@ async fn run_fetch(
     // request deadline. Previously Page retained its independent 30s default,
     // so `fetch --timeout 50` could still fail after 30 seconds.
     configure_fetch_navigation_timeout(&mut page, timeout_secs);
-    // A screenshot viewport is also the navigation viewport: responsive
-    // frameworks must build the DOM for the same dimensions we later paint.
-    // Previously page JS saw a randomized screen-sized innerWidth while the
-    // screenshot used these values only at the final raster step.
+    // One unified resolution for every instance: a display probe persisted
+    // to the config file (obscura-browser::resolution). A screenshot viewport
+    // is also the navigation viewport: responsive frameworks must build the
+    // DOM for the same dimensions we later paint. OBSCURA_SHOT_W / H override
+    // the unified resolution for this run.
+    let unified_resolution = obscura_browser::resolution::unified_resolution();
     let screenshot_viewport = screenshot.as_ref().map(|_| {
         let width = std::env::var("OBSCURA_SHOT_W")
             .ok()
             .and_then(|v| v.parse::<f32>().ok())
-            .unwrap_or(1280.0);
+            .unwrap_or(unified_resolution.0);
         let height = std::env::var("OBSCURA_SHOT_H")
             .ok()
             .and_then(|v| v.parse::<f32>().ok())
-            .unwrap_or(720.0);
+            .unwrap_or(unified_resolution.1);
         (width, height)
     });
     if let Some(viewport) = screenshot_viewport {
         page.set_viewport(viewport);
     }
+    // An explicit OBSCURA_SHOT_W/H pair is a hard resolution: page content
+    // must not auto-adjust it away from the requested capture size.
+    page.hard_resolution_override = screenshot.as_ref().and_then(|_| {
+        let explicit = std::env::var("OBSCURA_SHOT_W").is_ok()
+            || std::env::var("OBSCURA_SHOT_H").is_ok();
+        explicit.then_some(screenshot_viewport.unwrap_or(unified_resolution))
+    });
 
     if let Some(ref ua) = user_agent {
         page.http_client.set_user_agent(ua).await;
@@ -1578,10 +1587,10 @@ async fn run_fetch(
             let _ = page
                 .prepare_screenshot_resources_until_stable(resource_deadline_ms)
                 .await;
-            // Default CSS-pixel viewport, matching the engine's innerWidth/Height.
-            // OBSCURA_SHOT_W / OBSCURA_SHOT_H override it (e.g. a tall viewport to
-            // capture below-the-fold content in one shot).
-            let viewport = screenshot_viewport.unwrap_or((1280.0, 720.0));
+            // Capture at the page's actual resolution: the size the document
+            // was created at, i.e. its own meta-viewport requirements when it
+            // pins one, otherwise the unified default.
+            let viewport = page.actual_resolution;
             // Ordinary screenshots sample the live document timeline. The
             // comparison harness can request an exact instant (normally T=0)
             // so both engines paint the same animation frame.

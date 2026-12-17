@@ -277,6 +277,15 @@ pub struct Page {
     /// CSS viewport used by responsive page JavaScript and CDP screenshots.
     /// The physical `screen` fingerprint remains independent.
     pub viewport: (f32, f32),
+    /// The document's effective ("actual") resolution: the size the current
+    /// document was created at. A document that pins a resolution through its
+    /// own `<meta name=viewport>` updates this to that size; a document
+    /// without one keeps the unified default. CLI screenshots capture at
+    /// this size.
+    pub actual_resolution: (f32, f32),
+    /// Explicit CLI resolution override (OBSCURA_SHOT_W/H): while set,
+    /// navigation never auto-adjusts the viewport from page content.
+    pub hard_resolution_override: Option<(f32, f32)>,
     /// Optional CDP physical-screen override. This is separate from the CSS
     /// viewport and survives navigation, matching device-metrics emulation.
     screen_size_override: Option<(f32, f32)>,
@@ -1130,6 +1139,9 @@ impl Page {
             None
         };
 
+        // One unified resolution for every instance: env override, then the
+        // persisted config file, then a one-time display probe.
+        let resolution = crate::resolution::unified_resolution();
         Page {
             id,
             frame_id,
@@ -1143,7 +1155,11 @@ impl Page {
             session_storage: Arc::new(OriginStorage::default()),
             title: String::new(),
             referrer: String::new(),
-            viewport: (1280.0, 720.0),
+            // One unified resolution for every instance: env override, then
+            // the persisted config file, then a one-time display probe.
+            viewport: resolution,
+            actual_resolution: resolution,
+            hard_resolution_override: None,
             screen_size_override: None,
             screen_metrics_emulated: false,
             locale_override: None,
@@ -1702,9 +1718,29 @@ impl Page {
         realm.evaluate(js, expression)
     }
 
+    /// Apply the document's own resolution requirements to the CSS viewport
+    /// (the "actual resolution"): a `<meta name=viewport>` that pins a width
+    /// or height wins and updates the actual resolution; a document that
+    /// pins nothing keeps the run's default. Skipped while CDP
+    /// device-metrics emulation owns the viewport or an explicit CLI
+    /// resolution override is in force.
+    fn apply_document_resolution(&mut self) {
+        if self.screen_metrics_emulated || self.hard_resolution_override.is_some() {
+            return;
+        }
+        let actual = self
+            .dom
+            .as_ref()
+            .and_then(|dom| meta_viewport_size(dom, self.viewport))
+            .unwrap_or(self.viewport);
+        self.viewport = actual;
+        self.actual_resolution = actual;
+    }
+
     /// Update the page's CSS viewport. Calling this before navigation makes
     /// responsive scripts observe it from their first instruction; calling it
-    /// on a live page mirrors CDP's device-metrics override surfaces.
+    /// on a live page mirrors CDP's device-metrics override surfaces. The
+    /// actual resolution tracks the effective viewport.
     pub fn set_viewport(&mut self, viewport: (f32, f32)) {
         if !viewport.0.is_finite()
             || !viewport.1.is_finite()
@@ -1714,6 +1750,7 @@ impl Page {
             return;
         }
         self.viewport = viewport;
+        self.actual_resolution = viewport;
         if let Some(js) = &mut self.js {
             js.set_viewport(viewport.0 as f64, viewport.1 as f64);
         }
@@ -4045,6 +4082,10 @@ impl Page {
         self.url = Some(if response.redirected_from.is_empty() { url.clone() } else { response.url.clone() });
         self.referrer = referrer.to_string();
         self.dom = Some(dom);
+        // The document's own resolution requirements decide the viewport its
+        // scripts observe. Runs before init_js so page JS sees the final
+        // innerWidth from its first instruction.
+        self.apply_document_resolution();
         self.init_js();
         let author_stylesheets = self.fetch_stylesheets().await;
 
@@ -5792,6 +5833,54 @@ fn script_response_is_executable(status: u16) -> bool {
     (200..=299).contains(&status)
 }
 
+/// The document's pinned resolution from its first `<meta name=viewport>`,
+/// or None when the document pins no resolution of its own.
+fn meta_viewport_size(dom: &obscura_dom::DomTree, default: (f32, f32)) -> Option<(f32, f32)> {
+    let metas = dom.query_selector_all("meta").ok()?;
+    let content = metas.iter().find_map(|id| {
+        let node = dom.get_node(*id)?;
+        let name = node.get_attribute("name")?.to_ascii_lowercase();
+        (name == "viewport").then_some(node.get_attribute("content")?.to_string())
+    })?;
+    parse_viewport_content(&content, default)
+}
+
+/// Resolve `<meta name=viewport>` content against the run's default
+/// resolution: `width=device-width` fills the default, an explicit
+/// `width=W`/`height=H` pins that axis, and nothing recognized pins nothing.
+fn parse_viewport_content(content: &str, default: (f32, f32)) -> Option<(f32, f32)> {
+    let mut width: Option<f32> = None;
+    let mut height: Option<f32> = None;
+    let mut device_width = false;
+    for directive in content.split([',', ';']) {
+        let directive = directive.trim();
+        let Some((key, value)) = directive.split_once('=') else { continue };
+        let key = key.trim().to_ascii_lowercase();
+        let value = value.trim();
+        match key.as_str() {
+            "width" => {
+                if value.eq_ignore_ascii_case("device-width") {
+                    device_width = true;
+                } else {
+                    width = parse_dimension(value);
+                }
+            }
+            "height" => height = parse_dimension(value),
+            _ => {}
+        }
+    }
+    let width = if device_width { Some(default.0) } else { width }?;
+    Some((
+        crate::resolution::clamp_dimension(width),
+        crate::resolution::clamp_dimension(height.unwrap_or(default.1)),
+    ))
+}
+
+fn parse_dimension(value: &str) -> Option<f32> {
+    let parsed = value.parse::<f32>().ok()?;
+    (parsed.is_finite() && parsed > 0.0).then_some(parsed)
+}
+
 pub use obscura_js::ops::url_matches_cdp_pattern;
 
 impl Drop for Page {
@@ -5827,6 +5916,69 @@ mod tests {
         page.url=Some(url::Url::parse("https://example.test/").unwrap());
         page.dom=Some(parse_html("<html><body></body></html>"));page.init_js();
         assert_eq!(page.evaluate_script("navigator.userAgent").unwrap(),serde_json::json!("TestingUA/1.0"));
+    }
+
+    fn resolution_page() -> Page {
+        std::env::set_var("OBSCURA_UNIFIED_RESOLUTION", "1280x720");
+        Page::new("resolution".into(), BrowserContext::new("resolution".into()))
+    }
+
+    #[test]
+    fn meta_viewport_pins_the_actual_resolution() {
+        let mut page = resolution_page();
+        assert_eq!((page.viewport, page.actual_resolution), ((1280.0, 720.0), (1280.0, 720.0)));
+        page.dom = Some(parse_html(r#"<html><head><meta name="viewport" content="width=375, initial-scale=2"></head><body></body></html>"#));
+        page.apply_document_resolution();
+        assert_eq!(page.viewport, (375.0, 720.0));
+        assert_eq!(page.actual_resolution, (375.0, 720.0));
+    }
+
+    #[test]
+    fn device_width_fills_the_default_resolution() {
+        let mut page = resolution_page();
+        page.dom = Some(parse_html(r#"<html><head><meta name="viewport" content="width=device-width, initial-scale=1"></head><body></body></html>"#));
+        page.apply_document_resolution();
+        assert_eq!(page.viewport, (1280.0, 720.0));
+        assert_eq!(page.actual_resolution, (1280.0, 720.0));
+    }
+
+    #[test]
+    fn a_document_without_meta_keeps_the_default_resolution() {
+        let mut page = resolution_page();
+        page.dom = Some(parse_html("<html><head></head><body><p>plain</p></body></html>"));
+        page.apply_document_resolution();
+        assert_eq!(page.viewport, (1280.0, 720.0));
+        assert_eq!(page.actual_resolution, (1280.0, 720.0));
+    }
+
+    #[test]
+    fn cdp_device_metrics_emulation_blocks_document_adjustment() {
+        let mut page = resolution_page();
+        page.apply_device_metrics_override(Some(390.0), Some(844.0), Some(2.0), Some((390.0, 844.0)), true);
+        page.dom = Some(parse_html(r#"<html><head><meta name="viewport" content="width=375"></head><body></body></html>"#));
+        page.apply_document_resolution();
+        assert_eq!(page.viewport, (390.0, 844.0));
+        assert_eq!(page.actual_resolution, (390.0, 844.0));
+        page.clear_device_metrics_override();
+        assert_eq!(page.viewport, (1280.0, 720.0));
+    }
+
+    #[test]
+    fn a_hard_cli_override_blocks_document_adjustment() {
+        let mut page = resolution_page();
+        page.hard_resolution_override = Some((1600.0, 900.0));
+        page.set_viewport((1600.0, 900.0));
+        page.dom = Some(parse_html(r#"<html><head><meta name="viewport" content="width=375"></head><body></body></html>"#));
+        page.apply_document_resolution();
+        assert_eq!(page.viewport, (1600.0, 900.0));
+        assert_eq!(page.actual_resolution, (1600.0, 900.0));
+    }
+
+    #[test]
+    fn viewport_changes_update_the_actual_resolution() {
+        let mut page = resolution_page();
+        page.set_viewport((100.0, 80.0));
+        assert_eq!(page.actual_resolution, (100.0, 80.0));
     }
 
 
