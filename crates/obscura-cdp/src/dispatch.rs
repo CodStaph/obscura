@@ -59,8 +59,59 @@ pub(crate) struct ExecutionContextRecord {
 
 pub(crate) type InterruptRoutes = Arc<std::sync::Mutex<HashMap<String, String>>>;
 
+/// Metadata for one live CDP target, as visible to every connection (#543).
+/// Chrome exposes targets globally: `Target.getTargets` on a new connection
+/// lists pages created by other connections. The pages themselves (and
+/// their V8 isolates) stay owned by the connection that created them — V8's
+/// per-thread isolate invariant forbids sharing them — so only this small
+/// metadata record crosses the connection boundary.
+#[derive(Clone, Debug)]
+pub(crate) struct TargetMeta {
+    pub target_id: String,
+    pub browser_context_id: String,
+    pub url: String,
+    pub title: String,
+}
+
+/// Server-wide target registry. One instance is shared by every connection's
+/// `CdpContext`; page ops still route by session to the owning connection.
+pub(crate) struct TargetRegistry {
+    targets: std::sync::Mutex<Vec<TargetMeta>>,
+}
+
+impl TargetRegistry {
+    pub(crate) fn new() -> Self {
+        Self { targets: std::sync::Mutex::new(Vec::new()) }
+    }
+
+    pub(crate) fn register(&self, meta: TargetMeta) {
+        self.targets.lock().expect("target registry poisoned").push(meta);
+    }
+
+    /// Refresh the recorded url/title from a live page (the owning
+    /// connection's view is the freshest one at read time).
+    pub(crate) fn update(&self, target_id: &str, url: String, title: String) {
+        let mut targets = self.targets.lock().expect("target registry poisoned");
+        if let Some(meta) = targets.iter_mut().find(|meta| meta.target_id == target_id) {
+            meta.url = url;
+            meta.title = title;
+        }
+    }
+
+    pub(crate) fn unregister(&self, target_id: &str) {
+        self.targets.lock().expect("target registry poisoned")
+            .retain(|meta| meta.target_id != target_id);
+    }
+
+    pub(crate) fn snapshot(&self) -> Vec<TargetMeta> {
+        self.targets.lock().expect("target registry poisoned").clone()
+    }
+}
+
 pub struct CdpContext {
     pub pages: Vec<Page>,
+    /// Server-wide target metadata (#543); shared with every connection.
+    pub(crate) targets: Arc<TargetRegistry>,
     pub sessions: HashMap<String, String>, // session_id -> page_id
     pub(crate) interrupt_routes: InterruptRoutes,
     /// Current document loader per page. Navigation events and later
@@ -191,6 +242,16 @@ impl CdpContext {
     /// context. The server passes a fresh isolated context per WebSocket; tests
     /// and embedders may construct their own.
     pub fn new_with_shared_context(default_context: Arc<BrowserContext>) -> Self {
+        Self::new_with_shared_context_and_registry(default_context, Arc::new(TargetRegistry::new()))
+    }
+
+    /// Build a context that shares the server-wide target registry (#543):
+    /// every connection sees the same live-target metadata while keeping its
+    /// own pages (and their V8 isolates) private.
+    pub fn new_with_shared_context_and_registry(
+        default_context: Arc<BrowserContext>,
+        targets: Arc<TargetRegistry>,
+    ) -> Self {
         let valid_context_ids = HashSet::new();
         CdpContext {
             pages: Vec::new(),
@@ -209,6 +270,7 @@ impl CdpContext {
             #[cfg(feature = "render")]
             next_screencast_session_id: 0,
             default_context,
+            targets,
             browser_contexts: HashMap::new(),
             page_counter: 0,
             browser_context_counter: 0,
@@ -286,9 +348,16 @@ impl CdpContext {
         };
         self.page_counter += 1;
         let page_id = format!("page-{}", self.page_counter);
+        let browser_context_id = context.id.clone();
         let mut page = Page::new(page_id.clone(), context);
         page.navigate_blank();
         self.pages.push(page);
+        self.targets.register(TargetMeta {
+            target_id: page_id.clone(),
+            browser_context_id,
+            url: "about:blank".to_string(),
+            title: String::new(),
+        });
         self.current_loader_ids
             .insert(page_id.clone(), format!("loader-blank-{page_id}"));
         self.lifecycle_timestamps.insert(page_id.clone(), [Some(domains::page::timestamp()); 5]);
@@ -385,6 +454,7 @@ impl CdpContext {
     }
 
     pub fn remove_page(&mut self, id: &str) {
+        self.targets.unregister(id);
         self.preload_scripts.retain(|(script_id, _)|
             self.preload_script_pages.get(script_id).is_none_or(|owner| owner != id));
         self.preload_script_pages.retain(|_, owner| owner != id);
@@ -961,6 +1031,13 @@ pub(crate) async fn dispatch_with_deferred(
                 None => Err("No JavaScript runtime".to_string()),
             }
         }
+        // better-chrome-mcp and other browser-session clients read the
+        // process identity; return the single-process shape Chrome reports
+        // for its renderer.
+        "SystemInfo" if method == "getProcessInfo" => Ok(json!({
+            "id": std::process::id(),
+            "type": "renderer",
+        })),
         // Accepted but no-op. Puppeteer's FrameManager.initialize calls
         // Audits.enable on connect — refusing it breaks puppeteer.connect()
         // before any user code runs.
@@ -1395,6 +1472,32 @@ mod tests {
             params: json!({}),
             session_id: None,
         }
+    }
+
+    // #543: targets are registered at creation and visible through
+    // Target.getTargets via the shared registry, including pages this
+    // connection did not create (their registry metadata outlives the
+    // owning connection's own page list once it drops them).
+    #[tokio::test(flavor = "current_thread")]
+    async fn target_registry_tracks_created_and_removed_pages() {
+        let mut ctx = CdpContext::new();
+        let first = ctx.create_page();
+        let second = ctx.create_page();
+        let listed = crate::domains::target::handle("getTargets", &json!({}),
+            &mut ctx, &None).await.unwrap();
+        let ids: Vec<String> = listed["targetInfos"].as_array().unwrap().iter()
+            .map(|target| target["targetId"].as_str().unwrap().to_string())
+            .collect();
+        assert!(ids.contains(&first));
+        assert!(ids.contains(&second));
+        ctx.remove_page(&first);
+        let listed = crate::domains::target::handle("getTargets", &json!({}),
+            &mut ctx, &None).await.unwrap();
+        let ids: Vec<String> = listed["targetInfos"].as_array().unwrap().iter()
+            .map(|target| target["targetId"].as_str().unwrap().to_string())
+            .collect();
+        assert!(!ids.contains(&first));
+        assert!(ids.contains(&second));
     }
 
     #[tokio::test(flavor = "current_thread")]

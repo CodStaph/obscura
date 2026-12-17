@@ -485,21 +485,49 @@ impl StealthHttpClient {
             validate_request_mode(&request, &current_url)?;
             let mut req = self.client()?.request(method.clone(), current_url.as_str());
 
+            // Chrome emits request headers in a fixed order (observed over
+            // HTTP/2): client hints, upgrade-insecure-requests, user-agent,
+            // accept, the sec-fetch-* group, referer, cookies, extra headers,
+            // then origin. Matching that order keeps the stealth transport
+            // indistinguishable from Chrome (#1355).
+            let extra_headers = self.extra_headers.read().await;
+            let supplied = request_headers.as_ref();
+            let effective_headers = supplied.unwrap_or(&extra_headers);
+            let header_ua = effective_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v.as_str());
+            let ua = header_ua.or(self.user_agent.as_deref());
+            let hints = header_ua
+                .map(chrome_client_hints)
+                .or(self.user_agent_hints.clone());
+            if let Some((sec_ch_ua, sec_ch_ua_platform)) = &hints {
+                if !effective_headers.keys().any(|name| name.eq_ignore_ascii_case("sec-ch-ua")) {
+                    req = req.header("sec-ch-ua", sec_ch_ua.as_str());
+                }
+                // Chrome sends the mobile hint on every request; Android
+                // identities report ?1, everything else ?0.
+                req = req.header("sec-ch-ua-mobile",
+                    if sec_ch_ua_platform == "\"Android\"" { "?1" } else { "?0" });
+                if !effective_headers.keys().any(|name| name.eq_ignore_ascii_case("sec-ch-ua-platform")) {
+                    req = req.header("sec-ch-ua-platform", sec_ch_ua_platform.as_str());
+                }
+            }
+            if request.mode == RequestMode::Navigate {
+                req = req.header("upgrade-insecure-requests", "1");
+            }
+            if let Some(ua) = ua {
+                req = req.header("user-agent", ua);
+            }
             req = req
                 .header("accept", request.accept())
                 .header("sec-fetch-site", request_fetch_site(&request, &current_url, redirect_tainted))
                 .header("sec-fetch-mode", request.mode.header_value())
                 .header("sec-fetch-dest", request.destination());
             if request.mode == RequestMode::Navigate {
-                req = req
-                    .header("upgrade-insecure-requests", "1")
-                    .header("sec-fetch-user", "?1");
+                req = req.header("sec-fetch-user", "?1");
             }
             let referer = request_referrer(referrer.as_ref(), &current_url);
             if let Some(referer) = &referer {
                 req = req.header("referer", referer);
             }
-            let request_origin = serialized_request_origin(&request, redirect_tainted);
 
             let cookie_header = if request.sends_credentials_to(&current_url) {
                 self.cookie_jar.get_cookie_header_in_context(
@@ -517,22 +545,7 @@ impl StealthHttpClient {
                 req = req.header("Cookie", &cookie_header);
             }
 
-            let extra_headers = self.extra_headers.read().await;
-            let supplied = request_headers.as_ref();
-            let effective_headers = supplied.unwrap_or(&extra_headers);
-            let header_ua = effective_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v.as_str());
-            if let Some(ua) = header_ua.or(self.user_agent.as_deref()) {
-                let computed_hints = header_ua.map(chrome_client_hints);
-                req = req.header("user-agent", ua);
-                if let Some((sec_ch_ua, sec_ch_ua_platform)) = computed_hints.as_ref().or(self.user_agent_hints.as_ref()) {
-                    if !effective_headers.keys().any(|name| name.eq_ignore_ascii_case("sec-ch-ua")) {
-                        req = req.header("sec-ch-ua", sec_ch_ua.as_str());
-                    }
-                    if !effective_headers.keys().any(|name| name.eq_ignore_ascii_case("sec-ch-ua-platform")) {
-                        req = req.header("sec-ch-ua-platform", sec_ch_ua_platform.as_str());
-                    }
-                }
-            }
+            let request_origin = serialized_request_origin(&request, redirect_tainted);
             for (k, v) in effective_headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("user-agent")) {
                 if k.eq_ignore_ascii_case("origin") {
                     continue;
@@ -749,9 +762,8 @@ impl StealthHttpClient {
         let header_ua = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v.as_str())
             .or_else(|| extra_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v.as_str()));
         if let Some(ua) = header_ua.or(self.user_agent.as_deref()) {
-            let computed_hints = header_ua.map(chrome_client_hints);
-            req = req.header("user-agent", ua);
-            if let Some((sec_ch_ua, sec_ch_ua_platform)) = computed_hints.as_ref().or(self.user_agent_hints.as_ref()) {
+            let computed_hints = header_ua.map(chrome_client_hints).or_else(|| self.user_agent_hints.clone());
+            if let Some((sec_ch_ua, sec_ch_ua_platform)) = computed_hints.as_ref() {
                 if !headers.keys().chain(extra_headers.keys()).any(|name| name.eq_ignore_ascii_case("sec-ch-ua")) {
                     req = req.header("sec-ch-ua", sec_ch_ua.as_str());
                 }
@@ -759,6 +771,7 @@ impl StealthHttpClient {
                     req = req.header("sec-ch-ua-platform", sec_ch_ua_platform.as_str());
                 }
             }
+            req = req.header("user-agent", ua);
         }
         for (k, v) in extra_headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("user-agent")) {
             if (k.eq_ignore_ascii_case("sec-ch-ua") || k.eq_ignore_ascii_case("sec-ch-ua-platform"))
