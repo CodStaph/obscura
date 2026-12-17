@@ -138,6 +138,25 @@ handover notes are private working material: do not edit them, link them from
 public documentation, stage them, or commit them. Do not commit generated
 screenshots or reports.
 
+## Resolution model
+
+- One **unified resolution** per instance instead of a hardcoded
+  viewport: `OBSCURA_UNIFIED_RESOLUTION=WxH` override, then the persisted
+  config file (`resolution.json` in the platform config dir), then a
+  one-time display probe (Windows: user32 primary monitor), then the
+  1280x720 fallback. `Page::new` and the CLI screenshot default both read
+  `obscura-browser::resolution::unified_resolution()`. Tests pin
+  `OBSCURA_UNIFIED_RESOLUTION` for determinism.
+- **Actual resolution** (`Page::actual_resolution`): on document load the
+  engine applies the document's own resolution requirements, so a page with
+  `<meta name=viewport content="width=W">` gets a W-wide viewport and
+  updates the actual resolution; `width=device-width` fills the unified
+  default; a document without meta keeps the default. The hook runs before
+  scripts, so page JS sees the final `innerWidth` from its first instruction.
+  Skipped while CDP device-metrics emulation owns the viewport or an
+  explicit `OBSCURA_SHOT_W/H` pair pins the capture size. CLI screenshots
+  capture at the actual resolution.
+
 ## Gotchas
 
 - **Element UI / big-table crash class:** pages that mount large tables

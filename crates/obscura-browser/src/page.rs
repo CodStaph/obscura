@@ -5920,7 +5920,7 @@ mod tests {
 
     fn resolution_page() -> Page {
         std::env::set_var("OBSCURA_UNIFIED_RESOLUTION", "1280x720");
-        Page::new("resolution".into(), BrowserContext::new("resolution".into()))
+        Page::new("resolution".into(), std::sync::Arc::new(BrowserContext::new("resolution".into())))
     }
 
     #[test]

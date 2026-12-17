@@ -145,9 +145,15 @@ mod tests {
 
     #[test]
     fn env_override_parses_common_separators() {
-        for raw in ["1920x1080", "1920X720", "1920*1080", "1280,720", "1280 720"] {
+        for (raw, expected) in [
+            ("1920x1080", (1920.0, 1080.0)),
+            ("1920X720", (1920.0, 720.0)),
+            ("1920*1080", (1920.0, 1080.0)),
+            ("1280,720", (1280.0, 720.0)),
+            ("1280 720", (1280.0, 720.0)),
+        ] {
             std::env::set_var("OBSCURA_UNIFIED_RESOLUTION", raw);
-            assert_eq!(env_override(), Some((1920.0, 1080.0)), "{raw}");
+            assert_eq!(env_override(), Some(expected), "{raw}");
         }
         std::env::remove_var("OBSCURA_UNIFIED_RESOLUTION");
     }
@@ -177,7 +183,7 @@ mod tests {
     #[cfg(windows)]
     fn display_probe_returns_a_usable_size() {
         if let Some(size) = probe_display() {
-            assert!(is_usable(size.0, size.1), "{size}");
+            assert!(is_usable(size.0, size.1), "{size:?}");
         }
     }
 }
