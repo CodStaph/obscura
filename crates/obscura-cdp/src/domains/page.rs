@@ -735,7 +735,7 @@ pub(crate) fn queue_screencast_frame(
         state.clone()
     };
     let attached_session = Some(cdp_session_id.to_string());
-    let (viewport, scroll, raster, activity_generation) = {
+    let (viewport, scroll, raster, activity_generation, dom_generation) = {
         // An automatic capture must not activate a deferred document's realm.
         let page = ctx
             .get_session_page(&attached_session)
@@ -767,7 +767,7 @@ pub(crate) fn queue_screencast_frame(
             .map(|js| js.activity_generation())
             .unwrap_or(0);
         let dom_generation = page.with_dom(|dom| dom.mutation_generation()).unwrap_or(0);
-        (viewport, scroll, raster, activity_generation)
+        (viewport, scroll, raster, activity_generation, dom_generation)
     };
     let encoded = encode_screencast_frame(&raster, &state)?;
     use base64::Engine as _;
