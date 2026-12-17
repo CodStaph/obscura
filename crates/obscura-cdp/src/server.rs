@@ -517,6 +517,9 @@ pub async fn start_with_serve_options_and_platform(
     bctx.set_allow_file_access(allow_file_access);
     bctx.stealth_platform = platform;
     let shared_ctx = Arc::new(bctx);
+    // One target registry for every connection (#543): Target.getTargets on
+    // any connection lists pages created by every other connection.
+    let targets = Arc::new(crate::dispatch::TargetRegistry::new());
     let accept_user_agent = crate::domains::browser::user_agent(&shared_ctx).to_string();
     if let Some(path) = ready_file {
         publish_ready_file(path, bound_addr)?;
@@ -738,6 +741,7 @@ pub async fn start_with_serve_options_and_platform(
             persistence_lock.clone(),
             shutdown_notify.clone(),
             live_connections.clone(),
+            targets.clone(),
         );
     }
 
@@ -915,6 +919,7 @@ fn run_connection(
     persistence_lock: Arc<std::sync::Mutex<()>>,
     shutdown_notify: Arc<Notify>,
     live_connections: Arc<AtomicUsize>,
+    targets: Arc<crate::dispatch::TargetRegistry>,
 ) {
     // Releases the slot reserved by the accept loop when the thread unwinds,
     // however it exits — clean close, error return, or panic. A plain
@@ -1016,8 +1021,8 @@ fn run_connection(
                 // Run the processor in the connection future. A self-waking
                 // LocalSet task can run 61 times before Tokio services I/O,
                 // starving fetch under a continuously ready page scheduler.
-                let processor = cdp_processor(
-                    msg_rx, default_context, shutdown_notify, interrupt_routes,
+                let processor = cdp_processor_with_targets(
+                    msg_rx, default_context, shutdown_notify, interrupt_routes, targets,
                 );
                 tokio::pin!(processor);
                 tokio::select! {
@@ -1353,7 +1358,18 @@ async fn cdp_processor(
     shutdown_notify: Arc<Notify>,
     interrupt_routes: crate::dispatch::InterruptRoutes,
 ) {
-    let mut ctx = CdpContext::new_with_shared_context(default_context);
+    cdp_processor_with_targets(rx, default_context, shutdown_notify, interrupt_routes,
+        Arc::new(crate::dispatch::TargetRegistry::new())).await
+}
+
+async fn cdp_processor_with_targets(
+    mut rx: mpsc::UnboundedReceiver<ServerMessage>,
+    default_context: Arc<obscura_browser::BrowserContext>,
+    shutdown_notify: Arc<Notify>,
+    interrupt_routes: crate::dispatch::InterruptRoutes,
+    targets: Arc<crate::dispatch::TargetRegistry>,
+) {
+    let mut ctx = CdpContext::new_with_shared_context_and_registry(default_context, targets);
     ctx.interrupt_routes = interrupt_routes;
     let (itx, irx) = mpsc::unbounded_channel::<obscura_js::ops::InterceptedRequest>();
     ctx.intercept_tx = Some(itx);
@@ -3647,7 +3663,7 @@ mod tests {
             stream.set_nodelay(true).unwrap();
             let context = crate::dispatch::CdpContext::new().default_context;
             super::run_connection(stream.into_std().unwrap(), context.clone(), context,
-                Arc::new(std::sync::Mutex::new(())), Arc::new(tokio::sync::Notify::new()), live_server);
+                Arc::new(std::sync::Mutex::new(())), Arc::new(tokio::sync::Notify::new()), live_server, Arc::new(crate::dispatch::TargetRegistry::new()));
         });
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{address}/devtools/browser")).await.unwrap();
         accept.await.unwrap();
@@ -3705,7 +3721,7 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             let context = crate::dispatch::CdpContext::new().default_context;
             super::run_connection(stream.into_std().unwrap(), context.clone(), context,
-                Arc::new(std::sync::Mutex::new(())), Arc::new(Notify::new()), live_server);
+                Arc::new(std::sync::Mutex::new(())), Arc::new(Notify::new()), live_server, Arc::new(crate::dispatch::TargetRegistry::new()));
         });
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{address}/devtools/browser")).await.unwrap();
         accept.await.unwrap();
@@ -3770,7 +3786,7 @@ mod tests {
                 let (stream, _) = listener.accept().await.unwrap();
                 live_server.fetch_add(1, Ordering::AcqRel);
                 super::run_connection(stream.into_std().unwrap(), context.clone(), context.clone(),
-                    Arc::new(std::sync::Mutex::new(())), Arc::new(tokio::sync::Notify::new()), live_server.clone());
+                    Arc::new(std::sync::Mutex::new(())), Arc::new(tokio::sync::Notify::new()), live_server.clone(), Arc::new(crate::dispatch::TargetRegistry::new()));
             }
         });
         for _ in 0..8 {
@@ -3846,7 +3862,7 @@ mod tests {
             stream.set_nodelay(true).unwrap();
             let context = crate::dispatch::CdpContext::new().default_context;
             super::run_connection(stream.into_std().unwrap(), context.clone(), context,
-                Arc::new(std::sync::Mutex::new(())), Arc::new(tokio::sync::Notify::new()), live_server);
+                Arc::new(std::sync::Mutex::new(())), Arc::new(tokio::sync::Notify::new()), live_server, Arc::new(crate::dispatch::TargetRegistry::new()));
         });
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{address}/devtools/browser")).await.unwrap();
         accept.await.unwrap();

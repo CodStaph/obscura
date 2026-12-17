@@ -26,18 +26,25 @@ pub async fn handle(
                     }
                 }),
             ));
+            // Targets are globally visible (#543): announce every live
+            // target, including pages owned by other connections. Refresh
+            // this connection's own pages first so their recorded metadata
+            // is current.
             for page in &ctx.pages {
+                ctx.targets.update(&page.id, page.url_string(), page.title.clone());
+            }
+            for target in ctx.targets.snapshot() {
                 ctx.pending_events.push(CdpEvent::new(
                     "Target.targetCreated",
                     json!({
                         "targetInfo": {
-                            "targetId": page.id,
+                            "targetId": target.target_id,
                             "type": "page",
-                            "title": page.title,
-                            "url": page.url_string(),
-                            "attached": false,
+                            "title": target.title,
+                            "url": target.url,
+                            "attached": ctx.sessions.values().any(|owner| owner == &target.target_id),
                             "canAccessOpener": false,
-                            "browserContextId": page.context.id,
+                            "browserContextId": target.browser_context_id,
                         }
                     }),
                 ));
@@ -45,18 +52,22 @@ pub async fn handle(
             Ok(json!({}))
         }
         "getTargets" => {
+            for page in &ctx.pages {
+                ctx.targets.update(&page.id, page.url_string(), page.title.clone());
+            }
             let targets: Vec<Value> = ctx
-                .pages
+                .targets
+                .snapshot()
                 .iter()
-                .map(|page| {
+                .map(|target| {
                     json!({
-                        "targetId": page.id,
+                        "targetId": target.target_id,
                         "type": "page",
-                        "title": page.title,
-                        "url": page.url_string(),
-                        "attached": true,
+                        "title": target.title,
+                        "url": target.url,
+                        "attached": ctx.sessions.values().any(|owner| owner == &target.target_id),
                         "canAccessOpener": false,
-                        "browserContextId": page.context.id,
+                        "browserContextId": target.browser_context_id,
                     })
                 })
                 .collect();
@@ -298,18 +309,36 @@ pub async fn handle(
                 .or(session_target.as_deref());
             match target_id {
                 Some(id) => {
-                    let page = ctx.get_page(id).ok_or("Target not found")?;
-                    Ok(json!({
-                        "targetInfo": {
-                            "targetId": id,
-                            "type": "page",
-                            "title": page.title,
-                            "url": page.url_string(),
-                            "attached": true,
-                            "canAccessOpener": false,
-                            "browserContextId": page.context.id,
-                        }
-                    }))
+                    if let Some(page) = ctx.get_page(id) {
+                        Ok(json!({
+                            "targetInfo": {
+                                "targetId": id,
+                                "type": "page",
+                                "title": page.title,
+                                "url": page.url_string(),
+                                "attached": true,
+                                "canAccessOpener": false,
+                                "browserContextId": page.context.id,
+                            }
+                        }))
+                    } else {
+                        // Another connection owns the target (#543); answer
+                        // from the shared registry metadata.
+                        let meta = ctx.targets.snapshot().into_iter()
+                            .find(|t| t.target_id == id)
+                            .ok_or("Target not found")?;
+                        Ok(json!({
+                            "targetInfo": {
+                                "targetId": meta.target_id,
+                                "type": "page",
+                                "title": meta.title,
+                                "url": meta.url,
+                                "attached": false,
+                                "canAccessOpener": false,
+                                "browserContextId": meta.browser_context_id,
+                            }
+                        }))
+                    }
                 }
                 None => {
                     // canAccessOpener is required on every TargetInfo per the

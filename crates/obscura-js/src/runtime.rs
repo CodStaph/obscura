@@ -785,6 +785,20 @@ impl ObscuraJsRuntime {
             // Set it under the first-creation lock, before parallel restorations.
             if !ISOLATE_INITIALIZED.load(std::sync::atomic::Ordering::Relaxed) {
                 deno_core::v8::icu::set_default_locale("en-US");
+                // ICU on Windows reads the registry zone directly and ignores
+                // TZ, so the CLI's env pin never reaches Date/Intl there
+                // (#1915). Pin the zone explicitly before any isolate reads
+                // it; on Unix this agrees with the TZ the CLI already set.
+                // Only a recognized id is applied; an invalid value keeps
+                // the host zone.
+                if let Ok(zone) = std::env::var("OBSCURA_TIMEZONE") {
+                    let zone = zone.trim();
+                    if !zone.is_empty() && deno_core::v8::icu::set_default_time_zone(zone) {
+                        tracing::info!("ICU default time zone pinned to {}", zone);
+                    } else if !zone.is_empty() {
+                        tracing::warn!("Ignoring unrecognized OBSCURA_TIMEZONE '{}'; keeping the host zone", zone);
+                    }
+                }
             }
 
             let mut runtime = JsRuntime::new(RuntimeOptions {

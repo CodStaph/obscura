@@ -72,14 +72,21 @@ fn annotate_frame_owners(page: &Page, parent_frame_id: u32, root: &mut Value) {
 }
 
 fn push_children(page: &Page, dom: &DomTree, state: &mut DomDocument, node: NodeId, depth: u32,
-    session_id: &Option<String>, events: &mut Vec<CdpEvent>) {
+    session_id: &Option<String>, events: &mut Vec<CdpEvent>, pierce: bool) {
     let mut pending = vec![(node, depth.min(MAX_SERIALIZE_DEPTH))];
     while let Some((parent, depth)) = pending.pop() {
         let Some(sent) = state.children_sent.get(&parent).copied() else { continue };
-        let children = dom.children(parent);
+        let mut children = dom.children(parent);
+        // Same fold as serialize_node: pierce keeps the walk inside one
+        // flat child list so setChildNodes events carry shadow content too.
+        if pierce {
+            if let Some(root) = dom.shadow_root(parent) {
+                children.extend(dom.children(root));
+            }
+        }
         if !sent {
             let mut nodes: Vec<_> = children.iter()
-                .map(|child| serialize_node(dom, *child, depth - 1, 0)).collect();
+                .map(|child| serialize_node(dom, *child, depth - 1, 0, pierce)).collect();
             for node in &mut nodes { annotate_frame_owners(page, 0, node); }
             for node in &nodes { state.remember(node); }
             state.children_sent.insert(parent, true);
@@ -107,7 +114,7 @@ fn push_node(ctx: &mut CdpContext, session_id: &Option<String>, node: NodeId,
                 return Err("Node is outside the requested light-DOM document".into());
             }
             for parent in path.into_iter().rev() {
-                push_children(page, dom, &mut state, parent, 1, session_id, &mut events);
+                push_children(page, dom, &mut state, parent, 1, session_id, &mut events, false);
             }
             if !state.children_sent.contains_key(&node) {
                 if allow_unpublished { return Ok(0); }
@@ -274,7 +281,10 @@ pub async fn handle(
         "getDocument" => {
             let page = ctx.get_session_page(session_id).ok_or("No page")?;
             let depth = params.get("depth").and_then(|v| v.as_i64()).unwrap_or(2);
-            let mut root = page.with_dom(|dom| serialize_node(dom, dom.document(), depth as u32, 0))
+            // `pierce` folds shadow children into the host's child list
+            // (CDP semantics); frame documents are never crossed.
+            let pierce = params["pierce"].as_bool() == Some(true);
+            let mut root = page.with_dom(|dom| serialize_node(dom, dom.document(), depth as u32, 0, pierce))
                 .ok_or("No DOM loaded")?;
             annotate_frame_owners(page, 0, &mut root);
             let mut state = DomDocument { page_id: page.id.clone(), children_sent: HashMap::new() };
@@ -323,30 +333,15 @@ pub async fn handle(
                     _ => return Err("depth must be positive or -1".into()),
                 },
             };
-            if params["pierce"].as_bool() == Some(true) {
-                let page = ctx.get_session_page(session_id).ok_or("No page")?;
-                let needs_piercing = page.with_dom(|dom| {
-                    let mut pending = vec![(node, depth.min(MAX_SERIALIZE_DEPTH))];
-                    while let Some((id, remaining)) = pending.pop() {
-                        if dom.shadow_root(id).is_some() || dom.get_node(id).is_some_and(|node|
-                            node.as_element().is_some_and(|name| name.ns.as_ref() == "http://www.w3.org/1999/xhtml"
-                                && matches!(name.local.as_ref(), "iframe" | "frame"))) {
-                            return true;
-                        }
-                        if remaining > 0 {
-                            pending.extend(dom.children(id).into_iter().map(|child| (child, remaining - 1)));
-                        }
-                    }
-                    false
-                }).unwrap_or(false);
-                if needs_piercing {
-                    return Err("Piercing frame and shadow trees is not supported".into());
-                }
-            }
+            // `pierce` crosses shadow DOM boundaries only (CDP semantics):
+            // shadow children are folded into the host's child list. Iframes
+            // stay leaf elements; each frame is its own document with its own
+            // nodeId space, so descending through one would collide ids.
+            let pierce = params["pierce"].as_bool() == Some(true);
             if let Some(mut state) = ctx.dom_documents.remove(session_id) {
                 let mut events = Vec::new();
                 if let Some(page) = ctx.get_session_page(session_id) {
-                    page.with_dom(|dom| push_children(page, dom, &mut state, node, depth, session_id, &mut events));
+                    page.with_dom(|dom| push_children(page, dom, &mut state, node, depth, session_id, &mut events, pierce));
                 }
                 ctx.dom_documents.insert(session_id.clone(), state);
                 ctx.pending_events.extend(events);
@@ -428,7 +423,7 @@ pub async fn handle(
             let depth = params.get("depth").and_then(|v| v.as_i64()).unwrap_or(0);
             if let Some(id) = nested_owner_id(params) {
                 let (mut node, parent) = with_nested_owner(page, id, |dom, parent, node|
-                    (serialize_node(dom, node, depth as u32, 0), parent))?;
+                    (serialize_node(dom, node, depth as u32, 0, false), parent))?;
                 annotate_frame_owners(page, parent, &mut node);
                 node["backendNodeId"] = json!(id);
                 node["nodeId"] = json!(0);
@@ -439,7 +434,7 @@ pub async fn handle(
                     let page_frame_id = page.frame_id.clone();
                     let (mut node, owner_frame_id) = page.js.as_mut().ok_or("No JS runtime")?
                         .with_remote_dom_node(object_id, |dom, node_id, frame_id, url, base| {
-                            let mut node = serialize_node(dom, node_id, depth as u32, 0);
+                            let mut node = serialize_node(dom, node_id, depth as u32, 0, false);
                             let document_element = dom.children(dom.document()).into_iter().find(|id| {
                                 dom.with_node(*id, |node| matches!(node.data, NodeData::Element { .. }))
                                     == Some(true)
@@ -488,7 +483,7 @@ pub async fn handle(
             };
 
             let mut node = page.with_dom(|dom| {
-                serialize_node(dom, NodeId::new(node_id as u32), depth as u32, 0)
+                serialize_node(dom, NodeId::new(node_id as u32), depth as u32, 0, false)
             }).unwrap_or(json!(null));
             annotate_frame_owners(page, 0, &mut node);
             Ok(json!({ "node": node }))
@@ -750,9 +745,16 @@ const MAX_SERIALIZE_DEPTH: u32 = 256;
 
 /// Build the CDP Node object for a single node (without its `children` array),
 /// returning it together with that node's child ids. `None` for a missing node.
-fn node_value(dom: &DomTree, node_id: NodeId) -> Option<(Value, Vec<NodeId>)> {
+fn node_value(dom: &DomTree, node_id: NodeId, pierce: bool) -> Option<(Value, Vec<NodeId>)> {
     let node = dom.get_node(node_id)?;
-    let children_ids = dom.children(node_id);
+    let mut children_ids = dom.children(node_id);
+    // With pierce, shadow content is reported as the host's own children
+    // (Chrome folds the root away); the host edge keeps native walks scoped.
+    if pierce {
+        if let Some(root) = dom.shadow_root(node_id) {
+            children_ids.extend(dom.children(root));
+        }
+    }
     let child_count = children_ids.len();
     let mut result = json!({ "nodeId": node_id.index(), "backendNodeId": node_id.index(), "childNodeCount": child_count });
 
@@ -798,7 +800,8 @@ fn node_value(dom: &DomTree, node_id: NodeId) -> Option<(Value, Vec<NodeId>)> {
 /// so a `depth:-1` (u32::MAX) request on a very deep DOM cannot produce a Value
 /// that overflows the stack when serde_json later serializes or drops it. An
 /// explicit heap worklist keeps the builder itself off the call stack.
-fn serialize_node(dom: &DomTree, node_id: NodeId, max_depth: u32, current_depth: u32) -> Value {
+fn serialize_node(dom: &DomTree, node_id: NodeId, max_depth: u32, current_depth: u32,
+    pierce: bool) -> Value {
     let max_depth = max_depth.min(current_depth.saturating_add(MAX_SERIALIZE_DEPTH));
 
     struct Frame {
@@ -810,7 +813,7 @@ fn serialize_node(dom: &DomTree, node_id: NodeId, max_depth: u32, current_depth:
         expand: bool,
     }
 
-    let (root_value, root_children) = match node_value(dom, node_id) {
+    let (root_value, root_children) = match node_value(dom, node_id, pierce) {
         Some(v) => v,
         None => return json!(null),
     };
@@ -840,7 +843,7 @@ fn serialize_node(dom: &DomTree, node_id: NodeId, max_depth: u32, current_depth:
         match next_child {
             Some(cid) => {
                 let child_depth = stack.last().unwrap().depth + 1;
-                match node_value(dom, cid) {
+                match node_value(dom, cid, pierce) {
                     Some((cval, cchildren)) => {
                         let cexpand = child_depth < max_depth && !cchildren.is_empty();
                         stack.push(Frame {
@@ -875,6 +878,53 @@ fn serialize_node(dom: &DomTree, node_id: NodeId, max_depth: u32, current_depth:
 mod tests {
     use super::*;
     use crate::dispatch::CdpContext;
+
+    fn contains_p(node: &Value) -> bool {
+        if node["localName"] == "p" { return true; }
+        node["children"].as_array().is_some_and(|children| children.iter().any(contains_p))
+    }
+
+    fn find_host(node: &Value) -> Option<&Value> {
+        if node["localName"] == "div" { return Some(node); }
+        node["children"].as_array()?
+            .iter()
+            .find_map(find_host)
+    }
+
+    // #1291: pierce folds shadow content into the host's child list
+    // (Chrome semantics); the old code rejected any document containing
+    // a shadow root or an iframe outright.
+    #[tokio::test(flavor = "current_thread")]
+    async fn pierce_reports_shadow_children_on_the_host() {
+        let mut ctx = CdpContext::new();
+        let page = ctx.create_page();
+        let session = Some(format!("{page}-session"));
+        ctx.sessions.insert(session.clone().unwrap(), page.clone());
+        crate::domains::page::handle("navigate", &json!({"url":"data:text/html,<div id=h></div><script>document.getElementById('h').attachShadow({mode:'open'}).innerHTML='<p>shadow</p><span>text</span>'</script>"}),
+            &mut ctx, &session).await.unwrap();
+        // Establish the document state without delivering children.
+        handle("getDocument", &json!({"depth":0}), &mut ctx, &session).await.unwrap();
+        // requestChildNodes with pierce pushes the shadow content through
+        // setChildNodes events instead of erroring.
+        handle("requestChildNodes", &json!({"nodeId":0,"pierce":true,"depth":-1}),
+            &mut ctx, &session).await.unwrap();
+        assert!(ctx.pending_events.iter().any(|event| event.method == "DOM.setChildNodes"
+            && event.params["nodes"].as_array().is_some_and(|nodes| nodes.iter().any(contains_p))));
+        // getDocument with pierce folds shadow content into the host's
+        // child list.
+        let root = handle("getDocument", &json!({"pierce":true,"depth":-1}), &mut ctx, &session)
+            .await.unwrap();
+        let host = find_host(&root["root"]).expect("host element in the document");
+        let children = host["children"].as_array().expect("pierced shadow children");
+        assert_eq!(children.len(), 2);
+        assert_eq!(children[0]["localName"], "p");
+        assert_eq!(children[1]["localName"], "span");
+        // Without pierce the host stays a leaf.
+        let plain = handle("getDocument", &json!({"depth":-1}), &mut ctx, &session)
+            .await.unwrap();
+        let host = find_host(&plain["root"]).expect("host element in the document");
+        assert!(host["children"].is_null(), "no pierce must not expand the shadow tree");
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn dom_node_tracking_is_released_on_navigation_detach_and_close() {
@@ -1217,7 +1267,7 @@ mod tests {
         }
 
         // Mirror getDocument {"depth": -1}: as_i64() == -1, then `depth as u32`.
-        let node = serialize_node(&dom, dom.document(), (-1i64) as u32, 0);
+        let node = serialize_node(&dom, dom.document(), (-1i64) as u32, 0, false);
 
         // serde_json's own serialization recurses over the Value nesting; this
         // must not overflow either. That is why the fix bounds depth, not just

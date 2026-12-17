@@ -262,8 +262,13 @@ Obscura build and identity settings, seeded values are reproducible across
 navigations, pages, frames, workers, CDP connections, and restarts. This works
 with or without `--stealth` and does not require `--storage-dir`.
 
-Unset keeps per-document randomization. Invalid values log a warning and are
-ignored. The seed does not select a UA or TLS profile, change network settings,
+When the variable is unset, one seed is generated and persisted per storage
+directory (`<storage-dir>/fingerprint_seed`), so a profile keeps one stable
+fingerprint across CLI invocations, restarts, and pooled workers. Without a
+`--storage-dir`, per-document randomization remains. An explicit value (or an
+identity seed) always wins over the persisted one.
+
+Invalid values log a warning and are ignored. The seed does not select a UA or TLS profile, change network settings,
 or override CDP emulation. Native rendering can still depend on host fonts and
 other inputs. Reuse a seed only for sessions you want to be linkable.
 

@@ -599,6 +599,52 @@ fn merge_storage_dir(
     command_storage_dir.or(global_storage_dir)
 }
 
+/// The subcommand's own `--storage-dir`, if it declares one. Used to resolve
+/// the effective storage dir once, before any command arm re-merges it.
+fn command_storage_dir(command: &Option<Command>) -> Option<std::path::PathBuf> {
+    match command {
+        Some(Command::Fetch { storage_dir, .. })
+        | Some(Command::Serve { storage_dir, .. }) => storage_dir.clone(),
+        // Scrape and Mcp read only the global flag.
+        _ => None,
+    }
+}
+
+/// Issue #1882: without a pinned seed the fingerprint is random per document
+/// and per process. Persist one seed per storage dir so a profile keeps one
+/// stable identity across CLI invocations, restarts, and worker processes
+/// (workers inherit the env var). An explicit `OBSCURA_FINGERPRINT_SEED`
+/// (or an identity seed) always wins.
+fn generate_fingerprint_seed() -> u32 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u32)
+        .unwrap_or(0x9e37_79b9);
+    nanos.wrapping_mul(2654435761).wrapping_add(std::process::id() as u32)
+}
+
+fn ensure_fingerprint_seed(storage_dir: Option<&std::path::Path>) {
+    if std::env::var_os("OBSCURA_FINGERPRINT_SEED").is_some() {
+        return;
+    }
+    let Some(dir) = storage_dir else { return };
+    // serve creates the storage dir lazily; make sure the seed file has a
+    // home even when this invocation is the first one.
+    let _ = std::fs::create_dir_all(dir);
+    let seed = match std::fs::read_to_string(dir.join("fingerprint_seed")) {
+        Ok(text) => text.trim().parse::<u32>().ok(),
+        Err(_) => None,
+    };
+    let seed = seed.unwrap_or_else(generate_fingerprint_seed);
+    // SAFETY: runs before any V8 isolate or worker thread starts.
+    unsafe {
+        std::env::set_var("OBSCURA_FINGERPRINT_SEED", seed.to_string());
+    }
+    // Best effort: a read-only storage dir still gets a stable seed for
+    // this process; it just will not survive the next invocation.
+    let _ = std::fs::write(dir.join("fingerprint_seed"), seed.to_string());
+}
+
 /// Normalize a raw `--v8-flags` value into the string we'll hand to V8.
 /// Returns `None` when the user didn't pass the flag, passed an empty string,
 /// or passed only whitespace; in those cases V8 is left untouched.
@@ -743,6 +789,11 @@ async fn run_cli() -> anyhow::Result<()> {
     }
 
     let quiet = is_quiet_command(&args.command);
+    let storage_dir = merge_storage_dir(
+        args.storage_dir.clone(),
+        command_storage_dir(&args.command),
+    );
+    ensure_fingerprint_seed(storage_dir.as_deref());
     let filter = select_log_filter(args.verbose, quiet);
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -3103,16 +3154,55 @@ fn dump_assets(page: &Page) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        configure_fetch_navigation_timeout, effective_v8_flags, extract_assets,
-        extract_readable_text, fetch_original_bytes, is_quiet_command, link_kind_from_rel,
-        merge_proxy, merge_storage_dir, merge_user_agent, normalize_v8_flags, read_urls_from_file,
-        redact_proxy_url, resolve_asset_url, select_log_filter, write_or_print,
-        write_or_print_bytes, Args, Command, ComponentSpec, DumpFormat, StealthPlatform,
-        DEFAULT_V8_FLAGS,
+        apply_identity, command_storage_dir, configure_fetch_navigation_timeout,
+        effective_v8_flags, ensure_fingerprint_seed, extract_assets, extract_readable_text,
+        fetch_original_bytes, generate_fingerprint_seed, identity, IdentityAction,
+        is_quiet_command, link_kind_from_rel, merge_proxy, merge_storage_dir, merge_user_agent,
+        normalize_v8_flags, read_urls_from_file, redact_proxy_url, resolve_asset_url,
+        select_log_filter, write_or_print, write_or_print_bytes, Args, Command, ComponentSpec,
+        DumpFormat, StealthPlatform, DEFAULT_V8_FLAGS,
     };
-    use super::{apply_identity, identity, IdentityAction};
     use clap::Parser;
     use obscura_dom::parse_html;
+
+    #[test]
+    fn command_storage_dir_reads_the_subcommands_own_flag() {
+        let args = Args::parse_from(["obscura", "fetch", "--storage-dir", "/tmp/a"]);
+        assert_eq!(command_storage_dir(&args.command), Some(std::path::PathBuf::from("/tmp/a")));
+        let args = Args::parse_from(["obscura", "fetch"]);
+        assert_eq!(command_storage_dir(&args.command), None);
+    }
+
+    // #1882: one seed per storage dir keeps the fingerprint stable across
+    // CLI invocations; an explicit env seed always wins.
+    #[test]
+    fn fingerprint_seed_persists_per_storage_dir() {
+        let dir = std::env::temp_dir().join(format!("obscura-seed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fingerprint_seed");
+        let _ = std::env::remove_var("OBSCURA_FINGERPRINT_SEED");
+        ensure_fingerprint_seed(Some(&dir));
+        let first = std::env::var("OBSCURA_FINGERPRINT_SEED").unwrap();
+        let parsed: u32 = first.parse().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), first);
+        // A second invocation of the same profile reuses the persisted seed.
+        let _ = std::env::remove_var("OBSCURA_FINGERPRINT_SEED");
+        ensure_fingerprint_seed(Some(&dir));
+        assert_eq!(std::env::var("OBSCURA_FINGERPRINT_SEED").unwrap(), first);
+        // An explicit seed is never overwritten.
+        std::env::set_var("OBSCURA_FINGERPRINT_SEED", "42");
+        ensure_fingerprint_seed(Some(&dir));
+        assert_eq!(std::env::var("OBSCURA_FINGERPRINT_SEED").unwrap(), "42");
+        let _ = std::env::remove_var("OBSCURA_FINGERPRINT_SEED");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fingerprint_seed_generates_a_bounded_value() {
+        let seed = generate_fingerprint_seed();
+        assert!(seed <= u32::MAX);
+    }
 
     // `components` spec parsing: reads are `SELECTOR.PROP`, writes are
     // `SELECTOR.PROP=JSON_VALUE`. The selector/prop boundary is deliberately
