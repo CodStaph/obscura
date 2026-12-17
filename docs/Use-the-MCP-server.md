@@ -21,7 +21,7 @@ obscura mcp
 ```
 
 For an agent that needs a smaller tool list, use `obscura mcp --slim`. It
-advertises navigate, snapshot, click, fill, evaluate, wait, markdown, and
+advertises navigate, snapshot, click, fill, batch, evaluate, wait, markdown, and
 close, plus screenshot in render builds. Other tools can still be called by
 name, so this flag reduces tool-schema context rather than restricting access.
 It works with both stdio and HTTP; the default tool list is unchanged.
@@ -82,6 +82,13 @@ Read the page:
   are separately capped at 256 characters each; `max_chars: 0` returns only that
   metadata. Descriptions preview at most 80 characters per name or value and
   do not include password control values.
+  For token-cheaper reads pass `semantic: true`: one role-grouped line per
+  meaningful node (deduped, roughly 16x smaller than raw HTML), with element
+  refs still attached to interactables. `compact: true` writes role codes
+  (`h`, `btn`, `txt`, ...) instead of role words. `target` scopes the snapshot
+  to one subtree — a ref (`e3`), a CSS selector, or `role=<role> name=<name>`
+  (which errors on ambiguity instead of picking silently) — and reports how
+  many nodes sit outside the scope.
 - `browser_markdown`, `browser_links`, `browser_extract`: page as markdown, link list, or structured content.
 - `browser_interactive_elements`, `browser_detect_forms`: actionable elements and form fields.
 
@@ -93,7 +100,7 @@ compact browsing context, not a claim of complete accessibility conformance.
 
 Interact:
 
-- `browser_click`, `browser_fill`, `browser_fill_form`, `browser_type`, `browser_press_key`, `browser_select_option`, `browser_scroll`
+- `browser_click`, `browser_fill`, `browser_fill_form`, `browser_type`, `browser_press_key`, `browser_select_option`, `browser_scroll`, `browser_batch`
 
 Wait and run JS:
 
@@ -141,6 +148,22 @@ serialization deadline.
 `browser_fill_form` does not submit if any field fails, and completes a queued
 submit navigation before replying. A failed interaction can have partial side
 effects; take a fresh snapshot before deciding whether to retry.
+
+`browser_batch` runs several interactions (`click`, `fill`, `type`, `select`,
+`check`, `uncheck`, `press_key`, `scroll`) in ONE tool call: the actions run
+locally as a single composed script, so a multi-step flow costs one model
+round-trip instead of one per step. Up to 25 actions; each reports `ok:` or
+its own `error:` line, and one bad ref does not fail the rest. Prefer it over
+N separate calls for deterministic flows.
+
+Record and replay (PandaScript-style):
+
+- `browser_record`: turn action recording on/off (also enabled at startup with
+  `OBSCURA_RECORD_ACTIONS=1`). While on, every mutating tool call appends the
+  vanilla JavaScript it ran to an internal script.
+- `browser_get_recorded_script`: read that script (one statement per action);
+  pass `reset: true` to drain it. Save it and replay later with
+  `browser_run_script` or CLI `--eval` — deterministic, zero model involvement.
 
 Diagnostics:
 

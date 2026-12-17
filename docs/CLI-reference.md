@@ -63,11 +63,13 @@ In non-stealth builds the flag is accepted but inert.
 Load a URL and print its content or an evaluated expression.
 
 ```
-    --dump <FORMAT>          html | text | links | markdown | original | assets | cookies
+    --dump <FORMAT>          html | text | links | markdown | original | assets | cookies | semantic
                              (default html)
     --file <PATH>           Batch raw fetches from a URL list; - reads stdin
     --concurrency <N>       Parallel batch fetches (default 1; used with --file)
     --storage-dir <DIR>     Persistent cookies and localStorage
+    --storage-state <PATH>  Import a Playwright storageState JSON (cookies +
+                           localStorage origins) captured from a real browser
     --selector <CSS>         Wait for a CSS selector; output still covers the page
     --wait <SECONDS>         Fixed post-load delay; omitted uses adaptive settle (5s cap)
     --timeout <SECONDS>      Navigation timeout (default 30)
@@ -107,6 +109,7 @@ requests a fixed `N`-second delay. `--timeout` separately bounds navigation.
 | `assets`   | Every external resource, one JSON object per line (DOM assets plus `fetch()`/XHR requests) |
 | `original` | Raw HTTP response body (binary-safe, bypasses the engine) |
 | `cookies`  | All cookies in the jar as a JSON array, including HttpOnly cookies invisible to `document.cookie` |
+| `semantic` | Compact semantic tree: one role-grouped line per meaningful node (deduped), sized for a model context instead of raw HTML |
 
 ## `obscura components <URL>`
 

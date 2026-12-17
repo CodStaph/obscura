@@ -332,6 +332,20 @@ RUST_LOG=obscura_cdp=trace,obscura_browser=debug obscura serve
 `--verbose` selects debug-level logging unless `RUST_LOG` supplies a filter.
 The default filter is `warn`; `--quiet` selects `off`.
 
+### `OBSCURA_RECORD_ACTIONS`
+
+Record every mutating MCP tool call as the vanilla JavaScript it ran, so an
+agent session can be replayed deterministically with zero model involvement
+(PandaScript-style). Truthy values: `1`, `true`, `yes`. Off by default; the
+`browser_record` tool toggles it per session as well.
+
+```bash
+OBSCURA_RECORD_ACTIONS=1 obscura mcp
+```
+
+Read the accumulated script with `browser_get_recorded_script`, save it, and
+replay later with `browser_run_script` or CLI `--eval`.
+
 ## Build
 
 ### `OPENSSL_NO_VENDOR`

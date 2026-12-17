@@ -510,13 +510,14 @@ Fetch and render a single page.
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--dump` | `html` | Output: `html`, `text`, `links`, `markdown`, `assets` (NDJSON of every sub-resource URL the page references), or `original` (raw response body) |
+| `--dump` | `html` | Output: `html`, `text`, `links`, `markdown`, `assets` (NDJSON of every sub-resource URL the page references), `cookies`, or `semantic` (compact role-grouped tree) — or `original` (raw response body) |
 | `--eval` | — | JavaScript expression to evaluate |
 | `--wait-until` | `load` | Wait: `load`, `domcontentloaded`, `networkidle0`. Network idle counts normal and stealth requests and requires a 500 ms quiet window within `--timeout`; an expired deadline is an error. |
 | `--timeout` | `30` | Maximum navigation time in seconds |
 | `--wait` | adaptive, up to `5` | Post-load settling; an explicit value is a fixed delay in seconds |
 | `--selector` | — | Wait for CSS selector |
 | `-s`, `--screenshot` | — | Write a PNG screenshot (single URL; render-enabled build) |
+| `--storage-state` | — | Import a Playwright storageState JSON (cookies + localStorage) captured from a real browser |
 | `--stealth` | off | Anti-detection mode |
 | `--output` | — | Write dump or eval output to a file |
 | `--quiet` | off | Suppress banner |
@@ -599,7 +600,7 @@ Optional flags (both transports):
 | Tool | Description |
 |------|-------------|
 | `browser_navigate` | Navigate to a URL (`url`, optional `waitUntil`: `load` / `domcontentloaded` / `contentstable` / `networkidle0`) |
-| `browser_snapshot` | Return the current page URL, title, readable body text, and element references |
+| `browser_snapshot` | Return the current page URL, title, readable body text, and element references. Cheaper modes: `semantic` (role-grouped lines, ~16x smaller), `compact` (role codes), `target` (scope to one subtree) |
 | `browser_screenshot` | Return the current page as an MCP PNG image (render-enabled build) |
 | `browser_pdf` | Return the current page as an embedded PDF resource (render-enabled build) |
 | `browser_click` | Click by current snapshot reference or CSS selector |
@@ -607,6 +608,9 @@ Optional flags (both transports):
 | `browser_type` | Append text to an input |
 | `browser_press_key` | Dispatch a keyboard event (`key`, optional `selector`) |
 | `browser_select_option` | Select an `<option>` by value or text |
+| `browser_batch` | Run several actions (`click`, `fill`, `type`, `select`, `check`, `uncheck`, `press_key`, `scroll`) in ONE tool call — one model round-trip for multi-step flows |
+| `browser_record` | Turn action recording on/off (also `OBSCURA_RECORD_ACTIONS=1`); every mutating call appends the vanilla JS it ran |
+| `browser_get_recorded_script` | Read the accumulated recorded script for deterministic replay with zero model involvement |
 | `browser_evaluate` | Evaluate a JavaScript expression and return the result |
 | `browser_wait_for` | Wait for a CSS selector to appear (`selector`, optional `timeout` in seconds) |
 | `browser_network_requests` | List network requests made by the current page |
