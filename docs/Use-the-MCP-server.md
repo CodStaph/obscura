@@ -108,6 +108,33 @@ execution as well as promise settlement. Exceptions, rejected promises, and
 timeouts return MCP tool errors (`isError: true`); a successful JavaScript
 `null` or `undefined` result is still returned as `null` text.
 
+Run a whole chain in one call — `browser_run_script`:
+
+- `browser_run_script`: run a declarative automation script and get a
+  structured trace back in one round trip
+
+Pass a `script` object with a `steps` array; every step is one of:
+
+- `navigate` (`url`, optional `waitUntil`, default `contentstable`)
+- `wait_for_function` / `wait_for_text` (`expr` or `text`, `timeout_ms`)
+- `extract` (`expr`): evaluate and return the JSON result
+- `click` / `fill` / `type` / `select_option` / `press_key` / `scroll`
+  (same trusted-event dispatch as the single-step tools)
+- `screenshot` (`path` to write a PNG, or omit `path` for base64; goes
+  through the screenshot stability gate)
+- `assert` (`expr`, `abort_on_fail`): record pass/fail; aborting asserts stop
+  the script
+- `repeat` (`times`, `max`, optional `until` expression, inner `steps`): a
+  bounded loop
+
+An optional `budget_ms` bounds the whole script. The engine enforces a step cap
+(200), a repeat cap (50) and an extract size cap (256 KB). The result is a JSON
+trace: `{ok, duration_ms, steps: [{i, op, ok, duration_ms, result?, error?}],
+error?}`. A failed navigation or an aborting assert stops the script and the
+trace carries every step that ran — diagnose and rewrite the script in one
+agent turn instead of re-running it step by step. Use it instead of a
+step-by-step tool loop whenever the chain is deterministic.
+
 Interaction tools also report execution failures as tool errors.
 Internal interaction and extraction scripts have a five-second execution and
 serialization deadline.

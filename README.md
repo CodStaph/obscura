@@ -599,7 +599,7 @@ Optional flags (both transports):
 
 | Tool | Description |
 |------|-------------|
-| `browser_navigate` | Navigate to a URL (`url`, optional `waitUntil`: `load` / `domcontentloaded` / `networkidle0`) |
+| `browser_navigate` | Navigate to a URL (`url`, optional `waitUntil`: `load` / `domcontentloaded` / `contentstable` / `networkidle0`) |
 | `browser_snapshot` | Return the current page URL, title, readable body text, and element references |
 | `browser_screenshot` | Return the current page as an MCP PNG image (render-enabled build) |
 | `browser_pdf` | Return the current page as an embedded PDF resource (render-enabled build) |
@@ -614,6 +614,7 @@ Optional flags (both transports):
 | `browser_console_messages` | Return console messages logged by the page |
 | `browser_event_marker` | Cheap per-tab observation marker (`marker`, `pending`, `changed`); poll it or react to the pushed `notifications/obscura/events` notification |
 | `browser_read_events` | Read buffered console messages recorded after a marker value |
+| `browser_run_script` | Run a declarative automation chain (navigate → wait → extract → click) in one round trip; returns a structured trace (see [Use the MCP server](docs/Use-the-MCP-server.md)) |
 | `browser_close` | Close the page and reset browser state |
 
 The MCP server exposes still-image and PDF output. Use CDP when you need the
