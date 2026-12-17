@@ -620,6 +620,7 @@ fn parse_screencast_state(params: &Value, session_id: i64) -> Result<ScreencastS
         session_id,
         frames_in_flight: 0,
         observed_activity_generation: 0,
+        observed_dom_generation: 0,
         autonomous_frame_pending: false,
     })
 }
@@ -765,6 +766,7 @@ pub(crate) fn queue_screencast_frame(
             .as_ref()
             .map(|js| js.activity_generation())
             .unwrap_or(0);
+        let dom_generation = page.with_dom(|dom| dom.mutation_generation()).unwrap_or(0);
         (viewport, scroll, raster, activity_generation)
     };
     let encoded = encode_screencast_frame(&raster, &state)?;
@@ -778,6 +780,7 @@ pub(crate) fn queue_screencast_frame(
     }
     live.frames_in_flight = live.frames_in_flight.saturating_add(1);
     live.observed_activity_generation = activity_generation;
+    live.observed_dom_generation = dom_generation;
     live.autonomous_frame_pending = false;
     ctx.pending_events.push(CdpEvent {
         method: "Page.screencastFrame".into(),
@@ -812,7 +815,7 @@ pub(crate) async fn pump_screencast_frames(ctx: &mut CdpContext) {
             continue;
         }
         let attached_session = Some(cdp_session_id.clone());
-        let (activity_generation, css_animation_active) = {
+        let (activity_generation, dom_generation, css_animation_active) = {
             let Some(page) = ctx.get_session_page(&attached_session) else {
                 continue;
             };
@@ -820,16 +823,21 @@ pub(crate) async fn pump_screencast_frames(ctx: &mut CdpContext) {
                 continue;
             };
             let generation = js.activity_generation();
+            let dom_generation = page.with_dom(|dom| dom.mutation_generation()).unwrap_or(0);
             let css_animation_active = page.prepared_has_active_css_animations();
-            (generation, css_animation_active)
+            (generation, dom_generation, css_animation_active)
         };
 
         let should_attempt = {
             let Some(state) = ctx.screencasts.get_mut(&cdp_session_id) else {
                 continue;
             };
-            if state.observed_activity_generation != activity_generation || css_animation_active {
+            if state.observed_activity_generation != activity_generation
+                || state.observed_dom_generation != dom_generation
+                || css_animation_active
+            {
                 state.observed_activity_generation = activity_generation;
+                state.observed_dom_generation = dom_generation;
                 state.autonomous_frame_pending = true;
             }
             state.autonomous_frame_pending

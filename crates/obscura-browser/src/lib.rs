@@ -6,6 +6,7 @@ pub mod lifecycle;
 pub mod page;
 pub mod resolution;
 pub mod script;
+pub mod semantic;
 #[cfg(feature = "render")]
 pub mod pdf;
 pub mod profiles;

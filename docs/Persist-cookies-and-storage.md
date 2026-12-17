@@ -137,6 +137,30 @@ To keep each storage directory paired with its own proxy, browser profile,
 and timezone, save them as named identities and run with `--identity <NAME>`.
 See [Manage identities](Manage-identities.md).
 
+## Reuse a login captured elsewhere
+
+When a login is expensive (2FA, CAPTCHA, device approval), capture it once in a
+real browser and reuse it headlessly. Playwright's `storageState()` shape
+(`{cookies: [...], origins: [{origin, localStorage: [[k, v], ...]}]}`) imports
+directly:
+
+```bash
+# In the recording browser (Playwright example)
+# await context.storageState({ path: 'login-state.json' })
+
+# CLI: headless fetch starts already logged in
+obscura fetch https://app.example.com/dashboard \
+  --storage-state login-state.json --dump markdown
+
+# MCP: import once per session, then work as usual
+# browser_set_storage_state({"state": <contents of login-state.json>})
+```
+
+The MCP `browser_storage_state` tool exports the same shape, so a profile can
+move between tools: record in MCP, replay in CLI, or hand the JSON to another
+agent run. Cookies apply by domain before the first navigation; localStorage
+entries apply per origin.
+
 ## Clear state
 
 ```bash
