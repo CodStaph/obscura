@@ -1,22 +1,25 @@
 pub mod client;
+mod document_progress;
 #[cfg(feature = "websocket")]
 pub mod websocket;
-mod document_progress;
-pub use document_progress::{DocumentInterruption, DocumentProgress, DocumentRequest, DocumentResponse, InterruptedDocument};
+pub use document_progress::{
+    DocumentInterruption, DocumentProgress, DocumentRequest, DocumentResponse, InterruptedDocument,
+};
+pub mod blocklist;
 pub mod cookies;
 pub mod encoding;
 pub mod interceptor;
 pub mod robots;
-pub mod blocklist;
-mod tls_diag;
 pub mod stealth_platform;
+mod tls_diag;
 #[cfg(feature = "stealth")]
 pub mod wreq_client;
 
+pub use blocklist::is_blocked as is_tracker_blocked;
 pub use client::{
     env_allows_private_network, is_forbidden_ip, reqwest_proxy, validate_proxy_url,
     CallbackRegistry, ObscuraHttpClient, ObscuraNetError, RequestCallback, RequestCredentials,
-    RequestInfo, RequestMode, ResourceRequest, ResourceType, ResolvedHosts, Response,
+    RequestInfo, RequestMode, ResolvedHosts, ResourceRequest, ResourceType, Response,
     ResponseCallback, SsrfGuardResolver,
 };
 pub use cookies::{
@@ -27,7 +30,6 @@ pub use encoding::{
     url_encode_query,
 };
 pub use robots::RobotsCache;
-pub use blocklist::is_blocked as is_tracker_blocked;
 pub use stealth_platform::StealthPlatform;
 #[cfg(feature = "stealth")]
 pub use wreq_client::{

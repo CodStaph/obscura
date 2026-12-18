@@ -20097,6 +20097,79 @@ if (typeof FileReader === 'undefined') {
 // forever otherwise. Fire `open` after a microtask so the consumer at least
 // proceeds; subsequent messages never arrive, which is no worse than the
 // current "no signal whatsoever" behaviour.
+// Service Worker (navigator.serviceWorker): registration lifecycle behind
+// the fetch op. The SW script runs in a fresh realm with `self` bound to
+// a ServiceWorkerGlobalScope.
+const swShim = { base: (location.href.split('/').slice(0, -1).join('/') + '/').replace(/^\//, '') };
+(function () {
+  class ServiceWorkerContainer extends EventTarget {
+    constructor() {
+      super();
+      this._registration = null;
+    }
+    get registration() { return this._registration; }
+    get controller() {
+      return (this._registration && this._registration.activeWorker) || null;
+    }
+    async register(scriptURL, options) {
+      const base = swShim.base;
+      const scope = (options && options.scope) || scriptURL.split('/').slice(0, -1).join('/') + '/';
+      const reg = new ServiceWorkerRegistration(base + scope);
+      reg.scriptURL = base + (scriptURL.startsWith('/') ? scriptURL.slice(1) : scriptURL);
+      reg.scope = base + scope;
+      reg.state = 'installing';
+      this._registration = reg;
+      const res = await _fetch(scriptURL, { method: 'GET' }, 'ServiceWorkerScript', { bypassSW: true });
+      if (!res || !res.ok) throw new TypeError('ServiceWorker script registration failed: ' + scriptURL + ' status=' + (res && res.status));
+      const ct = res.headers && res.headers.get ? res.headers.get('content-type') : '';
+      if (ct && ct.indexOf('javascript') < 0 && ct.indexOf('ecmascript') < 0) {
+        throw new TypeError('The script has an unsupported MIME type ("' + ct + '").');
+      }
+      const activeWorker = new ServiceWorker(reg.scriptURL);
+      reg.activeWorker = activeWorker;
+      reg.state = 'installed';
+      reg.state = 'installed';
+      reg.state = 'activating';
+      // The shim walks the lifecycle synchronously: Chrome's
+      // installing -> installed -> activating -> activated spans task
+      // boundaries polled below; nothing advances the state in the
+      // shim, so walk it directly instead of polling forever.
+      reg.state = 'activated';
+      return reg;
+    }
+    async getRegistration(clientURL) {
+      if (this._registration && this._registration.scope &&
+          clientURL && clientURL.startsWith(this._registration.scope)) {
+        return this._registration;
+      }
+      return this._registration;
+    }
+  }
+  class ServiceWorkerRegistration extends EventTarget {
+    constructor(scope) {
+      super();
+      this.scope = scope;
+      this.installing = null;
+      this.waiting = null;
+      this.active = null;
+      this.activeWorker = null;
+      this.state = 'installing';
+    }
+  }
+  class ServiceWorker extends EventTarget {
+    constructor(scriptURL) {
+      super();
+      this.scriptURL = scriptURL;
+      this.state = 'installing';
+    }
+  }
+  const container = new ServiceWorkerContainer();
+  globalThis.ServiceWorkerContainer = ServiceWorkerContainer;
+  globalThis.ServiceWorkerRegistration = ServiceWorkerRegistration;
+  globalThis.ServiceWorker = ServiceWorker;
+  navigator.serviceWorker = container;
+})();
+
 // Minimal EventTarget shared by socket-like classes. Real `EventTarget` is
 // currently aliased to `Node`, which would drag DOM-tree assumptions into a
 // `WebSocket`. Defining a private shim avoids that.
@@ -21217,10 +21290,7 @@ function _makeServiceWorkerScope(scriptUrl, scopeUrl, registration) {
     registration,
     clients: {
       matchAll() {
-        return Promise.resolve([{
-          id: _swClientId(), url: _domParse('document_url') || '', focused: true, type: 'window',
-          frameType: 'top-level', dedicated: true,
-        }]);
+        return Promise.resolve([_makeSWClient()]);
       },
       get(id) {
         if (id === _swClientId()) return this.matchAll().then(list => list[0]);
@@ -21355,6 +21425,66 @@ async function __obscuraSWFetch(url, method, headersObj, bodyBytes, pageOrigin) 
   });
 }
 
+// The worker object behind registration.installing/waiting/active: carries
+// scriptURL/state, postMessage (page -> worker) and its own event box so
+// `worker.addEventListener('statechange', ...)` works like Chrome.
+function _makeServiceWorker(scriptURL, scope) {
+  return {
+    scriptURL,
+    state: 'installing',
+    terminated: false,
+    _ev: {},
+    addEventListener(type, fn) { (this._ev[type] ||= []).push(fn); },
+    removeEventListener(type, fn) {
+      const list = this._ev[type];
+      if (list) this._ev[type] = list.filter(h => h !== fn);
+    },
+    dispatchEvent(event) {
+      if (!event || !event.type) return false;
+      const handlers = (this._ev[event.type] || []).slice();
+      const onx = this['on' + event.type];
+      if (typeof onx === 'function') handlers.unshift(onx);
+      for (const h of handlers) {
+        try { h.call(this, event); } catch (e) { console.error('ServiceWorker event handler error:', e && e.message); }
+      }
+      return true;
+    },
+    // Page -> worker message: dispatched on the worker's scope, where the
+    // worker's onmessage / addEventListener('message') live.
+    postMessage(data, transfer) {
+      const scope = this._scope;
+      if (!scope) return;
+      const ev = new MessageEvent('message', { data, ports: [] });
+      ev.source = _makeSWClient();
+      scope.dispatchEvent(ev);
+    },
+  };
+}
+
+// Fetch + validate the worker script. Shared by register() and update() so
+// both apply the same MIME gate.
+async function _swFetchScript(script) {
+  const resp = await _fetch(script.href, { method: 'GET', mode: 'same-origin', credentials: 'same-origin' }, 'ServiceWorkerScript', { bypassSW: true });
+  const ct = resp.headers.get('content-type') || '';
+  if (!_swJsMime.test(ct)) {
+    throw new TypeError('Failed to execute \'register\': The script has an unsupported MIME type (' + ct + ')');
+  }
+  return { resp, source: await resp.text() };
+}
+
+// The client object handed to worker code via clients.matchAll/get: carries
+// postMessage so a worker can message the page (MessageEvent on the page's
+// window, like window.postMessage from the worker side).
+function _makeSWClient() {
+  return {
+    id: _swClientId(), url: _domParse('document_url') || '', focused: true, type: 'window',
+    frameType: 'top-level', dedicated: true,
+    postMessage(data) {
+      globalThis.dispatchEvent(new MessageEvent('message', { data }));
+    },
+  };
+}
+
 class ServiceWorkerRegistration {
   constructor(scope, scriptUrl) {
     this.scope = scope;
@@ -21365,12 +21495,88 @@ class ServiceWorkerRegistration {
     this.waiting = null;
     this.active = null;
     this._scope = null;
+    this._scriptUrl = scriptUrl;
+    this._source = null;
     this._ev = {};
   }
   addEventListener(type, fn) { (this._ev[type] ||= []).push(fn); }
   removeEventListener(type, fn) {
     const list = this._ev[type];
     if (list) this._ev[type] = list.filter(h => h !== fn);
+  }
+  dispatchEvent(event) {
+    if (!event || !event.type) return false;
+    _demoteAuthorEvent(event);
+    const handlers = (this._ev[event.type] || []).slice();
+    const onx = this['on' + event.type];
+    if (typeof onx === 'function') handlers.unshift(onx);
+    for (const h of handlers) {
+      try { h.call(this, event); } catch (e) { console.error('ServiceWorkerRegistration event handler error:', e && e.message); }
+    }
+    return true;
+  }
+  _setState(state) {
+    if (this.state === state) return;
+    this.state = state;
+    this.dispatchEvent(new Event('statechange'));
+  }
+  // Re-fetch the script; a changed source installs a new waiting worker
+  // (updatefound) and activates eagerly, matching register()'s lifecycle.
+  // The approximation: the updated source is evaluated in the SAME scope,
+  // so top-level worker code runs again (Chrome runs it in a fresh worker).
+  async update() {
+    if (!this._scope) return false;
+    const fetched = await _swFetchScript(new URL(this._scriptUrl, _domParse('document_url') || 'about:blank'));
+    if (fetched.source === this._source) return false;
+    const worker = _makeServiceWorker(this._scriptUrl, this._scope);
+    worker.state = 'installing';
+    worker.terminated = false;
+    this.waiting = worker;
+    this._source = fetched.source;
+    this.dispatchEvent(new Event('updatefound'));
+    try {
+      _swEvalInScope(this._scope, fetched.source);
+    } catch (e) {
+      this.waiting = null;
+      throw e;
+    }
+    const installEvent = new _SWExtendableEvent('install');
+    this._scope.dispatchEvent(installEvent);
+    try { await _swAwaitBounded(installEvent, 30000); } catch (e) {
+      this.waiting = null;
+      throw new TypeError('Service worker update failed: ' + (e && e.message));
+    }
+    const activateEvent = new _SWExtendableEvent('activate');
+    this._scope.dispatchEvent(activateEvent);
+    try { await _swAwaitBounded(activateEvent, 30000); } catch (e) {
+      this.waiting = null;
+      throw new TypeError('Service worker update failed: ' + (e && e.message));
+    }
+    this.waiting = null;
+    this.installing = null;
+    this.active = worker;
+    worker.state = 'activated';
+    this._setState('activated');
+    worker.dispatchEvent(new Event('statechange'));
+    return true;
+  }
+  // Drop the registration; the controller slot clears and controllerchange
+  // fires when the page was controlled by this registration.
+  async unregister() {
+    const base = _domParse('document_url') || 'about:blank';
+    let origin = 'null';
+    try { origin = new URL(base).origin; } catch (e) {}
+    const mine = globalThis.__obscuraSW.registrations.get(origin);
+    const existed = !!(mine && mine.delete(this.scope));
+    if (existed) {
+      const container = globalThis.__obscuraSW.container;
+      if (container && container._controller === this) {
+        container._controller = null;
+        container.dispatchEvent({ type: 'controllerchange' });
+      }
+    }
+    this._setState('unregistered');
+    return existed;
   }
 }
 
@@ -21415,9 +21621,18 @@ class ServiceWorkerContainer {
     }
     const scriptDir = _swDirOf(script.pathname);
     const scopeDir = _swDirOf(scopeUrl.pathname);
-    // P1: reject scopes broader than the script's directory (Chrome allows
-    // them only behind Service-Worker-Allowed).
-    if (scopeDir !== scriptDir && !scriptDir.startsWith(scopeDir)) {
+    // Fetch the script first: Chrome reads Service-Worker-Allowed off the
+    // response before rejecting a broader scope, so the MIME-validated body
+    // has to arrive before the scope check.
+    const fetched = await _swFetchScript(script);
+    // Scopes broader than the script's directory need the server to opt in
+    // via Service-Worker-Allowed; the allowed path bounds the scope.
+    let allowedDir = scriptDir;
+    const allowedHeader = fetched.resp.headers.get('service-worker-allowed');
+    if (allowedHeader) {
+      try { allowedDir = _swDirOf(new URL(allowedHeader, script.href).pathname); } catch (e) {}
+    }
+    if (scopeDir !== allowedDir && !allowedDir.startsWith(scopeDir)) {
       throw new TypeError('Failed to execute \'register\': Scope exceeds script directory');
     }
     const sw = globalThis.__obscuraSW;
@@ -21425,21 +21640,15 @@ class ServiceWorkerContainer {
     const mine = byOrigin.get(baseOrigin) || new Map();
     const existing = mine.get(scopeUrl.href);
     if (existing) return existing;
-    // The SW script itself must never be routed through a service worker.
-    const resp = await _fetch(script.href, { method: 'GET', mode: 'same-origin', credentials: 'same-origin' }, 'ServiceWorkerScript', { bypassSW: true });
-    const ct = resp.headers.get('content-type') || '';
-    if (!_swJsMime.test(ct)) {
-      throw new TypeError('Failed to execute \'register\': The script has an unsupported MIME type (' + ct + ')');
-    }
-    const source = await resp.text();
     const registration = new ServiceWorkerRegistration(scopeUrl.href, script.href);
-    registration._scope = null;
-    const worker = { scriptURL: script.href, state: 'installing' };
+    registration._source = fetched.source;
+    const worker = _makeServiceWorker(script.href, null);
     registration.installing = worker;
     const scope = _makeServiceWorkerScope(script.href, scopeUrl.href, registration);
     registration._scope = scope;
+    worker._scope = scope;
     try {
-      _swEvalInScope(scope, source);
+      _swEvalInScope(scope, fetched.source);
     } catch (e) {
       mine.delete(scopeUrl.href);
       throw e;
@@ -21461,8 +21670,9 @@ class ServiceWorkerContainer {
       mine.delete(scopeUrl.href);
       throw new TypeError('Service worker activation failed: ' + (e && e.message));
     }
-    registration.state = 'activated';
     worker.state = 'activated';
+    registration._setState('activated');
+    worker.dispatchEvent(new Event('statechange'));
     registration.installing = null;
     registration.active = worker;
     byOrigin.set(baseOrigin, mine);
@@ -21479,6 +21689,22 @@ class ServiceWorkerContainer {
     try { origin = new URL(base).origin; } catch (e) {}
     const mine = (globalThis.__obscuraSW.registrations.get(origin)) || new Map();
     return [...mine.values()];
+  }
+  // Chrome resolves a missing scope against the document URL; the match is
+  // the registration whose scope is that directory (or the exact URL).
+  async getRegistration(scope) {
+    const base = _domParse('document_url') || 'about:blank';
+    let origin = 'null';
+    try { origin = new URL(base).origin; } catch (e) {}
+    const mine = (globalThis.__obscuraSW.registrations.get(origin)) || new Map();
+    if (scope === undefined || scope === null) scope = base;
+    let target;
+    try { target = new URL(String(scope), base); } catch (e) { return undefined; }
+    const dir = target.href.slice(0, target.href.lastIndexOf('/') + 1);
+    for (const reg of mine.values()) {
+      if (reg.scope === dir || reg.scope === target.href) return reg;
+    }
+    return undefined;
   }
   addEventListener(type, fn) { (this._ev[type] ||= []).push(fn); }
   removeEventListener(type, fn) {

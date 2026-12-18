@@ -6,7 +6,7 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll};
 
-use deno_core::{JsRuntime, RuntimeOptions, v8};
+use deno_core::{v8, JsRuntime, RuntimeOptions};
 use obscura_dom::{DomTree, NodeId};
 #[cfg(feature = "render")]
 use obscura_net::{RequestCredentials, RequestMode, ResourceRequest};
@@ -23,13 +23,11 @@ pub(crate) mod native_canvas;
 #[cfg(all(test, feature = "render"))]
 use crate::ops::ensure_prepared_render;
 use crate::ops::{
-    ObscuraState, OriginStorage, RuntimeEvent, CachedNetworkResponseBody, StoredNetworkResponseBody,
-    begin_animation_task, build_extension, node_is_script,
+    begin_animation_task, build_extension, node_is_script, CachedNetworkResponseBody, ObscuraState,
+    OriginStorage, RuntimeEvent, StoredNetworkResponseBody,
 };
 #[cfg(feature = "render")]
-use crate::ops::{
-    clamp_scroll_offset, document_base_url, ensure_resolved_scroll,
-};
+use crate::ops::{clamp_scroll_offset, document_base_url, ensure_resolved_scroll};
 
 #[cfg(feature = "render")]
 struct RuntimeCanvasSurfaceSource<'a>(&'a HashMap<NodeId, crate::ops::CanvasBackingSurface>);
@@ -39,11 +37,19 @@ impl obscura_render::CanvasSurfaceSource for RuntimeCanvasSurfaceSource<'_> {
     fn surface(&self, node: NodeId) -> Option<obscura_render::CanvasSurface<'_>> {
         let surface = self.0.get(&node)?;
         #[cfg(all(feature = "native-webgl", target_os = "linux"))]
-        if let crate::ops::CanvasPixels::Native { composited, presentation, .. } = &surface.pixels {
+        if let crate::ops::CanvasPixels::Native {
+            composited,
+            presentation,
+            ..
+        } = &surface.pixels
+        {
             composited.set(true);
             if matches!(presentation, Some((true, _, _))) {
                 return obscura_render::CanvasSurface::from_premultiplied_rgba8(
-                    surface.width, surface.height, surface.pixels.as_ref());
+                    surface.width,
+                    surface.height,
+                    surface.pixels.as_ref(),
+                );
             }
         }
         obscura_render::CanvasSurface::from_rgba8(
@@ -77,14 +83,16 @@ static READ_ONLY_HEAP_RETAINED: std::sync::atomic::AtomicBool =
 pub fn retain_read_only_heap() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
-        let spawned = std::thread::Builder::new().name("obscura-v8-keepalive".into()).spawn(|| {
-            let _runtime = ObscuraJsRuntime::new();
-            READ_ONLY_HEAP_RETAINED.store(true, std::sync::atomic::Ordering::Release);
-            // Never dropped: the thread parks until the process exits.
-            loop {
-                std::thread::park();
-            }
-        });
+        let spawned = std::thread::Builder::new()
+            .name("obscura-v8-keepalive".into())
+            .spawn(|| {
+                let _runtime = ObscuraJsRuntime::new();
+                READ_ONLY_HEAP_RETAINED.store(true, std::sync::atomic::Ordering::Release);
+                // Never dropped: the thread parks until the process exits.
+                loop {
+                    std::thread::park();
+                }
+            });
         if let Err(error) = spawned {
             tracing::debug!("read-only heap keepalive thread did not start: {error}");
         }
@@ -93,8 +101,7 @@ pub fn retain_read_only_heap() {
 
 static ISOLATE_INITIALIZED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-static NEXT_CDP_OBJECT_ID: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(1);
+static NEXT_CDP_OBJECT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 #[cfg(test)]
 static CLASSIC_CODE_CACHE_ACCEPTED: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
@@ -118,10 +125,14 @@ static CLASSIC_CODE_CACHE: std::sync::Mutex<std::collections::VecDeque<ClassicCo
     std::sync::Mutex::new(std::collections::VecDeque::new());
 
 fn cached_classic_code(origin: &str, name: &str, source: &str) -> Option<std::sync::Arc<[u8]>> {
-    let cache = CLASSIC_CODE_CACHE.lock().unwrap_or_else(|error| error.into_inner());
-    cache.iter().rev().find(|entry| {
-        entry.origin == origin && entry.name == name && entry.source == source
-    }).map(|entry| entry.data.clone())
+    let cache = CLASSIC_CODE_CACHE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    cache
+        .iter()
+        .rev()
+        .find(|entry| entry.origin == origin && entry.name == name && entry.source == source)
+        .map(|entry| entry.data.clone())
 }
 
 fn remember_classic_code(origin: &str, name: &str, source: &str, data: &[u8]) {
@@ -129,15 +140,22 @@ fn remember_classic_code(origin: &str, name: &str, source: &str, data: &[u8]) {
     if bytes > CLASSIC_CODE_CACHE_BYTES {
         return;
     }
-    let mut cache = CLASSIC_CODE_CACHE.lock().unwrap_or_else(|error| error.into_inner());
+    let mut cache = CLASSIC_CODE_CACHE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     cache.retain(|entry| entry.origin != origin || entry.name != name);
-    let mut used = cache.iter().map(ClassicCodeCacheEntry::bytes).sum::<usize>();
+    let mut used = cache
+        .iter()
+        .map(ClassicCodeCacheEntry::bytes)
+        .sum::<usize>();
     while used + bytes > CLASSIC_CODE_CACHE_BYTES || cache.len() >= 64 {
         let Some(old) = cache.pop_front() else { break };
         used -= old.bytes();
     }
     cache.push_back(ClassicCodeCacheEntry {
-        origin: origin.to_string(), name: name.to_string(), source: source.to_string(),
+        origin: origin.to_string(),
+        name: name.to_string(),
+        source: source.to_string(),
         data: std::sync::Arc::from(data),
     });
 }
@@ -394,9 +412,15 @@ fn cdp_result_record<'s>(
     let pending = v8::Object::new(scope);
     let done = v8::Boolean::new(scope, !should_await);
     let rejected = v8::Boolean::new(scope, rejected);
-    let initial_value = if should_await { v8::undefined(scope).into() } else { value };
+    let initial_value = if should_await {
+        v8::undefined(scope).into()
+    } else {
+        value
+    };
     for (name, value) in [
-        ("done", done.into()), ("rejected", rejected.into()), ("value", initial_value),
+        ("done", done.into()),
+        ("rejected", rejected.into()),
+        ("value", initial_value),
     ] {
         let key = v8::String::new(scope, name).ok_or("CDP result key allocation failed")?;
         if pending.create_data_property(scope, key.into(), value) != Some(true) {
@@ -405,17 +429,22 @@ fn cdp_result_record<'s>(
     }
     if should_await {
         // Await uses the intrinsic Promise and assimilates thenables.
-        let source = v8::String::new(scope, r#"(async function(value, pending) {
+        let source = v8::String::new(
+            scope,
+            r#"(async function(value, pending) {
             try { pending.value = await value; }
             catch (error) { pending.value = error; pending.rejected = true; }
             pending.done = true;
-        })"#).ok_or("CDP await allocation failed")?;
+        })"#,
+        )
+        .ok_or("CDP await allocation failed")?;
         let function = v8::Script::compile(scope, source, None)
             .and_then(|script| script.run(scope))
             .and_then(|value| v8::Local::<v8::Function>::try_from(value).ok())
             .ok_or("Cannot initialize awaited CDP result")?;
         let receiver = v8::undefined(scope).into();
-        function.call(scope, receiver, &[value, pending.into()])
+        function
+            .call(scope, receiver, &[value, pending.into()])
             .ok_or("Cannot await CDP result")?;
     }
     let pending: v8::Local<v8::Value> = pending.into();
@@ -489,7 +518,10 @@ impl WatchdogToken {
     /// isolate). The caller must then clear the termination flag via
     /// [`ObscuraJsRuntime::cancel_termination`] before the next eval.
     pub fn stop(mut self) -> bool {
-        self.armed.take().map(crate::cdp_watchdog::disarm).unwrap_or(false)
+        self.armed
+            .take()
+            .map(crate::cdp_watchdog::disarm)
+            .unwrap_or(false)
     }
 }
 
@@ -553,10 +585,18 @@ struct IsolateEntry<'a> {
 }
 
 impl<'a> IsolateEntry<'a> {
-    unsafe fn new(isolate: *mut deno_core::v8::Isolate, execution_scope: Option<&'a crate::cdp_watchdog::ExecutionScope>) -> Self {
-        if let Some(scope) = execution_scope { scope.enter(); }
+    unsafe fn new(
+        isolate: *mut deno_core::v8::Isolate,
+        execution_scope: Option<&'a crate::cdp_watchdog::ExecutionScope>,
+    ) -> Self {
+        if let Some(scope) = execution_scope {
+            scope.enter();
+        }
         unsafe { (&mut *isolate).enter() };
-        Self { isolate, execution_scope }
+        Self {
+            isolate,
+            execution_scope,
+        }
     }
 }
 
@@ -678,13 +718,18 @@ impl ObscuraJsRuntime {
     /// guard lives. Every path that touches V8 goes through here; see
     /// [`EnteredRuntime`] for why.
     fn runtime(&mut self) -> EnteredRuntime<'_> {
-        if let Some(scope) = &self.watchdog_scope { scope.enter(); }
+        if let Some(scope) = &self.watchdog_scope {
+            scope.enter();
+        }
         // SAFETY: entering is always sound -- it pushes this isolate onto the
         // current thread's entry stack -- and the guard's `Drop` pops it.
         unsafe {
             self.js_runtime.v8_isolate().enter();
         }
-        EnteredRuntime { runtime: &mut self.js_runtime, execution_scope: self.watchdog_scope.as_ref() }
+        EnteredRuntime {
+            runtime: &mut self.js_runtime,
+            execution_scope: self.watchdog_scope.as_ref(),
+        }
     }
 
     /// Read native isolate statistics without evaluating scripts or forcing GC.
@@ -711,21 +756,37 @@ impl ObscuraJsRuntime {
     }
 
     fn poll_indexed_db_notifications(&mut self) {
-        if !self.state.borrow().indexed_db.has_pending_notifications() { return; }
-        let root_notices = self.state.borrow().indexed_db_owner.as_ref()
-            .map(|owner| owner.take_notices()).unwrap_or_default();
+        if !self.state.borrow().indexed_db.has_pending_notifications() {
+            return;
+        }
+        let root_notices = self
+            .state
+            .borrow()
+            .indexed_db_owner
+            .as_ref()
+            .map(|owner| owner.take_notices())
+            .unwrap_or_default();
         let realms = self.realm_states().borrow().media_realms();
         let mut deliveries = Vec::new();
         if !root_notices.is_empty() {
             deliveries.push((self.runtime().main_context(), root_notices));
         }
         for (context, state) in realms {
-            let notices = state.borrow().indexed_db_owner.as_ref()
-                .map(|owner| owner.take_notices()).unwrap_or_default();
-            if !notices.is_empty() { deliveries.push((context, notices)); }
+            let notices = state
+                .borrow()
+                .indexed_db_owner
+                .as_ref()
+                .map(|owner| owner.take_notices())
+                .unwrap_or_default();
+            if !notices.is_empty() {
+                deliveries.push((context, notices));
+            }
         }
         for (context, notices) in deliveries {
-            let script = format!("globalThis.__obscura_poll_indexeddb({});", serde_json::json!(notices));
+            let script = format!(
+                "globalThis.__obscura_poll_indexeddb({});",
+                serde_json::json!(notices)
+            );
             if let Err(error) = self.eval_in_realm(&context, &script, true) {
                 tracing::warn!("IndexedDB notification failed: {error}");
             }
@@ -768,7 +829,9 @@ impl ObscuraJsRuntime {
             // aborts if a V8 delayed task is posted without one.
             let _tokio_guard = enter_tokio_context();
             let create_lock = if ISOLATE_INITIALIZED.load(std::sync::atomic::Ordering::Acquire)
-                && NEXT_ISOLATE_CREATE_SLOT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 2 != 0 {
+                && NEXT_ISOLATE_CREATE_SLOT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 2
+                    != 0
+            {
                 &ISOLATE_CREATE_SECOND_LOCK
             } else {
                 &ISOLATE_CREATE_LOCK
@@ -796,17 +859,23 @@ impl ObscuraJsRuntime {
                     if !zone.is_empty() && deno_core::v8::icu::set_default_time_zone(zone) {
                         tracing::info!("ICU default time zone pinned to {}", zone);
                     } else if !zone.is_empty() {
-                        tracing::warn!("Ignoring unrecognized OBSCURA_TIMEZONE '{}'; keeping the host zone", zone);
+                        tracing::warn!(
+                            "Ignoring unrecognized OBSCURA_TIMEZONE '{}'; keeping the host zone",
+                            zone
+                        );
                     }
                 }
             }
 
             let mut runtime = JsRuntime::new(RuntimeOptions {
                 extensions: if cfg!(obscura_external_bootstrap) {
-                    vec![deno_core::Extension {
-                        name: "obscura_bootstrap",
-                        ..Default::default()
-                    }, build_extension()]
+                    vec![
+                        deno_core::Extension {
+                            name: "obscura_bootstrap",
+                            ..Default::default()
+                        },
+                        build_extension(),
+                    ]
                 } else {
                     vec![build_extension()]
                 },
@@ -1001,7 +1070,7 @@ impl ObscuraJsRuntime {
         &mut self,
         realm: &deno_core::v8::Global<deno_core::v8::Context>,
     ) {
-        use deno_core::{CONTEXT_STATE_SLOT_INDEX, MODULE_MAP_SLOT_INDEX, v8};
+        use deno_core::{v8, CONTEXT_STATE_SLOT_INDEX, MODULE_MAP_SLOT_INDEX};
 
         let main = self.runtime().main_context();
         let mut entered = self.runtime();
@@ -1330,7 +1399,8 @@ impl ObscuraJsRuntime {
     #[doc(hidden)]
     pub fn has_pending_frame_tasks(&self) -> bool {
         let state = self.state.borrow();
-        !state.pending_frames.is_empty() || !state.pending_frame_messages.is_empty()
+        !state.pending_frames.is_empty()
+            || !state.pending_frame_messages.is_empty()
             || self.realm_states().borrow().has_pending_navigation()
     }
 
@@ -1561,9 +1631,13 @@ impl ObscuraJsRuntime {
     }
 
     pub fn take_pending_navigation(&self) -> Option<(String, String, String)> {
-        self.take_pending_navigation_request().map(|navigation| (
-            navigation.url, navigation.method, String::from_utf8_lossy(&navigation.body).into_owned(),
-        ))
+        self.take_pending_navigation_request().map(|navigation| {
+            (
+                navigation.url,
+                navigation.method,
+                String::from_utf8_lossy(&navigation.body).into_owned(),
+            )
+        })
     }
 
     pub fn take_pending_navigation_request(&self) -> Option<crate::ops::PendingNavigation> {
@@ -1629,8 +1703,14 @@ impl ObscuraJsRuntime {
         self.finish_heap_checked(result)
     }
 
-    fn retain_console_object_in_context(&mut self, object_id: &str, frame_id: u32) -> Result<(), String> {
-        let frame = if frame_id == 0 { None } else {
+    fn retain_console_object_in_context(
+        &mut self,
+        object_id: &str,
+        frame_id: u32,
+    ) -> Result<(), String> {
+        let frame = if frame_id == 0 {
+            None
+        } else {
             Some((frame_id, self.cdp_context(Some(frame_id))?))
         };
         if let Some((_, context)) = &frame {
@@ -1638,31 +1718,52 @@ impl ObscuraJsRuntime {
                 let mut entered = self.runtime();
                 v8::scope_with_context!(scope, entered.v8_isolate(), context.clone());
                 v8::tc_scope!(let scope, scope);
-                let key = v8::String::new(scope, "__obscura_objects").ok_or("Console store allocation failed")?;
+                let key = v8::String::new(scope, "__obscura_objects")
+                    .ok_or("Console store allocation failed")?;
                 let global = scope.get_current_context().global(scope);
-                let objects = global.get(scope, key.into()).and_then(|value| value.to_object(scope))
+                let objects = global
+                    .get(scope, key.into())
+                    .and_then(|value| value.to_object(scope))
                     .ok_or("Console object store unavailable")?;
-                let key = v8::String::new(scope, object_id).ok_or("Console object key allocation failed")?;
-                let value = objects.get(scope, key.into()).ok_or("Console object unavailable")?;
+                let key = v8::String::new(scope, object_id)
+                    .ok_or("Console object key allocation failed")?;
+                let value = objects
+                    .get(scope, key.into())
+                    .ok_or("Console object unavailable")?;
                 let value = v8::Global::new(scope, value);
-                if objects.delete(scope, key.into()) != Some(true) { return Err("Cannot move console object".into()); }
+                if objects.delete(scope, key.into()) != Some(true) {
+                    return Err("Cannot move console object".into());
+                }
                 value
             };
             let mut entered = self.runtime();
             let context = entered.main_context();
             v8::scope_with_context!(scope, entered.v8_isolate(), context);
             v8::tc_scope!(let scope, scope);
-            let key = v8::String::new(scope, "__obscura_objects").ok_or("Console store allocation failed")?;
+            let key = v8::String::new(scope, "__obscura_objects")
+                .ok_or("Console store allocation failed")?;
             let global = scope.get_current_context().global(scope);
-            let objects = global.get(scope, key.into()).and_then(|value| value.to_object(scope))
+            let objects = global
+                .get(scope, key.into())
+                .and_then(|value| value.to_object(scope))
                 .ok_or("Console object store unavailable")?;
-            let key = v8::String::new(scope, object_id).ok_or("Console object key allocation failed")?;
+            let key =
+                v8::String::new(scope, object_id).ok_or("Console object key allocation failed")?;
             let value = v8::Local::new(scope, value);
-            if objects.set(scope, key.into(), value) != Some(true) { return Err("Cannot retain console object".into()); }
+            if objects.set(scope, key.into(), value) != Some(true) {
+                return Err("Cannot retain console object".into());
+            }
         }
-        self.object_store.insert(object_id.to_string(), CdpObjectRecord {
-            retrieval: format!("globalThis.__obscura_objects[{}]", js_string_literal(object_id)), frame,
-        });
+        self.object_store.insert(
+            object_id.to_string(),
+            CdpObjectRecord {
+                retrieval: format!(
+                    "globalThis.__obscura_objects[{}]",
+                    js_string_literal(object_id)
+                ),
+                frame,
+            },
+        );
         Ok(())
     }
 
@@ -1695,29 +1796,43 @@ impl ObscuraJsRuntime {
     }
 
     pub fn get_network_response_body_raw(&self, request_id: &str) -> Option<(Vec<u8>, bool)> {
-        self.state.borrow().network_response_bodies.get(request_id)?.raw_bytes()
+        self.state
+            .borrow()
+            .network_response_bodies
+            .get(request_id)?
+            .raw_bytes()
     }
 
     /// Move retained bodies in completion order before the runtime is suspended.
     pub fn take_network_response_bodies(&self) -> Vec<(String, StoredNetworkResponseBody)> {
-        self.take_cached_network_response_bodies().into_iter()
-            .map(|(id, body)| (id, body.decoded())).collect()
+        self.take_cached_network_response_bodies()
+            .into_iter()
+            .map(|(id, body)| (id, body.decoded()))
+            .collect()
     }
 
     /// Transfer cached bytes without decoding when the page suspends its realm.
     pub fn take_cached_network_response_bodies(&self) -> Vec<(String, CachedNetworkResponseBody)> {
         let mut state = self.state.borrow_mut();
         let order = std::mem::take(&mut state.network_response_body_order);
-        order.into_iter().filter_map(|id| {
-            state.network_response_bodies.remove(&id).map(|body| (id, body))
-        }).collect()
+        order
+            .into_iter()
+            .filter_map(|id| {
+                state
+                    .network_response_bodies
+                    .remove(&id)
+                    .map(|body| (id, body))
+            })
+            .collect()
     }
 
     /// Transfer one response to a CDP stream instead of cloning it in the cache.
     pub fn take_network_response_body_raw(&self, request_id: &str) -> Option<Vec<u8>> {
         let mut state = self.state.borrow_mut();
         let body = state.network_response_bodies.remove(request_id)?;
-        state.network_response_body_order.retain(|id| id != request_id);
+        state
+            .network_response_body_order
+            .retain(|id| id != request_id);
         body.into_bytes()
     }
 
@@ -1837,12 +1952,19 @@ impl ObscuraJsRuntime {
         let realms = self.realm_states().borrow().media_realms();
         #[cfg(feature = "render")]
         {
-            let media = self.state.borrow().render_media
-                .with_reduced_motion(reduce).with_dark_color_scheme(dark);
+            let media = self
+                .state
+                .borrow()
+                .render_media
+                .with_reduced_motion(reduce)
+                .with_dark_color_scheme(dark);
             self.set_render_media(media);
             for (_, state) in &realms {
                 let mut state = state.borrow_mut();
-                let media = state.render_media.with_reduced_motion(reduce).with_dark_color_scheme(dark);
+                let media = state
+                    .render_media
+                    .with_reduced_motion(reduce)
+                    .with_dark_color_scheme(dark);
                 if state.render_media != media {
                     state.render_media = media;
                     state.prepared_render = None;
@@ -2043,7 +2165,11 @@ impl ObscuraJsRuntime {
             )?;
             let resolved = prepared.resolve_scroll_state(tree, scroll, &Default::default());
             return obscura_render::paint_prepared_with_scroll_and_surface_color(
-                tree, &mut prepared, render_resources, &resolved, surface_color,
+                tree,
+                &mut prepared,
+                render_resources,
+                &resolved,
+                surface_color,
             );
         }
         obscura_render::paint_dom_scrolled_at_animation_time_with_surface_color_and_resources(
@@ -2347,7 +2473,8 @@ impl ObscuraJsRuntime {
             return Vec::new();
         };
         if !dom.may_contain_element_named(&html5ever::LocalName::from("img"))
-            && !dom.may_contain_element_named(&html5ever::LocalName::from("video")) {
+            && !dom.may_contain_element_named(&html5ever::LocalName::from("video"))
+        {
             return Vec::new();
         }
         let base_url = document_base_url(&state);
@@ -2356,19 +2483,24 @@ impl ObscuraJsRuntime {
             // Read in place: `get_node` clones the node, and this scan visits
             // every node of the document while only images and videos matter.
             // `Some(Some(profile))` is an image, `Some(None)` a video.
-            let Some(kind) = dom.with_node(id, |node| match node.as_element()?.local.as_ref() {
-                "img" => Some(Some(match node
-                    .get_attribute("crossorigin")
-                    .map(|value| value.trim().to_ascii_lowercase())
-                    .as_deref()
-                {
-                    Some("use-credentials") => crate::ops::ImageRequestProfile::CorsInclude,
-                    Some(_) => crate::ops::ImageRequestProfile::CorsSameOrigin,
-                    None => crate::ops::ImageRequestProfile::NoCorsInclude,
-                })),
-                "video" => Some(None),
-                _ => None,
-            }).flatten() else {
+            let Some(kind) = dom
+                .with_node(id, |node| match node.as_element()?.local.as_ref() {
+                    "img" => Some(Some(
+                        match node
+                            .get_attribute("crossorigin")
+                            .map(|value| value.trim().to_ascii_lowercase())
+                            .as_deref()
+                        {
+                            Some("use-credentials") => crate::ops::ImageRequestProfile::CorsInclude,
+                            Some(_) => crate::ops::ImageRequestProfile::CorsSameOrigin,
+                            None => crate::ops::ImageRequestProfile::NoCorsInclude,
+                        },
+                    )),
+                    "video" => Some(None),
+                    _ => None,
+                })
+                .flatten()
+            else {
                 continue;
             };
             let candidate = match kind {
@@ -2400,11 +2532,19 @@ impl ObscuraJsRuntime {
     /// retained layout/scroll.
     #[cfg(feature = "render")]
     pub fn seed_render_resource(&mut self, url: String, bytes: Option<Vec<u8>>) {
-        Self::seed_shared_render_resource(&mut self.state.borrow_mut(), url, bytes.map(std::sync::Arc::from));
+        Self::seed_shared_render_resource(
+            &mut self.state.borrow_mut(),
+            url,
+            bytes.map(std::sync::Arc::from),
+        );
     }
 
     #[cfg(feature = "render")]
-    fn seed_shared_render_resource(state: &mut ObscuraState, url: String, bytes: Option<std::sync::Arc<[u8]>>) {
+    fn seed_shared_render_resource(
+        state: &mut ObscuraState,
+        url: String,
+        bytes: Option<std::sync::Arc<[u8]>>,
+    ) {
         match bytes {
             Some(bytes) => {
                 state.render_resources.seed_shared(url, bytes);
@@ -2431,14 +2571,27 @@ impl ObscuraJsRuntime {
         profile: crate::ops::ImageRequestProfile,
         bytes: Option<std::sync::Arc<[u8]>>,
     ) {
-        let generation = self.state.borrow().render_resources.html_image_request_generation(&url, profile);
-        Self::seed_shared_render_image_resource_for_request(&mut self.state.borrow_mut(), url, profile, bytes, generation);
+        let generation = self
+            .state
+            .borrow()
+            .render_resources
+            .html_image_request_generation(&url, profile);
+        Self::seed_shared_render_image_resource_for_request(
+            &mut self.state.borrow_mut(),
+            url,
+            profile,
+            bytes,
+            generation,
+        );
     }
 
     #[cfg(feature = "render")]
     fn seed_shared_render_image_resource_for_request(
-        state: &mut ObscuraState, url: String, profile: crate::ops::ImageRequestProfile,
-        bytes: Option<std::sync::Arc<[u8]>>, generation: Option<u64>,
+        state: &mut ObscuraState,
+        url: String,
+        profile: crate::ops::ImageRequestProfile,
+        bytes: Option<std::sync::Arc<[u8]>>,
+        generation: Option<u64>,
     ) {
         match bytes {
             Some(bytes) if obscura_render::image_intrinsic_dimensions(&bytes).is_some() => {
@@ -2456,7 +2609,9 @@ impl ObscuraJsRuntime {
                     crate::ops::invalidate_render_resource_geometry(state);
                 }
             }
-            _ => state.render_resources.seed_image_missing_for_request(url, profile, generation),
+            _ => state
+                .render_resources
+                .seed_image_missing_for_request(url, profile, generation),
         }
     }
 
@@ -2577,10 +2732,12 @@ impl ObscuraJsRuntime {
         self.service_render_resources();
         let (pending, backlog, queued, images) = {
             let mut state = self.state.borrow_mut();
-            (std::mem::take(&mut state.render_resource_in_flight),
+            (
+                std::mem::take(&mut state.render_resource_in_flight),
                 std::mem::take(&mut state.render_resource_backlog),
                 state.render_resources.take_sync_misses(),
-                std::mem::take(&mut state.render_image_in_flight))
+                std::mem::take(&mut state.render_image_in_flight),
+            )
         };
         self.abandon_render_resources();
         let mut state = self.state.borrow_mut();
@@ -2597,18 +2754,35 @@ impl ObscuraJsRuntime {
     /// or protocol command to drive the page's transport.
     #[cfg(feature = "render")]
     pub(crate) async fn load_font_face(
-        shared: &crate::ops::SharedState, parent: Option<&crate::ops::SharedState>, source: &str, base: &str,
+        shared: &crate::ops::SharedState,
+        parent: Option<&crate::ops::SharedState>,
+        source: &str,
+        base: &str,
     ) -> bool {
-        if source.len() > 12 * 1024 * 1024 { return false; }
+        if source.len() > 12 * 1024 * 1024 {
+            return false;
+        }
         let (sources, document, notify) = {
             let state = shared.borrow();
-            let base = if base.is_empty() { document_base_url(&state) } else { Some(base.to_owned()) };
-            let sources = obscura_render::RenderResourceCache::explicit_font_sources(source, base.as_deref());
-            (sources, state.render_resource_tx.clone(), state.render_resource_notify.clone())
+            let base = if base.is_empty() {
+                document_base_url(&state)
+            } else {
+                Some(base.to_owned())
+            };
+            let sources =
+                obscura_render::RenderResourceCache::explicit_font_sources(source, base.as_deref());
+            (
+                sources,
+                state.render_resource_tx.clone(),
+                state.render_resource_notify.clone(),
+            )
         };
         let owner_loading = parent.map(|p| {
             let owner = p.borrow();
-            (owner.render_resource_tx.clone(), owner.render_resource_notify.clone())
+            (
+                owner.render_resource_tx.clone(),
+                owner.render_resource_notify.clone(),
+            )
         });
         for source in sources {
             let url = match source {
@@ -2623,10 +2797,14 @@ impl ObscuraJsRuntime {
                 notified.as_mut().enable();
                 let owner_wake = owner_loading.as_ref().map(|(_, notify)| notify.notified());
                 tokio::pin!(owner_wake);
-                if let Some(wake) = owner_wake.as_mut().as_pin_mut() { wake.enable(); }
+                if let Some(wake) = owner_wake.as_mut().as_pin_mut() {
+                    wake.enable();
+                }
                 let start = {
                     let mut state = shared.borrow_mut();
-                    if !state.render_resource_tx.same_channel(&document) { return false; }
+                    if !state.render_resource_tx.same_channel(&document) {
+                        return false;
+                    }
                     if let Some((owner, (generation, _))) = parent.zip(owner_loading.as_ref()) {
                         if !owner.borrow().render_resource_tx.same_channel(generation) {
                             Self::abandon_shared_render_resources(&mut state);
@@ -2637,14 +2815,24 @@ impl ObscuraJsRuntime {
                         let owner = parent.map(|p| p.borrow());
                         let policy = owner.as_deref().unwrap_or(&state);
                         if !page_render_resource_url_allowed(&state.url, &url)
-                            || policy.blocked_urls.iter().any(|p| crate::ops::url_matches_cdp_pattern(p, &url)) { break; }
+                            || policy
+                                .blocked_urls
+                                .iter()
+                                .any(|p| crate::ops::url_matches_cdp_pattern(p, &url))
+                        {
+                            break;
+                        }
                     }
                     Self::apply_shared_render_results(&mut state, parent);
                     if let Some(valid) = state.render_resources.explicit_font_status(&url) {
-                        if valid { return true; }
+                        if valid {
+                            return true;
+                        }
                         break;
                     }
-                    if !crate::ops::has_page_transport(&state) { break; }
+                    if !crate::ops::has_page_transport(&state) {
+                        break;
+                    }
                     if state.render_resource_in_flight.contains(&request) {
                         joined = true;
                         false
@@ -2659,7 +2847,11 @@ impl ObscuraJsRuntime {
                         false
                     }
                 };
-                if start && Self::start_shared_render_loads(shared, parent, vec![request.clone()]) == 0 { break; }
+                if start
+                    && Self::start_shared_render_loads(shared, parent, vec![request.clone()]) == 0
+                {
+                    break;
+                }
                 if let Some(owner_wake) = owner_wake.as_mut().as_pin_mut() {
                     tokio::select! { _ = notified => {}, _ = owner_wake => {} }
                 } else {
@@ -2719,7 +2911,10 @@ impl ObscuraJsRuntime {
         let (fetcher, limiter) = {
             let owner = parent.map(|p| p.borrow());
             let policy = owner.as_deref().unwrap_or(&state);
-            (crate::ops::RenderResourceFetcher::from_state(policy), policy.render_resource_limiter.clone())
+            (
+                crate::ops::RenderResourceFetcher::from_state(policy),
+                policy.render_resource_limiter.clone(),
+            )
         };
         let initiator = url::Url::parse(&state.url).ok();
         if !crate::ops::has_page_transport(&state) || initiator.is_none() {
@@ -2735,85 +2930,92 @@ impl ObscuraJsRuntime {
         let tx = state.render_resource_tx.clone();
         let notify = state.render_resource_notify.clone();
         let started = requests.len();
-        let requests: Vec<_> = requests.into_iter().map(|(url, profile, is_font)| {
-            let image_generation = profile.and_then(|profile| state.render_resources.begin_html_image_request(&url, profile));
-            (url, profile, is_font, image_generation)
-        }).collect();
+        let requests: Vec<_> = requests
+            .into_iter()
+            .map(|(url, profile, is_font)| {
+                let image_generation = profile.and_then(|profile| {
+                    state
+                        .render_resources
+                        .begin_html_image_request(&url, profile)
+                });
+                (url, profile, is_font, image_generation)
+            })
+            .collect();
         let task = tokio::spawn(async move {
             use deno_core::futures::StreamExt as _;
             let loads = deno_core::futures::stream::iter(requests.into_iter().map(
                 |(raw, profile, is_font, image_request_generation)| {
-                let fetcher = fetcher.clone();
-                let initiator = initiator.clone();
-                let limiter = limiter.clone();
-                let fallback = (raw.clone(), profile, is_font);
-                let load = async move {
-                    // Every load of this page waits for the same permits, so
-                    // repeated scans cannot multiply the request rate.
-                    let _permit = limiter.acquire_owned().await.ok();
-                    let parsed = match url::Url::parse(&raw) {
-                        Ok(parsed) => parsed,
-                        Err(_) => {
-                            return crate::ops::RenderResourceLoad {
+                    let fetcher = fetcher.clone();
+                    let initiator = initiator.clone();
+                    let limiter = limiter.clone();
+                    let fallback = (raw.clone(), profile, is_font);
+                    let load = async move {
+                        // Every load of this page waits for the same permits, so
+                        // repeated scans cannot multiply the request rate.
+                        let _permit = limiter.acquire_owned().await.ok();
+                        let parsed = match url::Url::parse(&raw) {
+                            Ok(parsed) => parsed,
+                            Err(_) => {
+                                return crate::ops::RenderResourceLoad {
+                                    generation,
+                                    url: raw,
+                                    profile,
+                                    image_request_generation,
+                                    is_font,
+                                    response: None,
+                                    network_event: None,
+                                };
+                            }
+                        };
+                        let kind = if is_font {
+                            obscura_net::ResourceType::Font
+                        } else {
+                            obscura_net::ResourceType::Image
+                        };
+                        let mut request = ResourceRequest::subresource(kind, &initiator);
+                        match profile {
+                            Some(crate::ops::ImageRequestProfile::CorsSameOrigin) => {
+                                request.mode = RequestMode::Cors;
+                                request.credentials = RequestCredentials::SameOrigin;
+                            }
+                            Some(crate::ops::ImageRequestProfile::CorsInclude) => {
+                                request.mode = RequestMode::Cors;
+                                request.credentials = RequestCredentials::Include;
+                            }
+                            _ => {}
+                        }
+                        let (response, network_event) = fetcher.fetch(&parsed, request).await;
+                        crate::ops::RenderResourceLoad {
+                            generation,
+                            url: raw,
+                            profile,
+                            image_request_generation,
+                            is_font,
+                            network_event: network_event.map(Box::new),
+                            response: response.map(|response| crate::ops::RenderResourceResponse {
+                                url: response.url.to_string(),
+                                status: response.status,
+                                headers: response.headers,
+                                body: std::sync::Arc::from(response.body),
+                            }),
+                        }
+                    };
+                    // One failing load must not strand the rest of the batch: an
+                    // in-flight entry without a result would keep waiters waiting.
+                    use deno_core::futures::FutureExt as _;
+                    std::panic::AssertUnwindSafe(load)
+                        .catch_unwind()
+                        .map(move |outcome| {
+                            outcome.unwrap_or_else(|_| crate::ops::RenderResourceLoad {
                                 generation,
-                                url: raw,
-                                profile,
+                                url: fallback.0,
+                                profile: fallback.1,
                                 image_request_generation,
-                                is_font,
+                                is_font: fallback.2,
                                 response: None,
                                 network_event: None,
-                                };
-                        }
-                    };
-                    let kind = if is_font {
-                        obscura_net::ResourceType::Font
-                    } else {
-                        obscura_net::ResourceType::Image
-                    };
-                    let mut request = ResourceRequest::subresource(kind, &initiator);
-                    match profile {
-                        Some(crate::ops::ImageRequestProfile::CorsSameOrigin) => {
-                            request.mode = RequestMode::Cors;
-                            request.credentials = RequestCredentials::SameOrigin;
-                        }
-                        Some(crate::ops::ImageRequestProfile::CorsInclude) => {
-                            request.mode = RequestMode::Cors;
-                            request.credentials = RequestCredentials::Include;
-                        }
-                        _ => {}
-                    }
-                    let (response, network_event) = fetcher.fetch(&parsed, request).await;
-                    crate::ops::RenderResourceLoad {
-                        generation,
-                        url: raw,
-                        profile,
-                        image_request_generation,
-                        is_font,
-                        network_event: network_event.map(Box::new),
-                        response: response.map(|response| crate::ops::RenderResourceResponse {
-                            url: response.url.to_string(),
-                            status: response.status,
-                            headers: response.headers,
-                            body: std::sync::Arc::from(response.body),
-                        }),
-                    }
-                };
-                // One failing load must not strand the rest of the batch: an
-                // in-flight entry without a result would keep waiters waiting.
-                use deno_core::futures::FutureExt as _;
-                std::panic::AssertUnwindSafe(load)
-                    .catch_unwind()
-                    .map(move |outcome| {
-                        outcome.unwrap_or_else(|_| crate::ops::RenderResourceLoad {
-                            generation,
-                            url: fallback.0,
-                            profile: fallback.1,
-                            image_request_generation,
-                            is_font: fallback.2,
-                            response: None,
-                            network_event: None,
+                            })
                         })
-                    })
                 },
             ))
             .buffer_unordered(crate::ops::RENDER_RESOURCE_CONCURRENCY);
@@ -2884,7 +3086,10 @@ impl ObscuraJsRuntime {
     }
 
     #[cfg(feature = "render")]
-    fn apply_shared_render_results(state: &mut ObscuraState, parent: Option<&crate::ops::SharedState>) -> usize {
+    fn apply_shared_render_results(
+        state: &mut ObscuraState,
+        parent: Option<&crate::ops::SharedState>,
+    ) -> usize {
         let loads = {
             let mut loads = Vec::new();
             while let Ok(load) = state.render_resource_rx.try_recv() {
@@ -2901,20 +3106,23 @@ impl ObscuraJsRuntime {
                 tracing::debug!(url = %load.url, "discarded render resource load of a retired document");
                 continue;
             }
-            state.render_resource_in_flight.remove(&(
-                load.url.clone(),
-                load.profile,
-                load.is_font,
-            ));
+            state
+                .render_resource_in_flight
+                .remove(&(load.url.clone(), load.profile, load.is_font));
             let intercepted = load.network_event.is_some();
             if let Some(event) = load.network_event {
                 let mut owner = parent.map(|p| p.borrow_mut());
-                crate::ops::record_network_completion(owner.as_deref_mut().unwrap_or(state), *event, |_| {
-                    match &load.response {
-                        Some(response) => crate::ops::CachedNetworkResponseBody::raw(&response.body, response.headers.get("content-type").map(String::as_str)),
+                crate::ops::record_network_completion(
+                    owner.as_deref_mut().unwrap_or(state),
+                    *event,
+                    |_| match &load.response {
+                        Some(response) => crate::ops::CachedNetworkResponseBody::raw(
+                            &response.body,
+                            response.headers.get("content-type").map(String::as_str),
+                        ),
                         None => crate::ops::CachedNetworkResponseBody::raw(&[], None),
-                    }
-                });
+                    },
+                );
             }
             let is_font = load.is_font;
             let bytes = match &load.response {
@@ -2931,12 +3139,21 @@ impl ObscuraJsRuntime {
                     crate::ops::invalidate_render_resource_geometry(state);
                 }
                 (None, None) if is_font => state.render_resources.seed_font_missing(load.url),
-                (Some(profile), bytes) => Self::seed_shared_render_image_resource_for_request(state, load.url, profile, bytes, load.image_request_generation),
+                (Some(profile), bytes) => Self::seed_shared_render_image_resource_for_request(
+                    state,
+                    load.url,
+                    profile,
+                    bytes,
+                    load.image_request_generation,
+                ),
                 (None, bytes) => Self::seed_shared_render_resource(state, load.url, bytes),
             }
             if let Some(response) = load.response.filter(|_| !intercepted) {
                 let mut owner = parent.map(|p| p.borrow_mut());
-                owner.as_deref_mut().unwrap_or(state).render_resource_events
+                owner
+                    .as_deref_mut()
+                    .unwrap_or(state)
+                    .render_resource_events
                     .push(crate::ops::RenderResourceEvent { is_font, response });
             }
         }
@@ -2970,7 +3187,10 @@ impl ObscuraJsRuntime {
     /// Run __obscura_init() after all per-page properties (UA, platform, stealth, etc.)
     /// have been set. Must be called once per page setup, after all set_* methods.
     pub fn run_page_init(&mut self) {
-        self.state.borrow_mut().navigation_timing.record("domLoading");
+        self.state
+            .borrow_mut()
+            .navigation_timing
+            .record("domLoading");
         let _ = self.execute_script_with_timeout(
             "<obscura:page-init>",
             "globalThis.__obscura_init();",
@@ -2988,7 +3208,11 @@ impl ObscuraJsRuntime {
     }
 
     pub fn document_is_incomplete(&self) -> bool {
-        self.state.borrow().dom.as_ref().is_some_and(DomTree::is_document_incomplete)
+        self.state
+            .borrow()
+            .dom
+            .as_ref()
+            .is_some_and(DomTree::is_document_incomplete)
     }
 
     pub fn navigation_timing(&self) -> crate::ops::NavigationTiming {
@@ -3054,9 +3278,13 @@ impl ObscuraJsRuntime {
         let update: (String, usize, usize, bool, usize, Vec<String>) =
             deno_core::serde_v8::from_v8(scope, value).map_err(|error| error.to_string())?;
         Ok(HistoryUpdate::Entries {
-            url: update.0, start: document_start, index: update.1,
-            old_length: update.2, truncate_forward: update.3,
-            first: update.4, urls: update.5,
+            url: update.0,
+            start: document_start,
+            index: update.1,
+            old_length: update.2,
+            truncate_forward: update.3,
+            first: update.4,
+            urls: update.5,
         })
     }
 
@@ -3083,7 +3311,13 @@ impl ObscuraJsRuntime {
         await_timeout_ms: u64,
     ) -> Result<RemoteObjectInfo, String> {
         let evaluation = self.start_cdp_evaluation(expression, return_by_value, await_promise)?;
-        self.await_cdp_evaluation(evaluation, return_by_value, await_timeout_ms, "Runtime.evaluate").await
+        self.await_cdp_evaluation(
+            evaluation,
+            return_by_value,
+            await_timeout_ms,
+            "Runtime.evaluate",
+        )
+        .await
     }
 
     #[doc(hidden)]
@@ -3098,7 +3332,10 @@ impl ObscuraJsRuntime {
 
     fn cdp_context(&mut self, frame_id: Option<u32>) -> Result<v8::Global<v8::Context>, String> {
         match frame_id {
-            Some(id) => self.realm_states().borrow().context(id)
+            Some(id) => self
+                .realm_states()
+                .borrow()
+                .context(id)
                 .ok_or_else(|| "Execution context was destroyed".to_string()),
             None => Ok(self.runtime().main_context()),
         }
@@ -3120,10 +3357,22 @@ impl ObscuraJsRuntime {
             let mut entered = self.runtime();
             v8::scope_with_context!(scope, entered.v8_isolate(), context.clone());
             v8::tc_scope!(let scope, scope);
-            let source = v8::String::new(scope, expression).ok_or("CDP source allocation failed")?;
-            let name = v8::String::new(scope, "<eval-remote>").ok_or("CDP origin allocation failed")?;
+            let source =
+                v8::String::new(scope, expression).ok_or("CDP source allocation failed")?;
+            let name =
+                v8::String::new(scope, "<eval-remote>").ok_or("CDP origin allocation failed")?;
             let origin = v8::ScriptOrigin::new(
-                scope, name.into(), 0, 0, false, 0, None, false, false, false, None,
+                scope,
+                name.into(),
+                0,
+                0,
+                false,
+                0,
+                None,
+                false,
+                false,
+                false,
+                None,
             );
             let result = v8::Script::compile(scope, source, Some(&origin))
                 .and_then(|script| script.run(scope));
@@ -3132,7 +3381,8 @@ impl ObscuraJsRuntime {
                 return Err("JS error: Uncaught Error: execution terminated".to_string());
             }
             let rejected = result.is_none();
-            let value = result.or_else(|| scope.exception())
+            let value = result
+                .or_else(|| scope.exception())
                 .ok_or("CDP evaluation failed without an exception")?;
             scope.reset();
             cdp_result_record(scope, value, rejected, await_promise)
@@ -3141,13 +3391,18 @@ impl ObscuraJsRuntime {
         self.pending_cdp_evaluations.insert(oid.clone(), record);
         let pending = PendingCdpEvaluation {
             object_id: oid,
-            recipe: if return_by_value || frame_id.is_some() { None } else { Some(expression.to_string()) },
+            recipe: if return_by_value || frame_id.is_some() {
+                None
+            } else {
+                Some(expression.to_string())
+            },
             frame: frame_id.map(|id| (id, context)),
         };
         if await_promise {
             Ok(CdpEvaluation::Pending(pending))
         } else {
-            self.finish_cdp_evaluation(pending, return_by_value).map(CdpEvaluation::Complete)
+            self.finish_cdp_evaluation(pending, return_by_value)
+                .map(CdpEvaluation::Complete)
         }
     }
 
@@ -3179,8 +3434,20 @@ impl ObscuraJsRuntime {
         await_promise: bool,
         await_timeout_ms: u64,
     ) -> Result<RemoteObjectInfo, String> {
-        let evaluation = self.start_cdp_call(function_declaration, object_id, arguments, return_by_value, await_promise)?;
-        self.await_cdp_evaluation(evaluation, return_by_value, await_timeout_ms, "Runtime.callFunctionOn").await
+        let evaluation = self.start_cdp_call(
+            function_declaration,
+            object_id,
+            arguments,
+            return_by_value,
+            await_promise,
+        )?;
+        self.await_cdp_evaluation(
+            evaluation,
+            return_by_value,
+            await_timeout_ms,
+            "Runtime.callFunctionOn",
+        )
+        .await
     }
 
     #[doc(hidden)]
@@ -3193,7 +3460,12 @@ impl ObscuraJsRuntime {
         await_promise: bool,
     ) -> Result<CdpEvaluation, String> {
         self.start_cdp_call_in_frame(
-            None, function_declaration, object_id, arguments, return_by_value, await_promise,
+            None,
+            function_declaration,
+            object_id,
+            arguments,
+            return_by_value,
+            await_promise,
         )
     }
 
@@ -3209,7 +3481,9 @@ impl ObscuraJsRuntime {
     ) -> Result<CdpEvaluation, String> {
         if let Some(object_id) = object_id {
             self.validate_cdp_object_context(object_id)?;
-            let object_frame = self.object_store.get(object_id)
+            let object_frame = self
+                .object_store
+                .get(object_id)
                 .and_then(|record| record.frame.as_ref().map(|(id, _)| *id));
             if frame_id.is_some() && frame_id != object_frame {
                 return Err("Object belongs to a different execution context".into());
@@ -3233,7 +3507,9 @@ impl ObscuraJsRuntime {
             let value: v8::Local<v8::Value> = global.into();
             v8::Global::new(scope, value)
         };
-        let arguments = arguments.iter().map(|argument| self.cdp_call_argument(argument, &context, object_context_id))
+        let arguments = arguments
+            .iter()
+            .map(|argument| self.cdp_call_argument(argument, &context, object_context_id))
             .collect::<Result<Vec<_>, _>>()?;
         let oid = self.make_oid(object_context_id);
         let record = (|| {
@@ -3241,21 +3517,24 @@ impl ObscuraJsRuntime {
             v8::scope_with_context!(scope, entered.v8_isolate(), context.clone());
             v8::tc_scope!(let scope, scope);
             let receiver = v8::Local::new(scope, &receiver);
-            let arguments = arguments.iter().map(|argument| v8::Local::new(scope, argument))
+            let arguments = arguments
+                .iter()
+                .map(|argument| v8::Local::new(scope, argument))
                 .collect::<Vec<_>>();
             let source = v8::String::new(scope, &format!("(\n{function_declaration}\n)"))
                 .ok_or("CDP function allocation failed")?;
             let result = v8::Script::compile(scope, source, None)
                 .and_then(|script| script.run(scope))
-                .and_then(|value| {
-                    match v8::Local::<v8::Function>::try_from(value) {
-                        Ok(function) => function.call(scope, receiver, &arguments),
-                        Err(_) => {
-                            let message = v8::String::new(scope, "Given expression does not evaluate to a function")?;
-                            let error = v8::Exception::type_error(scope, message);
-                            scope.throw_exception(error);
-                            None
-                        }
+                .and_then(|value| match v8::Local::<v8::Function>::try_from(value) {
+                    Ok(function) => function.call(scope, receiver, &arguments),
+                    Err(_) => {
+                        let message = v8::String::new(
+                            scope,
+                            "Given expression does not evaluate to a function",
+                        )?;
+                        let error = v8::Exception::type_error(scope, message);
+                        scope.throw_exception(error);
+                        None
                     }
                 });
             if scope.is_execution_terminating() {
@@ -3263,7 +3542,8 @@ impl ObscuraJsRuntime {
                 return Err("JS error: Uncaught Error: execution terminated".into());
             }
             let rejected = result.is_none();
-            let value = result.or_else(|| scope.exception())
+            let value = result
+                .or_else(|| scope.exception())
                 .ok_or("CDP call failed without an exception")?;
             scope.reset();
             cdp_result_record(scope, value, rejected, await_promise)
@@ -3271,40 +3551,59 @@ impl ObscuraJsRuntime {
         let record = self.finish_heap_checked(record)?;
         self.pending_cdp_evaluations.insert(oid.clone(), record);
         let pending = PendingCdpEvaluation {
-            object_id: oid, recipe: None, frame: frame_id.map(|id| (id, context)),
+            object_id: oid,
+            recipe: None,
+            frame: frame_id.map(|id| (id, context)),
         };
         if await_promise {
             Ok(CdpEvaluation::Pending(pending))
         } else {
-            self.finish_cdp_evaluation(pending, return_by_value).map(CdpEvaluation::Complete)
+            self.finish_cdp_evaluation(pending, return_by_value)
+                .map(CdpEvaluation::Complete)
         }
     }
 
     #[doc(hidden)]
     pub fn has_cdp_evaluation(&self, pending: &PendingCdpEvaluation) -> bool {
-        self.pending_cdp_evaluations.contains_key(&pending.object_id)
+        self.pending_cdp_evaluations
+            .contains_key(&pending.object_id)
             && pending.frame.as_ref().is_none_or(|(id, context)| {
                 self.realm_states().borrow().context(*id).as_ref() == Some(context)
             })
     }
 
     fn has_ready_cdp_evaluations(&mut self) -> bool {
-        if self.pending_cdp_evaluations.is_empty() { return false; }
+        if self.pending_cdp_evaluations.is_empty() {
+            return false;
+        }
         let records: Vec<_> = self.pending_cdp_evaluations.values().cloned().collect();
         let mut entered = self.runtime();
         let context = entered.main_context();
         v8::scope_with_context!(scope, entered.v8_isolate(), context);
-        let Some(key) = v8::String::new(scope, "done") else { return false; };
+        let Some(key) = v8::String::new(scope, "done") else {
+            return false;
+        };
         records.into_iter().any(|record| {
-            let Ok(record) = v8::Local::<v8::Object>::try_from(v8::Local::new(scope, record)) else { return false; };
-            record.get(scope, key.into()).is_some_and(|value| value.is_true())
+            let Ok(record) = v8::Local::<v8::Object>::try_from(v8::Local::new(scope, record))
+            else {
+                return false;
+            };
+            record
+                .get(scope, key.into())
+                .is_some_and(|value| value.is_true())
         })
     }
 
     #[doc(hidden)]
     pub fn cdp_evaluation_ready(&mut self, pending: &PendingCdpEvaluation) -> bool {
-        if !self.has_cdp_evaluation(pending) { return false; }
-        let Some(record) = self.pending_cdp_evaluations.get(&pending.object_id).cloned() else {
+        if !self.has_cdp_evaluation(pending) {
+            return false;
+        }
+        let Some(record) = self
+            .pending_cdp_evaluations
+            .get(&pending.object_id)
+            .cloned()
+        else {
             return false;
         };
         let mut entered = self.runtime();
@@ -3313,8 +3612,12 @@ impl ObscuraJsRuntime {
         let Ok(record) = v8::Local::<v8::Object>::try_from(v8::Local::new(scope, record)) else {
             return false;
         };
-        let Some(key) = v8::String::new(scope, "done") else { return false; };
-        record.get(scope, key.into()).is_some_and(|value| value.is_true())
+        let Some(key) = v8::String::new(scope, "done") else {
+            return false;
+        };
+        record
+            .get(scope, key.into())
+            .is_some_and(|value| value.is_true())
     }
 
     #[doc(hidden)]
@@ -3324,7 +3627,9 @@ impl ObscuraJsRuntime {
         return_by_value: bool,
     ) -> Result<RemoteObjectInfo, String> {
         let oid = pending.object_id;
-        let record = self.pending_cdp_evaluations.remove(&oid)
+        let record = self
+            .pending_cdp_evaluations
+            .remove(&oid)
             .ok_or("Evaluation result unavailable")?;
         if pending.frame.as_ref().is_some_and(|(id, context)| {
             self.realm_states().borrow().context(*id).as_ref() != Some(context)
@@ -3339,18 +3644,30 @@ impl ObscuraJsRuntime {
             let record = v8::Local::<v8::Object>::try_from(v8::Local::new(scope, record))
                 .map_err(|_| "Invalid evaluation record")?;
             let done_key = v8::String::new(scope, "done").ok_or("Cannot read evaluation result")?;
-            if !record.get(scope, done_key.into()).is_some_and(|value| value.is_true()) {
+            if !record
+                .get(scope, done_key.into())
+                .is_some_and(|value| value.is_true())
+            {
                 return Err("Evaluation result unavailable".into());
             }
-            let rejected_key = v8::String::new(scope, "rejected").ok_or("Cannot read evaluation result")?;
-            let rejected = record.get(scope, rejected_key.into()).is_some_and(|value| value.is_true());
-            let value_key = v8::String::new(scope, "value").ok_or("Cannot read evaluation result")?;
-            let value = record.get(scope, value_key.into()).ok_or("Cannot read evaluation result")?;
+            let rejected_key =
+                v8::String::new(scope, "rejected").ok_or("Cannot read evaluation result")?;
+            let rejected = record
+                .get(scope, rejected_key.into())
+                .is_some_and(|value| value.is_true());
+            let value_key =
+                v8::String::new(scope, "value").ok_or("Cannot read evaluation result")?;
+            let value = record
+                .get(scope, value_key.into())
+                .ok_or("Cannot read evaluation result")?;
             if !return_by_value || rejected {
-                let objects_key = v8::String::new(scope, "__obscura_objects").ok_or("Cannot store evaluation result")?;
+                let objects_key = v8::String::new(scope, "__obscura_objects")
+                    .ok_or("Cannot store evaluation result")?;
                 let global = scope.get_current_context().global(scope);
-                let objects = global.get(scope, objects_key.into())
-                    .and_then(|value| value.to_object(scope)).ok_or("Cannot store evaluation result")?;
+                let objects = global
+                    .get(scope, objects_key.into())
+                    .and_then(|value| value.to_object(scope))
+                    .ok_or("Cannot store evaluation result")?;
                 let key = v8::String::new(scope, &oid).ok_or("Cannot store evaluation result")?;
                 if objects.set(scope, key.into(), value) != Some(true) {
                     return Err("Cannot store evaluation result".into());
@@ -3358,41 +3675,60 @@ impl ObscuraJsRuntime {
             }
             (v8::Global::new(scope, value), rejected)
         };
-        if return_by_value && !rejected { return self.v8_to_cdp_value(value); }
+        if return_by_value && !rejected {
+            return self.v8_to_cdp_value(value);
+        }
         let meta = if let Some((_, context)) = &pending.frame {
             let result = (|| {
                 let mut entered = self.runtime();
                 v8::scope_with_context!(scope, entered.v8_isolate(), context.clone());
                 v8::tc_scope!(let scope, scope);
-                let source = format!("(function(value) {{ return {}; }})", Self::meta_extract_js("value"));
-                let source = v8::String::new(scope, &source).ok_or("CDP metadata allocation failed")?;
+                let source = format!(
+                    "(function(value) {{ return {}; }})",
+                    Self::meta_extract_js("value")
+                );
+                let source =
+                    v8::String::new(scope, &source).ok_or("CDP metadata allocation failed")?;
                 let function = v8::Script::compile(scope, source, None)
                     .and_then(|script| script.run(scope))
                     .and_then(|value| v8::Local::<v8::Function>::try_from(value).ok())
                     .ok_or_else(|| exception_text(scope))?;
                 let value = v8::Local::new(scope, &value);
                 let receiver = v8::undefined(scope).into();
-                let result = function.call(scope, receiver, &[value])
+                let result = function
+                    .call(scope, receiver, &[value])
                     .ok_or_else(|| exception_text(scope))?;
                 Ok(v8::Global::new(scope, result))
             })();
             self.finish_heap_checked(result)?
         } else {
             self.execute_runtime_script(
-                "<readMeta>", Self::meta_extract_js(&format!("globalThis.__obscura_objects[{}]", js_string_literal(&oid))),
-            ).map_err(|e| format!("JS error: {e}"))?
+                "<readMeta>",
+                Self::meta_extract_js(&format!(
+                    "globalThis.__obscura_objects[{}]",
+                    js_string_literal(&oid)
+                )),
+            )
+            .map_err(|e| format!("JS error: {e}"))?
         };
         let meta = self.v8_to_json(meta)?;
         let meta = if let serde_json::Value::String(value) = &meta {
             serde_json::from_str(value).unwrap_or(meta)
-        } else { meta };
+        } else {
+            meta
+        };
         let mut info = self.finish_cdp_result(&meta, &oid)?;
         info.thrown = rejected;
         if info.object_id.is_some() {
-            self.object_store.get_mut(&oid).ok_or("Cannot store evaluation context")?.frame = pending.frame;
+            self.object_store
+                .get_mut(&oid)
+                .ok_or("Cannot store evaluation context")?
+                .frame = pending.frame;
         }
         if !rejected && info.object_id.is_some() {
-            if let Some(recipe) = pending.recipe { self.evaluation_recipes.insert(oid, recipe); }
+            if let Some(recipe) = pending.recipe {
+                self.evaluation_recipes.insert(oid, recipe);
+            }
         }
         Ok(info)
     }
@@ -3413,9 +3749,14 @@ impl ObscuraJsRuntime {
             CdpEvaluation::Complete(info) => return Ok(info),
             CdpEvaluation::Pending(pending) => pending,
         };
-        if !self.resolve_promises_until(|rt| rt.cdp_evaluation_ready(&pending), timeout_ms).await {
+        if !self
+            .resolve_promises_until(|rt| rt.cdp_evaluation_ready(&pending), timeout_ms)
+            .await
+        {
             self.cancel_cdp_evaluation(pending);
-            return Err(format!("{method} promise did not settle within {timeout_ms}ms"));
+            return Err(format!(
+                "{method} promise did not settle within {timeout_ms}ms"
+            ));
         }
         self.finish_cdp_evaluation(pending, return_by_value)
     }
@@ -3440,7 +3781,8 @@ impl ObscuraJsRuntime {
         let oid = self.make_oid(Some(self.cdp_context_id));
         let code = format!(
             "globalThis.__obscura_objects[{}] = ({});",
-            js_string_literal(&oid), js_expression,
+            js_string_literal(&oid),
+            js_expression,
         );
         self.execute_runtime_script("<store>", code)
             .map_err(|e| format!("Store error: {}", e))?;
@@ -3485,15 +3827,21 @@ impl ObscuraJsRuntime {
     #[doc(hidden)]
     pub fn validate_cdp_object_context(&self, object_id: &str) -> Result<(), String> {
         let record = self.object_store.get(object_id);
-        if record.is_none() && !self.evaluation_recipes.contains_key(object_id)
+        if record.is_none()
+            && !self.evaluation_recipes.contains_key(object_id)
             && !object_id.strip_prefix("node-").is_some_and(|id| {
-                !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()) && id.parse::<u32>().is_ok()
+                !id.is_empty()
+                    && id.bytes().all(|byte| byte.is_ascii_digit())
+                    && id.parse::<u32>().is_ok()
             })
         {
             return Err("Could not find object with given id".into());
         }
-        if record.and_then(|record| record.frame.as_ref())
-            .is_some_and(|(id, context)| self.realm_states().borrow().context(*id).as_ref() != Some(context))
+        if record
+            .and_then(|record| record.frame.as_ref())
+            .is_some_and(|(id, context)| {
+                self.realm_states().borrow().context(*id).as_ref() != Some(context)
+            })
         {
             return Err("Execution context was destroyed".into());
         }
@@ -3507,13 +3855,26 @@ impl ObscuraJsRuntime {
     }
 
     #[doc(hidden)]
-    pub fn register_cdp_property_object(&mut self, parent_id: &str, object_id: &str) -> Result<(), String> {
+    pub fn register_cdp_property_object(
+        &mut self,
+        parent_id: &str,
+        object_id: &str,
+    ) -> Result<(), String> {
         self.validate_cdp_object_context(parent_id)?;
-        let frame = self.object_store.get(parent_id).and_then(|record| record.frame.clone());
-        self.object_store.insert(object_id.to_string(), CdpObjectRecord {
-            retrieval: format!("globalThis.__obscura_objects[{}]", js_string_literal(object_id)),
-            frame,
-        });
+        let frame = self
+            .object_store
+            .get(parent_id)
+            .and_then(|record| record.frame.clone());
+        self.object_store.insert(
+            object_id.to_string(),
+            CdpObjectRecord {
+                retrieval: format!(
+                    "globalThis.__obscura_objects[{}]",
+                    js_string_literal(object_id)
+                ),
+                frame,
+            },
+        );
         Ok(())
     }
 
@@ -3526,7 +3887,10 @@ impl ObscuraJsRuntime {
     }
 
     pub fn release_object_group(&mut self) {
-        let _ = self.execute_runtime_script("<releaseGroup>", "globalThis.__obscura_objects = {};".to_string());
+        let _ = self.execute_runtime_script(
+            "<releaseGroup>",
+            "globalThis.__obscura_objects = {};".to_string(),
+        );
         self.object_store.clear();
         self.evaluation_recipes.clear();
     }
@@ -3539,7 +3903,9 @@ impl ObscuraJsRuntime {
     }
 
     pub fn restore_cdp_object_state(&mut self, state: CdpObjectState) {
-        if state.object_namespace != 0 { self.object_namespace = state.object_namespace; }
+        if state.object_namespace != 0 {
+            self.object_namespace = state.object_namespace;
+        }
         self.evaluation_recipes = state.evaluation_recipes;
     }
     pub async fn load_module(&mut self, url: &str, budget_ms: u64) -> Result<(), String> {
@@ -3571,9 +3937,11 @@ impl ObscuraJsRuntime {
         // the first import edge.
         // The caller sizes the budget: short for enhancement modules on an
         // already-rendered page, full for an unmounted SPA shell (#205).
-        let load = entered_runtime_future(&mut self.js_runtime, self.watchdog_scope.clone(), |runtime| {
-            runtime.load_side_es_module(&specifier)
-        });
+        let load = entered_runtime_future(
+            &mut self.js_runtime,
+            self.watchdog_scope.clone(),
+            |runtime| runtime.load_side_es_module(&specifier),
+        );
         let module_id = match tokio::time::timeout(budget, load).await {
             Ok(Ok(id)) => id,
             Ok(Err(e)) => return Err(format!("Module load error: {}", e)),
@@ -3715,12 +4083,16 @@ impl ObscuraJsRuntime {
             .unwrap_or_else(|_| deno_core::ModuleSpecifier::parse("about:blank").unwrap());
         let loaded_start = self.loaded_module_specifiers.borrow().len();
 
-        let load = entered_runtime_future(&mut self.js_runtime, self.watchdog_scope.clone(), |runtime| {
-            runtime.load_side_es_module_from_code(
-                &specifier,
-                deno_core::ModuleCodeString::from(code.to_string()),
-            )
-        });
+        let load = entered_runtime_future(
+            &mut self.js_runtime,
+            self.watchdog_scope.clone(),
+            |runtime| {
+                runtime.load_side_es_module_from_code(
+                    &specifier,
+                    deno_core::ModuleCodeString::from(code.to_string()),
+                )
+            },
+        );
         let module_id = match tokio::time::timeout(budget, load).await {
             Ok(Ok(id)) => id,
             Ok(Err(e)) => return Err(format!("Inline module load error: {}", e)),
@@ -3805,13 +4177,16 @@ impl ObscuraJsRuntime {
         // Exact source matching also protects same-URL, same-length edits that
         // V8's cache validation alone does not identify. Internal/eval snippets
         // and opaque document origins do not enter this process-wide cache.
-        let cache_origin = (source.len() >= 4096 && source.len() <= CLASSIC_CODE_CACHE_BYTES / 2
+        let cache_origin = (source.len() >= 4096
+            && source.len() <= CLASSIC_CODE_CACHE_BYTES / 2
             && url::Url::parse(name).is_ok_and(|url| matches!(url.scheme(), "http" | "https")))
-            .then(|| url::Url::parse(&self.state.borrow().url).ok())
-            .flatten()
-            .filter(|url| matches!(url.scheme(), "http" | "https"))
-            .map(|url| url.origin().ascii_serialization());
-        let cached = cache_origin.as_deref().and_then(|origin| cached_classic_code(origin, name, source));
+        .then(|| url::Url::parse(&self.state.borrow().url).ok())
+        .flatten()
+        .filter(|url| matches!(url.scheme(), "http" | "https"))
+        .map(|url| url.origin().ascii_serialization());
+        let cached = cache_origin
+            .as_deref()
+            .and_then(|origin| cached_classic_code(origin, name, source));
         let source_text = source;
         // JsRuntime::execute_script in deno_core 0.350 restricts `name` to a
         // &'static str. Browser script URLs are runtime data, and V8 uses this
@@ -3844,13 +4219,20 @@ impl ObscuraJsRuntime {
             v8::tc_scope!(let tc_scope, scope);
             let mut compilation = match cached.as_deref() {
                 Some(bytes) => v8::script_compiler::Source::new_with_cached_data(
-                    source, Some(&origin), v8::script_compiler::CachedData::new(bytes)),
+                    source,
+                    Some(&origin),
+                    v8::script_compiler::CachedData::new(bytes),
+                ),
                 None => v8::script_compiler::Source::new(source, Some(&origin)),
             };
             let script = v8::script_compiler::compile(
-                tc_scope, &mut compilation,
-                if cached.is_some() { v8::script_compiler::CompileOptions::ConsumeCodeCache }
-                else { v8::script_compiler::CompileOptions::NoCompileOptions },
+                tc_scope,
+                &mut compilation,
+                if cached.is_some() {
+                    v8::script_compiler::CompileOptions::ConsumeCodeCache
+                } else {
+                    v8::script_compiler::CompileOptions::NoCompileOptions
+                },
                 v8::script_compiler::NoCacheReason::NoReason,
             );
             let Some(script) = script else {
@@ -3893,7 +4275,9 @@ impl ObscuraJsRuntime {
                     )),
                 };
             }
-            let cache_accepted = compilation.get_cached_data().is_some_and(|data| !data.rejected());
+            let cache_accepted = compilation
+                .get_cached_data()
+                .is_some_and(|data| !data.rejected());
             #[cfg(test)]
             if cache_accepted {
                 CLASSIC_CODE_CACHE_ACCEPTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3970,9 +4354,11 @@ impl ObscuraJsRuntime {
         // (document.fonts.load(...).then(...), framework post-render hooks,
         // and hydration follow-ups all rely on this boundary).
         self.runtime().v8_isolate().perform_microtask_checkpoint();
-        let event_loop = entered_runtime_future(&mut self.js_runtime, self.watchdog_scope.clone(), |runtime| {
-            runtime.run_event_loop(deno_core::PollEventLoopOptions::default())
-        });
+        let event_loop = entered_runtime_future(
+            &mut self.js_runtime,
+            self.watchdog_scope.clone(),
+            |runtime| runtime.run_event_loop(deno_core::PollEventLoopOptions::default()),
+        );
         let result = event_loop
             .await
             .map_err(|e| format!("Event loop error: {}", e));
@@ -4052,9 +4438,9 @@ impl ObscuraJsRuntime {
     /// has fetch or evaluation work outstanding.
     pub fn has_pending_parser_blocking_scripts(&mut self) -> bool {
         self.evaluate("globalThis.__obscura_hasPendingParserBlockingScripts?.() === true")
-        .ok()
-        .and_then(|value| value.as_bool())
-        .unwrap_or(false)
+            .ok()
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false)
     }
 
     /// Consume the native signal that the current parser script called
@@ -4083,9 +4469,9 @@ impl ObscuraJsRuntime {
 
     fn next_pending_timeout_delay_ms(&mut self) -> Option<f64> {
         self.evaluate("globalThis.__obscura_nextPendingTimeoutDelay?.() ?? -1")
-        .ok()
-        .and_then(|value| value.as_f64())
-        .filter(|delay| *delay >= 0.0)
+            .ok()
+            .and_then(|value| value.as_f64())
+            .filter(|delay| *delay >= 0.0)
     }
 
     /// Arm a hard wall-clock backstop on synchronous V8 work. A page stuck in a
@@ -4113,16 +4499,21 @@ impl ObscuraJsRuntime {
     /// Identify the owning page before any parser or user script executes.
     pub fn set_watchdog_scope(&mut self, page_id: &str) {
         self.watchdog_scope = Some(crate::cdp_watchdog::ExecutionScope::new(
-            std::thread::current().id(), page_id,
+            std::thread::current().id(),
+            page_id,
         ));
     }
 
     /// Arm execution using this runtime's page identity, including when only
     /// explicit interruption (and no automatic deadline) is requested.
     pub fn arm_execution_watchdog(&self, budget: Option<std::time::Duration>) -> WatchdogToken {
-        WatchdogToken { armed: Some(crate::cdp_watchdog::arm_scoped(
-            self.isolate_handle(), budget, self.watchdog_scope.clone(),
-        )) }
+        WatchdogToken {
+            armed: Some(crate::cdp_watchdog::arm_scoped(
+                self.isolate_handle(),
+                budget,
+                self.watchdog_scope.clone(),
+            )),
+        }
     }
 
     /// This runtime's V8 isolate handle (captured at construction, stable for
@@ -4251,8 +4642,9 @@ impl ObscuraJsRuntime {
                 std::task::Poll::Ready(Err(error)) => {
                     std::task::Poll::Ready(Err(format!("Event loop error: {error}")))
                 }
-                std::task::Poll::Pending if waiting_for_wake
-                    || self.state.borrow().animation_task_generation != task_generation =>
+                std::task::Poll::Pending
+                    if waiting_for_wake
+                        || self.state.borrow().animation_task_generation != task_generation =>
                 {
                     std::task::Poll::Ready(Ok(false))
                 }
@@ -4302,23 +4694,25 @@ impl ObscuraJsRuntime {
         }
 
         // Let the page adopt frame documents and deliver messages before parking.
-        if self.has_ready_cdp_evaluations() || self.has_pending_frame_tasks() { return Ok(false); }
+        if self.has_ready_cdp_evaluations() || self.has_pending_frame_tasks() {
+            return Ok(false);
+        }
 
         let mut waiting_for_wake = false;
         let result = std::future::poll_fn(|cx| {
             let task_generation = self.state.borrow().animation_task_generation;
-            let watchdog = self.arm_execution_watchdog(Some(
-                std::time::Duration::from_millis(AUTONOMOUS_TASK_WATCHDOG_MS),
-            ));
+            let watchdog = self.arm_execution_watchdog(Some(std::time::Duration::from_millis(
+                AUTONOMOUS_TASK_WATCHDOG_MS,
+            )));
             let tick = self
                 .runtime()
                 .poll_event_loop(cx, deno_core::PollEventLoopOptions::default());
             let watchdog_fired = watchdog.stop();
             if watchdog_fired {
                 self.runtime().v8_isolate().cancel_terminate_execution();
-                return std::task::Poll::Ready(Err(
-                    "autonomous browser task was terminated".into(),
-                ));
+                return std::task::Poll::Ready(
+                    Err("autonomous browser task was terminated".into()),
+                );
             }
             if self.has_ready_cdp_evaluations() || self.has_pending_frame_tasks() {
                 return std::task::Poll::Ready(Ok(false));
@@ -4337,8 +4731,9 @@ impl ObscuraJsRuntime {
                 std::task::Poll::Ready(Err(error)) => {
                     std::task::Poll::Ready(Err(format!("Event loop error: {error}")))
                 }
-                std::task::Poll::Pending if waiting_for_wake
-                    || self.state.borrow().animation_task_generation != task_generation =>
+                std::task::Poll::Pending
+                    if waiting_for_wake
+                        || self.state.borrow().animation_task_generation != task_generation =>
                 {
                     std::task::Poll::Ready(Ok(false))
                 }
@@ -4470,7 +4865,7 @@ impl ObscuraJsRuntime {
             );
             let tick =
                 tokio::time::timeout_at(policy_deadline, self.run_cooperative_event_loop_tick())
-            .await;
+                    .await;
             let tick_fired = self.disarm_watchdog(tick_watchdog);
             if tick_fired {
                 break Ok(());
@@ -4531,9 +4926,11 @@ impl ObscuraJsRuntime {
     pub async fn resolve_promises(&mut self) {
         self.begin_javascript_task();
         // Default settle: just pump until idle or 5s.
-        let event_loop = entered_runtime_future(&mut self.js_runtime, self.watchdog_scope.clone(), |runtime| {
-            runtime.run_event_loop(deno_core::PollEventLoopOptions::default())
-        });
+        let event_loop = entered_runtime_future(
+            &mut self.js_runtime,
+            self.watchdog_scope.clone(),
+            |runtime| runtime.run_event_loop(deno_core::PollEventLoopOptions::default()),
+        );
         let _ = tokio::time::timeout(tokio::time::Duration::from_secs(5), event_loop).await;
         self.recover_heap_limit();
     }
@@ -4580,10 +4977,11 @@ impl ObscuraJsRuntime {
             // slice in JS, then repeatedly observe expired sleeps without
             // yielding to the network reactor.
             let slice_deadline = (tokio::time::Instant::now()
-                + tokio::time::Duration::from_millis(tick_ms)).min(deadline);
-            let turn = tokio::time::timeout_at(
-                slice_deadline, self.run_cooperative_event_loop_tick(),
-            ).await;
+                + tokio::time::Duration::from_millis(tick_ms))
+            .min(deadline);
+            let turn =
+                tokio::time::timeout_at(slice_deadline, self.run_cooperative_event_loop_tick())
+                    .await;
             if self.recover_heap_limit() {
                 return false;
             }
@@ -4679,8 +5077,11 @@ impl ObscuraJsRuntime {
     pub fn child_frame_for_node(&self, parent_frame_id: u32, node: NodeId) -> Option<u32> {
         let realms = self.realm_states();
         let realms = realms.borrow();
-        let parent = if parent_frame_id == 0 { self.state.clone() }
-            else { realms.by_frame_id(parent_frame_id)? };
+        let parent = if parent_frame_id == 0 {
+            self.state.clone()
+        } else {
+            realms.by_frame_id(parent_frame_id)?
+        };
         realms.child_frame_for_node(&parent, node)
     }
 
@@ -4708,15 +5109,21 @@ impl ObscuraJsRuntime {
                 let prepared = state.prepared_render.as_ref()?;
                 let dom = state.dom.as_ref()?;
                 let hit = prepared.hit_test(dom, scroll, x as f32, y as f32)?;
-                let is_frame = dom.with_node(hit, |node| node.as_element().is_some_and(|tag|
-                    matches!(tag.local.as_ref(), "iframe" | "frame"))) == Some(true);
+                let is_frame = dom.with_node(hit, |node| {
+                    node.as_element()
+                        .is_some_and(|tag| matches!(tag.local.as_ref(), "iframe" | "frame"))
+                }) == Some(true);
                 let point = if is_frame {
                     prepared.viewport_to_content_point(hit, scroll, x as f32, y as f32)
-                } else { None };
+                } else {
+                    None
+                };
                 Some((Some(hit), point))
-            })().unwrap_or((None, None));
+            })()
+            .unwrap_or((None, None));
             if let Some((owner, (local_x, local_y))) = hit.zip(embedded_point) {
-                if let Some((child, child_state)) = realms.child_frame_for_node(&state, owner)
+                if let Some((child, child_state)) = realms
+                    .child_frame_for_node(&state, owner)
                     .and_then(|id| realms.by_frame_id(id).map(|state| (id, state)))
                 {
                     if let Some(ancestors) = ancestors.as_deref_mut() {
@@ -4735,14 +5142,18 @@ impl ObscuraJsRuntime {
 
     #[doc(hidden)]
     pub fn dispatch_mouse_script(&mut self, frame: u32, script: &str) -> Result<(), String> {
-        if frame == 0 { return self.evaluate_script(script).map(|_| ()); }
+        if frame == 0 {
+            return self.evaluate_script(script).map(|_| ());
+        }
         let context = {
             let realms = self.realm_states();
             let realms = realms.borrow();
             if realms.frame_timers_active(frame) != Some(true) {
                 return Err("Mouse event target frame was detached".into());
             }
-            realms.context(frame).ok_or("Mouse event target frame is unavailable")?
+            realms
+                .context(frame)
+                .ok_or("Mouse event target frame is unavailable")?
         };
         self.begin_javascript_task();
         self.eval_in_realm(&context, script, false).map(|_| ())
@@ -4755,13 +5166,21 @@ impl ObscuraJsRuntime {
 
     #[doc(hidden)]
     pub fn cdp_nested_frame_owner_id(&self, frame_id: u32) -> Option<i32> {
-        self.realm_states().borrow_mut().cdp_nested_frame_owner_id(frame_id)
+        self.realm_states()
+            .borrow_mut()
+            .cdp_nested_frame_owner_id(frame_id)
     }
 
     #[doc(hidden)]
-    pub fn with_cdp_nested_frame_owner<R>(&self, owner_id: i32,
-        inspect: impl FnOnce(&DomTree, u32, NodeId) -> R) -> Option<R> {
-        let (parent, node) = self.realm_states().borrow().cdp_nested_frame_owner(owner_id)?;
+    pub fn with_cdp_nested_frame_owner<R>(
+        &self,
+        owner_id: i32,
+        inspect: impl FnOnce(&DomTree, u32, NodeId) -> R,
+    ) -> Option<R> {
+        let (parent, node) = self
+            .realm_states()
+            .borrow()
+            .cdp_nested_frame_owner(owner_id)?;
         let state = parent.borrow();
         Some(inspect(state.dom.as_ref()?, state.frame_id, node))
     }
@@ -4769,11 +5188,15 @@ impl ObscuraJsRuntime {
     /// Inspect a genuine remote node in its owning document, including foreign
     /// handles returned through the parent realm. Detached frame handles fail
     /// instead of resolving the same numeric node id in the main document.
-    pub fn with_remote_dom_node<R>(&mut self, object_id: &str,
-        inspect: impl FnOnce(&DomTree, NodeId, u32, &str, &str) -> R) -> Result<R, String> {
+    pub fn with_remote_dom_node<R>(
+        &mut self,
+        object_id: &str,
+        inspect: impl FnOnce(&DomTree, NodeId, u32, &str, &str) -> R,
+    ) -> Result<R, String> {
         self.begin_javascript_task();
         let retrieval = self.cdp_object_expression(object_id)?;
-        let receiver = self.execute_runtime_script("<cdp-dom-node>", retrieval)
+        let receiver = self
+            .execute_runtime_script("<cdp-dom-node>", retrieval)
             .map_err(|error| format!("Could not resolve remote node: {error}"))?;
         let watchdog = self.arm_watchdog(std::time::Duration::from_secs(5));
         let reference = (|| {
@@ -4786,25 +5209,39 @@ impl ObscuraJsRuntime {
                 .map_err(|_| "Remote object is not a DOM node".to_string())?;
             let (frame_id, members) = crate::ops::document_realm(scope, object)
                 .ok_or("Remote node has no owning document")?;
-            let key = v8::String::new(scope, "domNodeReference").ok_or("DOM member allocation failed")?;
-            let member = members.get(scope, key.into()).ok_or("DOM node member unavailable")?;
+            let key =
+                v8::String::new(scope, "domNodeReference").ok_or("DOM member allocation failed")?;
+            let member = members
+                .get(scope, key.into())
+                .ok_or("DOM node member unavailable")?;
             let function = v8::Local::<v8::Function>::try_from(member)
                 .map_err(|_| "DOM node member is not a function".to_string())?;
-            let value = function.call(scope, receiver, &[])
-                .ok_or_else(|| format!("Could not inspect remote node: {}", exception_text(scope)))?;
+            let value = function.call(scope, receiver, &[]).ok_or_else(|| {
+                format!("Could not inspect remote node: {}", exception_text(scope))
+            })?;
             let metadata = v8::Local::<v8::Array>::try_from(value)
                 .map_err(|_| "Remote node metadata is unavailable".to_string())?;
-            let node_id = metadata.get_index(scope, 0).and_then(|value| value.integer_value(scope))
+            let node_id = metadata
+                .get_index(scope, 0)
+                .and_then(|value| value.integer_value(scope))
                 .and_then(|id| u32::try_from(id).ok())
                 .ok_or("Remote object is not a current DOM node")?;
-            let url = metadata.get_index(scope, 1).filter(|value| value.is_string())
-                .ok_or("Remote document URL is unavailable")?.to_rust_string_lossy(scope);
-            let base = metadata.get_index(scope, 2).filter(|value| value.is_string())
-                .ok_or("Remote document base URL is unavailable")?.to_rust_string_lossy(scope);
+            let url = metadata
+                .get_index(scope, 1)
+                .filter(|value| value.is_string())
+                .ok_or("Remote document URL is unavailable")?
+                .to_rust_string_lossy(scope);
+            let base = metadata
+                .get_index(scope, 2)
+                .filter(|value| value.is_string())
+                .ok_or("Remote document base URL is unavailable")?
+                .to_rust_string_lossy(scope);
             Ok::<_, String>((frame_id, NodeId::new(node_id), url, base))
         })();
         let fired = self.disarm_watchdog(watchdog);
-        if fired { return Err("Remote node inspection exceeded its deadline".into()); }
+        if fired {
+            return Err("Remote node inspection exceeded its deadline".into());
+        }
         let (frame_id, node_id, url, base) = reference?;
         let state = if frame_id == 0 {
             self.state.clone()
@@ -4814,17 +5251,26 @@ impl ObscuraJsRuntime {
             if realms.frame_timers_active(frame_id) != Some(true) {
                 return Err("Remote node belongs to a detached frame".into());
             }
-            realms.by_frame_id(frame_id).ok_or("Remote node document is unavailable")?
+            realms
+                .by_frame_id(frame_id)
+                .ok_or("Remote node document is unavailable")?
         };
         let state = state.borrow();
-        let dom = state.dom.as_ref().ok_or("Remote node document has no DOM")?;
-        if dom.get_node(node_id).is_none() { return Err("Remote node is no longer available".into()); }
+        let dom = state
+            .dom
+            .as_ref()
+            .ok_or("Remote node document has no DOM")?;
+        if dom.get_node(node_id).is_none() {
+            return Err("Remote node is no longer available".into());
+        }
         Ok(inspect(dom, node_id, frame_id, &url, &base))
     }
 
     #[cfg(feature = "render")]
     pub fn native_hit_is_within(&self, target: NodeId, x: f64, y: f64) -> Option<bool> {
-        if !x.is_finite() || !y.is_finite() { return Some(false); }
+        if !x.is_finite() || !y.is_finite() {
+            return Some(false);
+        }
         let mut state = self.state.borrow_mut();
         crate::ops::sample_live_document_animations(&mut state);
         crate::ops::ensure_resolved_scroll_for_geometry(&mut state)?;
@@ -4842,7 +5288,11 @@ impl ObscuraJsRuntime {
         if state.animation_timeline.waapi_nodes().is_empty() {
             if let Some(visible) = state.dom.as_ref().and_then(|dom| {
                 obscura_render::dom::accessibility_visibility_without_layout(
-                    dom, id, state.viewport, state.render_media, &state.stylesheet_cache,
+                    dom,
+                    id,
+                    state.viewport,
+                    state.render_media,
+                    &state.stylesheet_cache,
                 )
             }) {
                 return Some(visible);
@@ -4853,11 +5303,15 @@ impl ObscuraJsRuntime {
             let mut path = Vec::new();
             let mut current = Some(id);
             while let Some(node) = current.filter(|node| *node != dom.document()) {
-                if path.len() >= dom.len() { return None; }
+                if path.len() >= dom.len() {
+                    return None;
+                }
                 path.push(node);
                 current = obscura_render::dom::rendered_parent(dom, node);
             }
-            if current != Some(dom.document()) { return Some(false); }
+            if current != Some(dom.document()) {
+                return Some(false);
+            }
             path
         };
         let prepared = crate::ops::ensure_prepared_render(&mut state)?;
@@ -4865,8 +5319,12 @@ impl ObscuraJsRuntime {
         let mut hidden = false;
         for node in rendered_path.iter().rev() {
             let style = styles.get(node)?;
-            if style.display == obscura_render::Display::None { return Some(false); }
-            if let Some(value) = style.visibility_hidden { hidden = value; }
+            if style.display == obscura_render::Display::None {
+                return Some(false);
+            }
+            if let Some(value) = style.visibility_hidden {
+                hidden = value;
+            }
         }
         Some(!hidden)
     }
@@ -4878,12 +5336,24 @@ impl ObscuraJsRuntime {
         if state.animation_timeline.waapi_nodes().is_empty() {
             if let Some(styles) = state.dom.as_ref().and_then(|dom| {
                 obscura_render::dom::accessibility_styles_without_layout(
-                    dom, state.viewport, state.render_media, &state.stylesheet_cache,
+                    dom,
+                    state.viewport,
+                    state.render_media,
+                    &state.stylesheet_cache,
                 )
             }) {
-                return styles.into_iter().map(|(id, (display_none, visibility_hidden))| {
-                    (id, AccessibilityStyle { display_none, visibility_hidden })
-                }).collect();
+                return styles
+                    .into_iter()
+                    .map(|(id, (display_none, visibility_hidden))| {
+                        (
+                            id,
+                            AccessibilityStyle {
+                                display_none,
+                                visibility_hidden,
+                            },
+                        )
+                    })
+                    .collect();
             }
         }
         let Some(prepared) = crate::ops::ensure_prepared_render(&mut state) else {
@@ -4940,7 +5410,9 @@ impl ObscuraJsRuntime {
         let mut parts = object_id.split('.');
         if parts.next().and_then(|id| id.parse::<u128>().ok()) == Some(self.object_namespace) {
             parts.next().and_then(|id| id.parse().ok())
-        } else { None }
+        } else {
+            None
+        }
     }
 
     fn make_oid(&self, context_id: Option<i64>) -> String {
@@ -5039,9 +5511,13 @@ impl ObscuraJsRuntime {
         self.execute_runtime_script("<restore-cdp-object>", code)
             .ok()?;
         let retrieval = format!("globalThis.__obscura_objects[{object_id_literal}]");
-        self.object_store.insert(object_id.to_string(), CdpObjectRecord {
-            retrieval: retrieval.clone(), frame: None,
-        });
+        self.object_store.insert(
+            object_id.to_string(),
+            CdpObjectRecord {
+                retrieval: retrieval.clone(),
+                frame: None,
+            },
+        );
         Some(retrieval)
     }
 
@@ -5051,9 +5527,10 @@ impl ObscuraJsRuntime {
                 if let Some(retrieval) = self.resolve_remote_object(oid) {
                     Ok(retrieval)
                 } else if oid.starts_with("node-") {
-                    let nid = oid.strip_prefix("node-").filter(|id| {
-                        !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())
-                    }).and_then(|id| id.parse::<u32>().ok())
+                    let nid = oid
+                        .strip_prefix("node-")
+                        .filter(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
+                        .and_then(|id| id.parse::<u32>().ok())
                         .ok_or("Could not find object with given id")?;
                     Ok(format!(
                         "(function() {{ \
@@ -5082,20 +5559,31 @@ impl ObscuraJsRuntime {
         if let Some(id) = argument.get("objectId").and_then(|value| value.as_str()) {
             let expression = self.cdp_object_expression(id)?;
             if let (Some(owner), Some(target)) = (self.cdp_object_context_id(id), context_id) {
-                if owner != target { return Err("Object belongs to a different execution context".into()); }
+                if owner != target {
+                    return Err("Object belongs to a different execution context".into());
+                }
             }
-            let object_context = self.object_store.get(id).and_then(|record| record.frame.as_ref())
-                .map(|(_, context)| context.clone()).unwrap_or_else(|| self.runtime().main_context());
+            let object_context = self
+                .object_store
+                .get(id)
+                .and_then(|record| record.frame.as_ref())
+                .map(|(_, context)| context.clone())
+                .unwrap_or_else(|| self.runtime().main_context());
             if &object_context != context {
                 return Err("Object belongs to a different execution context".into());
             }
-            return self.execute_runtime_script("<cdp-argument>", expression)
+            return self
+                .execute_runtime_script("<cdp-argument>", expression)
                 .map_err(|error| format!("JS error: {error}"));
         }
         if argument.get("value").is_none() {
-            if let Some(value) = argument.get("unserializableValue").and_then(|value| value.as_str()) {
+            if let Some(value) = argument
+                .get("unserializableValue")
+                .and_then(|value| value.as_str())
+            {
                 if is_cdp_unserializable_value(value) {
-                    return self.execute_runtime_script("<cdp-argument>", value.to_string())
+                    return self
+                        .execute_runtime_script("<cdp-argument>", value.to_string())
                         .map_err(|error| format!("JS error: {error}"));
                 }
             }
@@ -5173,8 +5661,10 @@ impl ObscuraJsRuntime {
     ) -> Result<RemoteObjectInfo, String> {
         // Primitive results have no client handle to release. Preserve their
         // V8 types and remove the temporary root, just like by-value results.
-        if !matches!(meta.get("type").and_then(|v| v.as_str()),
-            Some("object" | "function" | "symbol")) || meta["subtype"] == "null"
+        if !matches!(
+            meta.get("type").and_then(|v| v.as_str()),
+            Some("object" | "function" | "symbol")
+        ) || meta["subtype"] == "null"
         {
             return self.take_cdp_result_by_value(oid);
         }
@@ -5192,11 +5682,15 @@ impl ObscuraJsRuntime {
         // The client receives no handle to release. Keep the value rooted in
         // V8's returned Global while removing the temporary page reference.
         let oid = js_string_literal(oid);
-        let value = self.execute_runtime_script(
-            "<takeResult>",
-            format!("(function() {{ var result = globalThis.__obscura_objects[{oid}]; \
-                delete globalThis.__obscura_objects[{oid}]; return result; }})()"),
-        ).map_err(|e| format!("JS error: {}", e))?;
+        let value = self
+            .execute_runtime_script(
+                "<takeResult>",
+                format!(
+                    "(function() {{ var result = globalThis.__obscura_objects[{oid}]; \
+                delete globalThis.__obscura_objects[{oid}]; return result; }})()"
+                ),
+            )
+            .map_err(|e| format!("JS error: {}", e))?;
         self.v8_to_cdp_value(value)
     }
 
@@ -5213,7 +5707,10 @@ impl ObscuraJsRuntime {
             if value.is_undefined() {
                 Some(("undefined", None))
             } else if value.is_big_int() {
-                Some(("bigint", Some(format!("{}n", value.to_rust_string_lossy(scope)))))
+                Some((
+                    "bigint",
+                    Some(format!("{}n", value.to_rust_string_lossy(scope))),
+                ))
             } else if value.is_number() {
                 let number = value.number_value(scope).unwrap();
                 let text = if number.is_nan() {
@@ -5256,7 +5753,12 @@ impl ObscuraJsRuntime {
             serde_json::Value::Bool(b) => ("boolean", None, "", b.to_string()),
             serde_json::Value::Number(n) => ("number", None, "", n.to_string()),
             serde_json::Value::String(s) => ("string", None, "", s.clone()),
-            serde_json::Value::Array(arr) => ("object", Some("array"), "Array", format!("Array({})", arr.len())),
+            serde_json::Value::Array(arr) => (
+                "object",
+                Some("array"),
+                "Array",
+                format!("Array({})", arr.len()),
+            ),
             serde_json::Value::Object(_) => ("object", None, "Object", "Object".to_string()),
         };
         RemoteObjectInfo {
@@ -5315,11 +5817,13 @@ impl Default for ObscuraJsRuntime {
 mod tests {
     #[test]
     fn custom_elements_can_store_form_references_without_changing_native_control_ownership() {
-        let mut rt = setup_runtime(r#"<html><body>
+        let mut rt = setup_runtime(
+            r#"<html><body>
             <form id="first"><input id="inside"></form><form id="second"></form>
             <input id="outside" form="first">
             <qa-form-owner><form id="widget-form"></form></qa-form-owner>
-        </body></html>"#);
+        </body></html>"#,
+        );
         let result = rt.evaluate(r#"(function() {
             let exposed = 0, failed = 0, stored = 0;
             for (const tag of ['div','span','section','form','img','a','iframe',
@@ -5358,16 +5862,24 @@ mod tests {
             }).length;
             return [[exposed, failed, stored], custom, owners, readonly, descriptors];
         })()"#).unwrap();
-        assert_eq!(result, serde_json::json!([
-            [0, 0, 12], [true, true, true],
-            ["first", "first", "second", "second"], true, 10
-        ]));
+        assert_eq!(
+            result,
+            serde_json::json!([
+                [0, 0, 12],
+                [true, true, true],
+                ["first", "first", "second", "second"],
+                true,
+                10
+            ])
+        );
     }
 
     #[test]
     fn form_ownership_tracks_explicit_ids_and_tree_order() {
         let mut rt = setup_runtime("<form id='f'><input id='a'><input id='b' form='g'><input id='empty' form=''></form><form id='g'></form><input id='c' form='f'><div id='block'></div>");
-        assert_eq!(rt.evaluate(r#"(() => {
+        assert_eq!(
+            rt.evaluate(
+                r#"(() => {
             const f = document.getElementById('f'), g = document.getElementById('g');
             const a = document.getElementById('a'), b = document.getElementById('b');
             const c = document.getElementById('c'), block = document.getElementById('block');
@@ -5382,10 +5894,14 @@ mod tests {
             const renamed = [c.form === null, ids(f)];
             c.setAttribute('form', 'new');
             return {initial, blocked, reordered, renamed, restored:ids(f)};
-        })()"#).unwrap(), serde_json::json!({
-            "initial":[true,true,true,true,"a,c","b"], "blocked":[true,"a"],
-            "reordered":[true,"c,a"], "renamed":[true,"a"], "restored":"c,a"
-        }));
+        })()"#
+            )
+            .unwrap(),
+            serde_json::json!({
+                "initial":[true,true,true,true,"a,c","b"], "blocked":[true,"a"],
+                "reordered":[true,"c,a"], "renamed":[true,"a"], "restored":"c,a"
+            })
+        );
     }
 
     #[test]
@@ -5416,14 +5932,16 @@ mod tests {
         }));
         rt.with_dom(|dom| {
             let c = dom.get_element_by_id("c").unwrap();
-            dom.form_cache_generation_handle().store(u32::MAX as u64, std::sync::atomic::Ordering::Relaxed);
+            dom.form_cache_generation_handle()
+                .store(u32::MAX as u64, std::sync::atomic::Ordering::Relaxed);
             dom.with_node_mut(c, |node| node.set_attribute("form", "missing".into()));
         });
         assert_eq!(rt.evaluate("document.getElementById('f').elements.length === 2 && document.getElementById('c').form === null").unwrap(),
             serde_json::json!(true));
         rt.with_dom(|dom| {
             let c = dom.get_element_by_id("c").unwrap();
-            dom.form_cache_generation_handle().store((2u64 << 32) - 1, std::sync::atomic::Ordering::Relaxed);
+            dom.form_cache_generation_handle()
+                .store((2u64 << 32) - 1, std::sync::atomic::Ordering::Relaxed);
             dom.with_node_mut(c, |node| node.set_attribute("form", "f".into()));
         });
         assert_eq!(rt.evaluate("document.getElementById('f').elements.length === 3 && document.getElementById('c').form === document.getElementById('f')").unwrap(),
@@ -5433,7 +5951,9 @@ mod tests {
             let c = dom.get_element_by_id("c").unwrap();
             dom.with_node_mut(c, |node| node.set_attribute("form", "missing".into()));
             dom
-        }).join().unwrap();
+        })
+        .join()
+        .unwrap();
         rt.state.borrow_mut().dom = Some(dom);
         assert_eq!(rt.evaluate("document.getElementById('f').elements.length === 2 && document.getElementById('c').form === null").unwrap(),
             serde_json::json!(true));
@@ -5448,51 +5968,82 @@ mod tests {
         assert_eq!(rt.evaluate("(() => {globalThis.savedInput=document.getElementById('input');globalThis.savedForm=document.getElementById('f');return savedInput.form===savedForm && savedForm.elements.length===1})()").unwrap(),
             serde_json::json!(true));
         let dom = rt.take_dom().unwrap();
-        assert_eq!(rt.evaluate_script("savedInput.form===null").unwrap(),
-            serde_json::json!(true));
-        assert!(rt.evaluate_script("savedForm.elements").unwrap_err().contains("TypeError: Illegal invocation"));
+        assert_eq!(
+            rt.evaluate_script("savedInput.form===null").unwrap(),
+            serde_json::json!(true)
+        );
+        assert!(rt
+            .evaluate_script("savedForm.elements")
+            .unwrap_err()
+            .contains("TypeError: Illegal invocation"));
         let dom = std::thread::spawn(move || {
             let form = dom.get_element_by_id("f").unwrap();
             dom.with_node_mut(form, |node| node.set_attribute("id", "changed".into()));
             dom
-        }).join().unwrap();
+        })
+        .join()
+        .unwrap();
         rt.set_dom(dom);
-        assert_eq!(rt.evaluate_script("savedInput.form===null && savedForm.elements.length===0").unwrap(),
-            serde_json::json!(true));
+        assert_eq!(
+            rt.evaluate_script("savedInput.form===null && savedForm.elements.length===0")
+                .unwrap(),
+            serde_json::json!(true)
+        );
         rt.with_dom(|dom| {
             let input = dom.get_element_by_id("input").unwrap();
             dom.with_node_mut(input, |node| node.set_attribute("form", "changed".into()));
         });
-        assert_eq!(rt.evaluate("savedInput.form===savedForm && savedForm.elements.length===1").unwrap(),
-            serde_json::json!(true));
+        assert_eq!(
+            rt.evaluate("savedInput.form===savedForm && savedForm.elements.length===1")
+                .unwrap(),
+            serde_json::json!(true)
+        );
     }
 
     #[test]
     fn form_ownership_retired_documents_cannot_publish_into_replacement_caches() {
         let mut rt = setup_runtime("<form id=old><input></form>");
-        rt.evaluate("document.getElementById('old').elements.length").unwrap();
+        rt.evaluate("document.getElementById('old').elements.length")
+            .unwrap();
         let retired = rt.state.borrow_mut().dom.take().unwrap();
         rt.set_dom(parse_html("<form id=f></form><input id=input form=f>"));
-        let epoch = rt.with_dom(|dom| dom.form_cache_generation_handle().load(std::sync::atomic::Ordering::Relaxed)).unwrap();
-        retired.form_cache_generation_handle().store(epoch, std::sync::atomic::Ordering::Relaxed);
+        let epoch = rt
+            .with_dom(|dom| {
+                dom.form_cache_generation_handle()
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            })
+            .unwrap();
+        retired
+            .form_cache_generation_handle()
+            .store(epoch, std::sync::atomic::Ordering::Relaxed);
         let old_form = retired.get_element_by_id("old").unwrap();
         std::thread::spawn(move || {
             retired.with_node_mut(old_form, |node| node.set_attribute("id", "retired".into()));
-        }).join().unwrap();
-        assert_eq!(rt.evaluate("document.getElementById('input').form === document.getElementById('f')").unwrap(),
-            serde_json::json!(true));
+        })
+        .join()
+        .unwrap();
+        assert_eq!(
+            rt.evaluate("document.getElementById('input').form === document.getElementById('f')")
+                .unwrap(),
+            serde_json::json!(true)
+        );
         rt.with_dom(|dom| {
             let form = dom.get_element_by_id("f").unwrap();
             dom.with_node_mut(form, |node| node.set_attribute("id", "changed".into()));
         });
-        assert_eq!(rt.evaluate("document.getElementById('input').form === null").unwrap(),
-            serde_json::json!(true));
+        assert_eq!(
+            rt.evaluate("document.getElementById('input').form === null")
+                .unwrap(),
+            serde_json::json!(true)
+        );
     }
 
     #[test]
     fn form_ownership_updates_cached_lists_on_reset_and_reparenting() {
         let mut rt = setup_runtime("<form id='f'><input id='a' value='initial'><input id='b' form='g' value='other'></form><form id='g'></form><input id='c' form='f' value='outside'>");
-        assert_eq!(rt.evaluate(r#"(() => {
+        assert_eq!(
+            rt.evaluate(
+                r#"(() => {
             const f = document.getElementById('f'), g = document.getElementById('g');
             const a = document.getElementById('a'), b = document.getElementById('b');
             const c = document.getElementById('c'), old = f.elements;
@@ -5503,16 +6054,22 @@ mod tests {
                 Array.from(g.elements,n=>n.id).join(',')];
             c.removeAttribute('form');
             return {reset,moved,removed:f.elements.length,oldSnapshot:old.length};
-        })()"#).unwrap(), serde_json::json!({
-            "reset":["initial","kept","outside"], "moved":[true,"c","b,a"],
-            "removed":0,"oldSnapshot":2
-        }));
+        })()"#
+            )
+            .unwrap(),
+            serde_json::json!({
+                "reset":["initial","kept","outside"], "moved":[true,"c","b,a"],
+                "removed":0,"oldSnapshot":2
+            })
+        );
     }
 
     #[test]
     fn form_ownership_preserves_parser_association_until_reset() {
         let mut rt = setup_runtime("<table><form id='f'><tr><td><span id='box'><input id='a'><button id='b'>Go</button></span></td></tr></form></table><form id='g'></form>");
-        assert_eq!(rt.evaluate(r#"(() => {
+        assert_eq!(
+            rt.evaluate(
+                r#"(() => {
             const f = document.getElementById('f'), a = document.getElementById('a');
             const b = document.getElementById('b'), box = document.getElementById('box');
             const ids = () => Array.from(f.elements, node => node.id).join(',');
@@ -5523,15 +6080,20 @@ mod tests {
             const resetAttribute = [a.form === null, ids()];
             document.body.appendChild(box);
             return {initial, unchanged, resetAttribute, moved:[b.form === null, ids()]};
-        })()"#).unwrap(), serde_json::json!({
-            "initial":[0,true,true,"a,b"], "unchanged":true,
-            "resetAttribute":[true,"b"], "moved":[true,""]
-        }));
+        })()"#
+            )
+            .unwrap(),
+            serde_json::json!({
+                "initial":[0,true,true,"a,b"], "unchanged":true,
+                "resetAttribute":[true,"b"], "moved":[true,""]
+            })
+        );
     }
 
     #[test]
     fn form_ownership_stays_inside_detached_and_shadow_trees() {
-        let mut rt = setup_runtime("<form id='same'><input id='outer'></form><div id='host'></div>");
+        let mut rt =
+            setup_runtime("<form id='same'><input id='outer'></form><div id='host'></div>");
         assert_eq!(rt.evaluate(r#"(() => {
             const host = document.getElementById('host'), root = host.attachShadow({mode:'open'});
             root.innerHTML = '<form id="same"><input id="a"></form><input id="b" form="same">';
@@ -5609,7 +6171,9 @@ mod tests {
     #[test]
     fn html_interface_brands_preserve_existing_specialized_behavior() {
         let mut rt = setup_runtime("<html><head></head><body><input><select><option>one</option></select><textarea></textarea><form></form><iframe></iframe><div></div></body></html>");
-        assert_eq!(rt.evaluate(r#"(() => {
+        assert_eq!(
+            rt.evaluate(
+                r#"(() => {
             const input = document.querySelector('input');
             input.value = 'typed';
             const select = document.querySelector('select');
@@ -5627,14 +6191,20 @@ mod tests {
                 document.querySelector('iframe') instanceof HTMLIFrameElement,
                 !(document.querySelector('div') instanceof HTMLIFrameElement),
                 style.parentNode === document.head, style.constructor === HTMLStyleElement];
-        })()"#).unwrap(), serde_json::json!([
-            true,"typed",true,0,true,"text",true,true,true,true,true,
-        ]));
+        })()"#
+            )
+            .unwrap(),
+            serde_json::json!([
+                true, "typed", true, 0, true, "text", true, true, true, true, true,
+            ])
+        );
     }
 
     #[test]
     fn file_input_validation_is_nonmutating_and_selection_honors_multiple() {
-        let mut rt = setup_runtime("<input id=single type=file><input id=multi type=file multiple><div id=wrong></div>");
+        let mut rt = setup_runtime(
+            "<input id=single type=file><input id=multi type=file multiple><div id=wrong></div>",
+        );
         assert_eq!(rt.evaluate(r#"(() => {
             const single = document.getElementById('single');
             const multi = document.getElementById('multi');
@@ -5663,7 +6233,9 @@ mod tests {
     #[test]
     fn form_data_includes_selected_and_empty_file_controls() {
         let mut rt = setup_runtime("<form id=f><input name=upload type=file multiple><input name=empty type=file><input name=disabled type=file disabled></form><input name=external type=file form=f>");
-        assert_eq!(rt.evaluate(r#"(() => {
+        assert_eq!(
+            rt.evaluate(
+                r#"(() => {
             const form = document.getElementById('f');
             const upload = form.querySelector('[name=upload]');
             const external = document.querySelector('[name=external]');
@@ -5675,23 +6247,31 @@ mod tests {
             const fd = new FormData(form);
             return [...fd].map(([name, value]) => [name, value instanceof File,
               value.name, value.type, value.size]);
-        })()"#).unwrap(), serde_json::json!([
-            ["upload", true, "one.bin", "application/octet-stream", 3],
-            ["upload", true, "two.txt", "text/plain", 2],
-            ["empty", true, "", "application/octet-stream", 0],
-            ["external", true, "three.txt", "text/plain", 2]
-        ]));
+        })()"#
+            )
+            .unwrap(),
+            serde_json::json!([
+                ["upload", true, "one.bin", "application/octet-stream", 3],
+                ["upload", true, "two.txt", "text/plain", 2],
+                ["empty", true, "", "application/octet-stream", 0],
+                ["external", true, "three.txt", "text/plain", 2]
+            ])
+        );
     }
 
     #[test]
     fn form_data_includes_the_selected_submitter_in_tree_order() {
         let mut rt = setup_runtime("<form id=f><input name=before value=one><button name=send value=yes>Send</button><input name=after value=two></form>");
-        assert_eq!(rt.evaluate(r#"(() => {
+        assert_eq!(
+            rt.evaluate(
+                r#"(() => {
             const form = document.getElementById('f');
             return [...new FormData(form, form.querySelector('button'))];
-        })()"#).unwrap(), serde_json::json!([
-            ["before", "one"], ["send", "yes"], ["after", "two"]
-        ]));
+        })()"#
+            )
+            .unwrap(),
+            serde_json::json!([["before", "one"], ["send", "yes"], ["after", "two"]])
+        );
     }
 
     #[test]
@@ -5719,29 +6299,42 @@ mod tests {
             serde_json::json!("ok"));
         let request = rt.take_pending_navigation_request().unwrap();
         assert_eq!(request.method, "POST");
-        assert!(request.content_type.as_deref().unwrap().starts_with("multipart/form-data; boundary="));
+        assert!(request
+            .content_type
+            .as_deref()
+            .unwrap()
+            .starts_with("multipart/form-data; boundary="));
     }
 
     #[test]
     fn request_submit_uses_submitter_method_for_multipart_choice() {
         let mut rt = setup_runtime("<form id=f method=post enctype=multipart/form-data><button id=b name=send value=yes formmethod=get>Send</button></form>");
-        rt.evaluate("document.getElementById('f').requestSubmit(document.getElementById('b'))").unwrap();
+        rt.evaluate("document.getElementById('f').requestSubmit(document.getElementById('b'))")
+            .unwrap();
         let request = rt.take_pending_navigation_request().unwrap();
         assert_eq!(request.method, "GET");
         assert_eq!(request.content_type, None);
 
         let mut rt = setup_runtime("<form id=f method=get><button id=b name=send value=yes formmethod=post formenctype=multipart/form-data>Send</button></form>");
-        rt.evaluate("document.getElementById('f').requestSubmit(document.getElementById('b'))").unwrap();
+        rt.evaluate("document.getElementById('f').requestSubmit(document.getElementById('b'))")
+            .unwrap();
         let request = rt.take_pending_navigation_request().unwrap();
         assert_eq!(request.method, "POST");
-        assert!(request.content_type.as_deref().unwrap().starts_with("multipart/form-data; boundary="));
+        assert!(request
+            .content_type
+            .as_deref()
+            .unwrap()
+            .starts_with("multipart/form-data; boundary="));
     }
 
     #[test]
     fn form_data_ignores_input_type_tokens_on_other_controls() {
         let mut rt = setup_runtime("<form id=f><select name=choice type=file><option value=one selected>One</option></select><textarea name=message type=submit>hello</textarea></form>");
-        assert_eq!(rt.evaluate(r#"(() => [...new FormData(document.getElementById('f'))])()"#).unwrap(),
-            serde_json::json!([["choice", "one"], ["message", "hello"]]));
+        assert_eq!(
+            rt.evaluate(r#"(() => [...new FormData(document.getElementById('f'))])()"#)
+                .unwrap(),
+            serde_json::json!([["choice", "one"], ["message", "hello"]])
+        );
     }
 
     #[test]
@@ -5790,7 +6383,9 @@ mod tests {
     #[test]
     fn select_length_snapshot_stays_live_and_private() {
         let mut rt = setup_runtime("<html><body><select id='s'><option>A</option><optgroup><option>B</option></optgroup></select><select id='other'></select></body></html>");
-        assert_eq!(rt.evaluate(r#"(() => {
+        assert_eq!(
+            rt.evaluate(
+                r#"(() => {
             const select = document.getElementById('s');
             const other = document.getElementById('other');
             const counts = [select.length, select.length];
@@ -5819,7 +6414,11 @@ mod tests {
             select.append(new Option('detached'));
             counts.push(select.length, select[0].text);
             return counts;
-        })()"#).unwrap(), serde_json::json!([2,2,2,1,1,2,1,1,2,"F",0,true,1,"detached"]));
+        })()"#
+            )
+            .unwrap(),
+            serde_json::json!([2, 2, 2, 1, 1, 2, 1, 1, 2, "F", 0, true, 1, "detached"])
+        );
     }
 
     #[test]
@@ -5832,8 +6431,11 @@ mod tests {
             let dom = state.dom.as_ref().unwrap();
             dom.remove_child(dom.query_selector("#b").unwrap().unwrap());
         }
-        assert_eq!(rt.evaluate("[savedSelect.length, savedSelect[1] === undefined]").unwrap(),
-            serde_json::json!([1,true]));
+        assert_eq!(
+            rt.evaluate("[savedSelect.length, savedSelect[1] === undefined]")
+                .unwrap(),
+            serde_json::json!([1, true])
+        );
     }
 
     #[test]
@@ -5915,8 +6517,12 @@ mod tests {
 
     #[test]
     fn select_legacy_methods_read_options_after_argument_coercion() {
-        let mut rt = setup_runtime("<html><body><select><option id='first'>A</option></select></body></html>");
-        assert_eq!(rt.evaluate(r#"(() => {
+        let mut rt = setup_runtime(
+            "<html><body><select><option id='first'>A</option></select></body></html>",
+        );
+        assert_eq!(
+            rt.evaluate(
+                r#"(() => {
             const select = document.querySelector('select');
             const change = id => { select.innerHTML = '<option id="'+id+'">X</option>'; };
             const item = select.item({valueOf() { change('item'); return 0; }}).id;
@@ -5925,12 +6531,18 @@ mod tests {
             const removed = select.length;
             select.length = {valueOf() { change('length'); return 0; }};
             return [item, named, removed, select.length];
-        })()"#).unwrap(), serde_json::json!(["item","named",0,0]));
+        })()"#
+            )
+            .unwrap(),
+            serde_json::json!(["item", "named", 0, 0])
+        );
     }
 
     #[test]
     fn select_and_option_interfaces_preserve_factories_and_validate_receivers() {
-        let mut rt = setup_runtime("<html><body><select><option>A</option></select><div></div></body></html>");
+        let mut rt = setup_runtime(
+            "<html><body><select><option>A</option></select><div></div></body></html>",
+        );
         assert_eq!(rt.evaluate(r#"(() => {
             const select = document.querySelector('select');
             const option = select.item(0);
@@ -5987,14 +6599,27 @@ mod tests {
     fn cdp_frame_console_retention_bounds_page_owned_store_getters() {
         let mut rt = setup_runtime("<html><body></body></html>");
         rt.set_runtime_events_enabled(true);
-        let frame = crate::frame::FrameRealm::new(&mut rt, 1, 0,
-            "http://foreign.test/child", "<html><body>child</body></html>").unwrap();
-        frame.execute_script(&mut rt, r#"console.log({answer:42});
+        let frame = crate::frame::FrameRealm::new(
+            &mut rt,
+            1,
+            0,
+            "http://foreign.test/child",
+            "<html><body>child</body></html>",
+        )
+        .unwrap();
+        frame
+            .execute_script(
+                &mut rt,
+                r#"console.log({answer:42});
             globalThis.__obscura_objects = new Proxy({}, {get() { while (true) {} }});
             void 0;
-        "#).unwrap();
+        "#,
+            )
+            .unwrap();
         let events = rt.take_pending_runtime_events();
-        assert!(events.iter().any(|event| matches!(event, RuntimeEvent::Console(_))));
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, RuntimeEvent::Console(_))));
         assert!(rt.object_store.is_empty());
         assert_eq!(rt.evaluate("1 + 1").unwrap(), serde_json::json!(2.0));
         drop(frame);
@@ -6004,131 +6629,342 @@ mod tests {
     fn cdp_frame_console_objects_keep_their_world_without_leaking_child_store_entries() {
         let mut rt = setup_runtime("<html><body></body></html>");
         rt.set_runtime_events_enabled(true);
-        let frame = crate::frame::FrameRealm::new(&mut rt, 1, 0,
-            "http://foreign.test/child", "<html><body>child</body></html>").unwrap();
-        frame.execute_script(&mut rt, "console.log({answer:42})").unwrap();
+        let frame = crate::frame::FrameRealm::new(
+            &mut rt,
+            1,
+            0,
+            "http://foreign.test/child",
+            "<html><body>child</body></html>",
+        )
+        .unwrap();
+        frame
+            .execute_script(&mut rt, "console.log({answer:42})")
+            .unwrap();
         let events = rt.take_pending_runtime_events();
-        let oid = events.iter().find_map(|event| match event {
-            RuntimeEvent::Console(event) => event.args.iter().find_map(|arg| arg["objectId"].as_str()),
-            _ => None,
-        }).expect("missing console object").to_string();
-        let CdpEvaluation::Complete(result) = rt.start_cdp_call(
-            "function() { return [document.URL, this.answer]; }", Some(&oid), &[], true, false,
-        ).unwrap() else { panic!("expected a value"); };
-        assert_eq!(result.value.unwrap(), serde_json::json!(["http://foreign.test/child",42]));
-        assert_eq!(frame.evaluate(&mut rt, "Object.keys(globalThis.__obscura_objects).length").unwrap(),
-            serde_json::json!(0));
+        let oid = events
+            .iter()
+            .find_map(|event| match event {
+                RuntimeEvent::Console(event) => {
+                    event.args.iter().find_map(|arg| arg["objectId"].as_str())
+                }
+                _ => None,
+            })
+            .expect("missing console object")
+            .to_string();
+        let CdpEvaluation::Complete(result) = rt
+            .start_cdp_call(
+                "function() { return [document.URL, this.answer]; }",
+                Some(&oid),
+                &[],
+                true,
+                false,
+            )
+            .unwrap()
+        else {
+            panic!("expected a value");
+        };
+        assert_eq!(
+            result.value.unwrap(),
+            serde_json::json!(["http://foreign.test/child", 42])
+        );
+        assert_eq!(
+            frame
+                .evaluate(&mut rt, "Object.keys(globalThis.__obscura_objects).length")
+                .unwrap(),
+            serde_json::json!(0)
+        );
         rt.release_object(&oid);
-        assert_eq!(rt.evaluate("Object.keys(globalThis.__obscura_objects).length").unwrap(), serde_json::json!(0.0));
-        assert!(rt.start_cdp_call("function() { return this; }", Some(&oid), &[], true, false).is_err());
+        assert_eq!(
+            rt.evaluate("Object.keys(globalThis.__obscura_objects).length")
+                .unwrap(),
+            serde_json::json!(0.0)
+        );
+        assert!(rt
+            .start_cdp_call("function() { return this; }", Some(&oid), &[], true, false)
+            .is_err());
         drop(frame);
     }
 
     #[test]
     fn cdp_frame_handles_keep_the_wrapping_world_and_reject_reused_realms() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        let frame = crate::frame::FrameRealm::new(&mut rt, 1, 0,
-            "http://example.com/child", "<html><body>child</body></html>").unwrap();
-        frame.evaluate(&mut rt, "globalThis.childObject = {nested: {answer:42}}").unwrap();
-        let child = rt.start_cdp_evaluation_in_frame(Some(1), "childObject", false, false).unwrap();
-        let CdpEvaluation::Complete(child) = child else { panic!("expected a handle"); };
+        let frame = crate::frame::FrameRealm::new(
+            &mut rt,
+            1,
+            0,
+            "http://example.com/child",
+            "<html><body>child</body></html>",
+        )
+        .unwrap();
+        frame
+            .evaluate(&mut rt, "globalThis.childObject = {nested: {answer:42}}")
+            .unwrap();
+        let child = rt
+            .start_cdp_evaluation_in_frame(Some(1), "childObject", false, false)
+            .unwrap();
+        let CdpEvaluation::Complete(child) = child else {
+            panic!("expected a handle");
+        };
         let child_id = child.object_id.unwrap();
-        let root = rt.start_cdp_evaluation(
-            "globalThis.__obscura_frameObjects[1].window.childObject", false, false,
-        ).unwrap();
-        let CdpEvaluation::Complete(root) = root else { panic!("expected a handle"); };
+        let root = rt
+            .start_cdp_evaluation(
+                "globalThis.__obscura_frameObjects[1].window.childObject",
+                false,
+                false,
+            )
+            .unwrap();
+        let CdpEvaluation::Complete(root) = root else {
+            panic!("expected a handle");
+        };
         let root_id = root.object_id.unwrap();
-        for (id, expected) in [(&root_id, "http://example.com/test"), (&child_id, "http://example.com/child")] {
-            let result = rt.start_cdp_call("function() { return document.URL; }", Some(id), &[], true, false).unwrap();
-            let CdpEvaluation::Complete(result) = result else { panic!("expected a value"); };
+        for (id, expected) in [
+            (&root_id, "http://example.com/test"),
+            (&child_id, "http://example.com/child"),
+        ] {
+            let result = rt
+                .start_cdp_call(
+                    "function() { return document.URL; }",
+                    Some(id),
+                    &[],
+                    true,
+                    false,
+                )
+                .unwrap();
+            let CdpEvaluation::Complete(result) = result else {
+                panic!("expected a value");
+            };
             assert_eq!(result.value.unwrap(), serde_json::json!(expected));
         }
         drop(frame);
-        let _replacement = crate::frame::FrameRealm::new(&mut rt, 1, 0,
-            "http://example.com/new", "<html><body>new</body></html>").unwrap();
-        assert_eq!(rt.validate_cdp_object_context(&child_id).unwrap_err(), "Execution context was destroyed");
-        assert!(rt.start_cdp_call("function() { return 1; }", Some(&child_id), &[], true, false).is_err());
-        assert!(rt.start_cdp_call("function() { return document.URL; }", Some(&root_id), &[], true, false).is_ok());
+        let _replacement = crate::frame::FrameRealm::new(
+            &mut rt,
+            1,
+            0,
+            "http://example.com/new",
+            "<html><body>new</body></html>",
+        )
+        .unwrap();
+        assert_eq!(
+            rt.validate_cdp_object_context(&child_id).unwrap_err(),
+            "Execution context was destroyed"
+        );
+        assert!(rt
+            .start_cdp_call(
+                "function() { return 1; }",
+                Some(&child_id),
+                &[],
+                true,
+                false
+            )
+            .is_err());
+        assert!(rt
+            .start_cdp_call(
+                "function() { return document.URL; }",
+                Some(&root_id),
+                &[],
+                true,
+                false
+            )
+            .is_ok());
     }
 
     #[test]
     fn cdp_calls_reject_unknown_released_cross_world_and_malformed_node_handles() {
         let mut rt = setup_runtime("<html><body><h1>Main</h1></body></html>");
-        let frame = crate::frame::FrameRealm::new(&mut rt, 1, 0,
-            "http://example.com/child", "<html><body>child</body></html>").unwrap();
-        let CdpEvaluation::Complete(child) = rt.start_cdp_evaluation_in_frame(
-            Some(1), "({answer:42})", false, false,
-        ).unwrap() else { panic!("expected a handle"); };
+        let frame = crate::frame::FrameRealm::new(
+            &mut rt,
+            1,
+            0,
+            "http://example.com/child",
+            "<html><body>child</body></html>",
+        )
+        .unwrap();
+        let CdpEvaluation::Complete(child) = rt
+            .start_cdp_evaluation_in_frame(Some(1), "({answer:42})", false, false)
+            .unwrap()
+        else {
+            panic!("expected a handle");
+        };
         let child_id = child.object_id.unwrap();
-        let invalid = ["unknown", "node-", "node--1", "node-+1", "node-1e1", "node-4294967296",
-            "node-1;globalThis.__pwned=1;//", "node-1\n"];
+        let invalid = [
+            "unknown",
+            "node-",
+            "node--1",
+            "node-+1",
+            "node-1e1",
+            "node-4294967296",
+            "node-1;globalThis.__pwned=1;//",
+            "node-1\n",
+        ];
         for id in invalid {
-            assert!(rt.start_cdp_call("function() { globalThis.__pwned=1; }",
-                Some(id), &[], true, false).is_err(), "{id}");
-            assert!(rt.start_cdp_call("function(value) { globalThis.__pwned=1; }",
-                None, &[serde_json::json!({"objectId":id,"value":null})], true, false).is_err(), "{id}");
+            assert!(
+                rt.start_cdp_call(
+                    "function() { globalThis.__pwned=1; }",
+                    Some(id),
+                    &[],
+                    true,
+                    false
+                )
+                .is_err(),
+                "{id}"
+            );
+            assert!(
+                rt.start_cdp_call(
+                    "function(value) { globalThis.__pwned=1; }",
+                    None,
+                    &[serde_json::json!({"objectId":id,"value":null})],
+                    true,
+                    false
+                )
+                .is_err(),
+                "{id}"
+            );
         }
-        assert!(rt.start_cdp_call("function(value) { globalThis.__pwned=1; }", None,
-            &[serde_json::json!({"objectId":child_id})], true, false).is_err());
-        assert!(rt.start_cdp_call_in_frame(Some(1), "function(value) { return value.answer; }", None,
-            &[serde_json::json!({"objectId":child_id,"value":null})], true, false).is_ok());
-        let node_id = rt.with_dom(|dom| dom.query_selector("h1").unwrap().unwrap().raw()).unwrap();
-        assert!(rt.start_cdp_call("function() { return this.textContent; }",
-            Some(&format!("node-{node_id}")), &[], true, false).is_ok());
+        assert!(rt
+            .start_cdp_call(
+                "function(value) { globalThis.__pwned=1; }",
+                None,
+                &[serde_json::json!({"objectId":child_id})],
+                true,
+                false
+            )
+            .is_err());
+        assert!(rt
+            .start_cdp_call_in_frame(
+                Some(1),
+                "function(value) { return value.answer; }",
+                None,
+                &[serde_json::json!({"objectId":child_id,"value":null})],
+                true,
+                false
+            )
+            .is_ok());
+        let node_id = rt
+            .with_dom(|dom| dom.query_selector("h1").unwrap().unwrap().raw())
+            .unwrap();
+        assert!(rt
+            .start_cdp_call(
+                "function() { return this.textContent; }",
+                Some(&format!("node-{node_id}")),
+                &[],
+                true,
+                false
+            )
+            .is_ok());
         rt.release_object(&child_id);
-        assert!(rt.start_cdp_call("function() { globalThis.__pwned=1; }",
-            Some(&child_id), &[], true, false).is_err());
-        assert_eq!(rt.evaluate("globalThis.__pwned").unwrap(), serde_json::Value::Null);
+        assert!(rt
+            .start_cdp_call(
+                "function() { globalThis.__pwned=1; }",
+                Some(&child_id),
+                &[],
+                true,
+                false
+            )
+            .is_err());
+        assert_eq!(
+            rt.evaluate("globalThis.__pwned").unwrap(),
+            serde_json::Value::Null
+        );
         drop(frame);
     }
 
     #[test]
     fn cdp_suspension_recipes_never_restore_child_handles_in_the_main_world() {
         let mut rt = setup_runtime("<html><body><h1>Main</h1></body></html>");
-        let frame = crate::frame::FrameRealm::new(&mut rt, 1, 0,
-            "http://example.com/child", "<html><body>child</body></html>").unwrap();
-        let CdpEvaluation::Complete(child) = rt.start_cdp_evaluation_in_frame(
-            Some(1), "({answer:42})", false, false,
-        ).unwrap() else { panic!("expected a handle"); };
+        let frame = crate::frame::FrameRealm::new(
+            &mut rt,
+            1,
+            0,
+            "http://example.com/child",
+            "<html><body>child</body></html>",
+        )
+        .unwrap();
+        let CdpEvaluation::Complete(child) = rt
+            .start_cdp_evaluation_in_frame(Some(1), "({answer:42})", false, false)
+            .unwrap()
+        else {
+            panic!("expected a handle");
+        };
         let child_id = child.object_id.unwrap();
-        let CdpEvaluation::Complete(root) = rt.start_cdp_evaluation(
-            "document.querySelector('h1')", false, false,
-        ).unwrap() else { panic!("expected a handle"); };
+        let CdpEvaluation::Complete(root) = rt
+            .start_cdp_evaluation("document.querySelector('h1')", false, false)
+            .unwrap()
+        else {
+            panic!("expected a handle");
+        };
         let root_id = root.object_id.unwrap();
         let state = rt.take_cdp_object_state();
         drop(frame);
         drop(rt);
         let mut rt = setup_runtime("<html><body><h1>Main</h1></body></html>");
         rt.restore_cdp_object_state(state);
-        assert!(rt.start_cdp_call("function() { return document.URL; }",
-            Some(&child_id), &[], true, false).is_err());
-        let CdpEvaluation::Complete(value) = rt.start_cdp_call("function() { return this.textContent; }",
-            Some(&root_id), &[], true, false).unwrap() else { panic!("expected a value"); };
+        assert!(rt
+            .start_cdp_call(
+                "function() { return document.URL; }",
+                Some(&child_id),
+                &[],
+                true,
+                false
+            )
+            .is_err());
+        let CdpEvaluation::Complete(value) = rt
+            .start_cdp_call(
+                "function() { return this.textContent; }",
+                Some(&root_id),
+                &[],
+                true,
+                false,
+            )
+            .unwrap()
+        else {
+            panic!("expected a value");
+        };
         assert_eq!(value.value.unwrap(), serde_json::json!("Main"));
         rt.release_object_group();
-        assert!(rt.start_cdp_call("function() { return this; }",
-            Some(&root_id), &[], true, false).is_err());
+        assert!(rt
+            .start_cdp_call(
+                "function() { return this; }",
+                Some(&root_id),
+                &[],
+                true,
+                false
+            )
+            .is_err());
     }
 
     #[test]
     fn pending_cdp_frame_evaluation_rejects_a_retired_realm_with_a_reused_id() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        let frame = crate::frame::FrameRealm::new(&mut rt, 1, 0,
-            "http://example.com/child", "<html><body>old</body></html>").unwrap();
-        let evaluation = rt.start_cdp_evaluation_in_frame(
-            Some(1), "new Promise(() => {})", true, true,
-        ).unwrap();
+        let frame = crate::frame::FrameRealm::new(
+            &mut rt,
+            1,
+            0,
+            "http://example.com/child",
+            "<html><body>old</body></html>",
+        )
+        .unwrap();
+        let evaluation = rt
+            .start_cdp_evaluation_in_frame(Some(1), "new Promise(() => {})", true, true)
+            .unwrap();
         let CdpEvaluation::Pending(pending) = evaluation else {
             panic!("expected a pending child evaluation");
         };
         assert!(rt.has_cdp_evaluation(&pending));
         drop(frame);
-        let _replacement = crate::frame::FrameRealm::new(&mut rt, 1, 0,
-            "http://example.com/child", "<html><body>new</body></html>").unwrap();
+        let _replacement = crate::frame::FrameRealm::new(
+            &mut rt,
+            1,
+            0,
+            "http://example.com/child",
+            "<html><body>new</body></html>",
+        )
+        .unwrap();
         assert!(!rt.has_cdp_evaluation(&pending));
         assert!(!rt.cdp_evaluation_ready(&pending));
-        assert_eq!(rt.finish_cdp_evaluation(pending, true).unwrap_err(),
-            "Execution context was destroyed");
+        assert_eq!(
+            rt.finish_cdp_evaluation(pending, true).unwrap_err(),
+            "Execution context was destroyed"
+        );
         assert!(rt.pending_cdp_evaluations.is_empty());
     }
 
@@ -6197,7 +7033,9 @@ mod tests {
 
     #[test]
     fn table_rows_preserve_factory_brands_and_reject_non_table_receivers() {
-        let mut rt = setup_runtime("<html><body><table><tr><th>Header</th></tr></table><h1>Heading</h1></body></html>");
+        let mut rt = setup_runtime(
+            "<html><body><table><tr><th>Header</th></tr></table><h1>Heading</h1></body></html>",
+        );
         assert_eq!(rt.evaluate(r#"(() => {
             const parsed = document.querySelector('table');
             const created = document.createElement('table');
@@ -6220,22 +7058,43 @@ mod tests {
     #[test]
     fn table_rows_are_live_in_child_realms() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        let frame = crate::frame::FrameRealm::new(&mut rt, 1, 0,
-            "http://example.com/child", "<html><body><table><tr><th>Header</th></tr></table></body></html>").unwrap();
-        assert_eq!(frame.evaluate(&mut rt, r#"(() => {
+        let frame = crate::frame::FrameRealm::new(
+            &mut rt,
+            1,
+            0,
+            "http://example.com/child",
+            "<html><body><table><tr><th>Header</th></tr></table></body></html>",
+        )
+        .unwrap();
+        assert_eq!(
+            frame
+                .evaluate(
+                    &mut rt,
+                    r#"(() => {
             const table = document.querySelector('table');
             const rows = table.rows;
             const branded = table instanceof HTMLTableElement && rows instanceof HTMLCollection;
             table.querySelector('tbody').append(document.createElement('tr'));
             return [branded, rows.length, table.cloneNode(true).rows.length];
-        })()"#).unwrap(), serde_json::json!([true,2,2]));
+        })()"#
+                )
+                .unwrap(),
+            serde_json::json!([true, 2, 2])
+        );
     }
 
     #[test]
     fn table_members_preserve_child_realm_collections_and_borrowed_methods() {
-        let mut rt = setup_runtime("<html><body><table><tr><td>Parent</td></tr></table></body></html>");
-        let _frame = crate::frame::FrameRealm::new(&mut rt, 1, 0,
-            "http://example.com/child", "<html><body><table><tr><th>Header</th></tr></table></body></html>").unwrap();
+        let mut rt =
+            setup_runtime("<html><body><table><tr><td>Parent</td></tr></table></body></html>");
+        let _frame = crate::frame::FrameRealm::new(
+            &mut rt,
+            1,
+            0,
+            "http://example.com/child",
+            "<html><body><table><tr><th>Header</th></tr></table></body></html>",
+        )
+        .unwrap();
         assert_eq!(rt.evaluate(r#"(() => {
             const child = globalThis.__obscura_frameObjects[1].document;
             const table = child.querySelector('table'), body = table.tBodies[0], row = body.rows[0];
@@ -6257,10 +7116,12 @@ mod tests {
 
     #[test]
     fn table_cell_colspan_and_rowspan_reflect_through_the_idl_surface() {
-        let mut rt = setup_runtime(r#"<table><tbody>
+        let mut rt = setup_runtime(
+            r#"<table><tbody>
             <tr><td id="plain">a</td><td id="markup" colspan="4" rowspan="2">b</td></tr>
             <tr><td id="invalid" colspan="abc">c</td><th id="setter">d</th></tr>
-        </tbody></table>"#);
+        </tbody></table>"#,
+        );
         assert_eq!(rt.evaluate(r#"(() => {
             const cell = document.getElementById('setter');
             cell.colSpan = 5; cell.rowSpan = 2;
@@ -6277,10 +7138,16 @@ mod tests {
                 return [cell.colSpan, cell.rowSpan];
             });
         })()"#).unwrap(), serde_json::json!([[1,0],[1,1],[1,0],[2,2],[1,1],[1000,1001],[1000,65534],[1000,65534]]));
-        assert_eq!(rt.evaluate(r#"(() => {
+        assert_eq!(
+            rt.evaluate(
+                r#"(() => {
             const cell = document.getElementById('setter'); cell.setAttribute('rowspan', '-0');
             return Object.is(cell.rowSpan, -0);
-        })()"#).unwrap(), serde_json::json!(false));
+        })()"#
+            )
+            .unwrap(),
+            serde_json::json!(false)
+        );
         assert_eq!(rt.evaluate(r#"(() => {
             const cell = document.getElementById('setter');
             return [0, -1, 2.9, 1001, 65535, 2147483647, 2147483648, 4294967296, NaN, Infinity].map(value => {
@@ -6295,8 +7162,14 @@ mod tests {
     #[test]
     fn table_cell_spans_keep_brands_and_borrowed_child_realm_accessors() {
         let mut rt = setup_runtime("<table><tr><td>Parent</td></tr></table><div id='other'></div>");
-        let _frame = crate::frame::FrameRealm::new(&mut rt, 1, 0,
-            "http://example.com/child", "<table><tr><th>Child</th></tr></table>").unwrap();
+        let _frame = crate::frame::FrameRealm::new(
+            &mut rt,
+            1,
+            0,
+            "http://example.com/child",
+            "<table><tr><th>Child</th></tr></table>",
+        )
+        .unwrap();
         assert_eq!(rt.evaluate(r#"(() => {
             const child = globalThis.__obscura_frameObjects[1].document;
             const cell = child.querySelector('th');
@@ -6335,9 +7208,11 @@ mod tests {
     #[cfg(feature = "render")]
     #[test]
     fn table_cell_span_assignment_updates_layout() {
-        let mut rt = setup_runtime(r#"<table id="table" style="width:600px;table-layout:fixed;border-collapse:collapse">
+        let mut rt = setup_runtime(
+            r#"<table id="table" style="width:600px;table-layout:fixed;border-collapse:collapse">
             <thead><tr><th>A</th><th>B</th><th>C</th></tr></thead>
-            <tbody><tr><td id="empty">No records found</td></tr></tbody></table>"#);
+            <tbody><tr><td id="empty">No records found</td></tr></tbody></table>"#,
+        );
         assert_eq!(rt.evaluate(r#"(() => {
             const cell = document.getElementById('empty');
             const before = cell.getBoundingClientRect().width;
@@ -6351,7 +7226,9 @@ mod tests {
         let mut rt = setup_runtime("<html><body><select id='custom' is='native-select'><option value='a'>A</option></select></body></html>");
         let _frame = crate::frame::FrameRealm::new(&mut rt, 1, 0,
             "http://example.com/child", "<html><body><select><option value='a'>A</option><option value='b'>B</option></select></body></html>").unwrap();
-        assert_eq!(rt.evaluate(r#"(() => {
+        assert_eq!(
+            rt.evaluate(
+                r#"(() => {
             const child = globalThis.__obscura_frameObjects[1].document;
             const select = child.querySelector('select'), option = child.createElement('option');
             option.value = 'n'; select[0] = option;
@@ -6380,32 +7257,61 @@ mod tests {
                 retained === document.getElementById('custom'), retained.marker,
                 retained.upgraded, retained instanceof NativeSelect, retained[0].value,
                 created[0] === created.item(0), '0' in foreign];
-        })()"#).unwrap(), serde_json::json!([[true,true,"n",true,true,false],
-            1,true,true,true,"retained",true,true,"upgraded",true,false]));
+        })()"#
+            )
+            .unwrap(),
+            serde_json::json!([
+                [true, true, "n", true, true, false],
+                1,
+                true,
+                true,
+                true,
+                "retained",
+                true,
+                true,
+                "upgraded",
+                true,
+                false
+            ])
+        );
     }
 
     #[test]
     fn noninteractive_dialogs_do_not_accept_destructive_confirmation() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        assert_eq!(rt.evaluate(r#"(() => {
+        assert_eq!(
+            rt.evaluate(
+                r#"(() => {
             const records = ["keep"];
             const accepted = confirm("Delete this record?");
             if (accepted) records.pop();
             return {accepted, records, prompt: prompt("Edit", "draft"),
                 alertResult: typeof alert("Notice")};
-        })()"#).unwrap(), serde_json::json!({
-            "accepted": false, "records": ["keep"], "prompt": null,
-            "alertResult": "undefined",
-        }));
+        })()"#
+            )
+            .unwrap(),
+            serde_json::json!({
+                "accepted": false, "records": ["keep"], "prompt": null,
+                "alertResult": "undefined",
+            })
+        );
     }
 
     #[test]
     fn noninteractive_dialog_defaults_apply_to_child_realms() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        let frame = crate::frame::FrameRealm::new(&mut rt, 1, 0,
-            "http://example.com/child", "<html><body></body></html>").unwrap();
-        assert_eq!(frame.evaluate(&mut rt, "confirm('Delete?')").unwrap(),
-            serde_json::json!(false));
+        let frame = crate::frame::FrameRealm::new(
+            &mut rt,
+            1,
+            0,
+            "http://example.com/child",
+            "<html><body></body></html>",
+        )
+        .unwrap();
+        assert_eq!(
+            frame.evaluate(&mut rt, "confirm('Delete?')").unwrap(),
+            serde_json::json!(false)
+        );
     }
 
     #[cfg(obscura_external_bootstrap)]
@@ -6413,7 +7319,9 @@ mod tests {
     fn snapshot_core_methods_have_bytecode_before_first_use() {
         crate::v8_flags::set_v8_flags("--allow-natives-syntax");
         let mut rt = super::ObscuraJsRuntime::new();
-        assert_eq!(rt.evaluate(r#"(() => {
+        assert_eq!(
+            rt.evaluate(
+                r#"(() => {
             const methods = [Node, Element, Document, Response, Headers,
                 Node.prototype.appendChild, Document.prototype.createElement,
                 Object.getOwnPropertyDescriptor(Node.prototype, 'textContent').get,
@@ -6422,14 +7330,20 @@ mod tests {
             // restored closures whose entry point is still CompileLazy.
             return methods.filter(fn => !(%GetOptimizationStatus(fn) & (1 << 6)))
                 .map(fn => fn.name);
-        })()"#).unwrap(), serde_json::json!([]),
-            "common browser operations must not recompile in each fresh document");
+        })()"#
+            )
+            .unwrap(),
+            serde_json::json!([]),
+            "common browser operations must not recompile in each fresh document"
+        );
     }
 
     #[test]
     fn snapshot_compiler_is_not_available_in_page_or_frame_realms() {
         let mut rt = setup_runtime("<html><body><iframe id='frame'></iframe></body></html>");
-        assert_eq!(rt.evaluate(r#"(() => {
+        assert_eq!(
+            rt.evaluate(
+                r#"(() => {
             const check = `(function() {
                 let denied = false;
                 try { Function('return %GetOptimizationStatus(function() {});')(); }
@@ -6437,7 +7351,11 @@ mod tests {
                 return denied && !('__obscura_snapshot_compile' in globalThis);
             })()`;
             return [eval(check), document.getElementById('frame').contentWindow.eval(check)];
-        })()"#).unwrap(), serde_json::json!([true, true]));
+        })()"#
+            )
+            .unwrap(),
+            serde_json::json!([true, true])
+        );
     }
 
     #[test]
@@ -6450,54 +7368,92 @@ mod tests {
         let source = include_str!("../js/bootstrap.js")
             .replace("/* INDEXED_DB */", include_str!("../js/indexed_db.js"))
             .replace("/* NATIVE_WEBGL */", &native_webgl);
-        assert!(source.is_ascii(), "use Unicode escapes in bootstrap literals so source can be shared");
+        assert!(
+            source.is_ascii(),
+            "use Unicode escapes in bootstrap literals so source can be shared"
+        );
         if cfg!(obscura_external_bootstrap) {
-            assert_eq!(super::SNAPSHOT.windows(source.len())
-                .filter(|window| *window == source.as_bytes()).count(), 1,
-                "native snapshots must retain one shared source backing");
+            assert_eq!(
+                super::SNAPSHOT
+                    .windows(source.len())
+                    .filter(|window| *window == source.as_bytes())
+                    .count(),
+                1,
+                "native snapshots must retain one shared source backing"
+            );
         }
     }
 
     #[test]
     fn custom_element_names_keep_unicode_characters() {
         let mut rt = setup_runtime("<main></main>");
-        assert_eq!(rt.evaluate(r#"['widget-\u00e9','widget-\u00b7','widget-\u0100'].every(name => {
+        assert_eq!(
+            rt.evaluate(
+                r#"['widget-\u00e9','widget-\u00b7','widget-\u0100'].every(name => {
             customElements.define(name, class extends HTMLElement {});
             return typeof customElements.get(name) === 'function';
-        })"#).unwrap(), serde_json::json!(true));
+        })"#
+            )
+            .unwrap(),
+            serde_json::json!(true)
+        );
     }
 
     #[test]
     fn classic_code_cache_reuses_compilation_not_page_state() {
         use std::sync::atomic::Ordering;
-        let declarations = (0..256).map(|i| format!("function f{i}(){{return {i};}}"))
+        let declarations = (0..256)
+            .map(|i| format!("function f{i}(){{return {i};}}"))
             .collect::<String>();
-        let source = format!("{declarations}\nglobalThis.answer=f137();\
-            globalThis.runs=(globalThis.runs||0)+1;");
+        let source = format!(
+            "{declarations}\nglobalThis.answer=f137();\
+            globalThis.runs=(globalThis.runs||0)+1;"
+        );
         let url = "https://code-cache.test/app.js";
         for _ in 0..2 {
-            let mut runtime = super::ObscuraJsRuntime::with_base_url("https://code-cache.test/page");
+            let mut runtime =
+                super::ObscuraJsRuntime::with_base_url("https://code-cache.test/page");
             runtime.set_url("https://code-cache.test/page");
             runtime.execute_script(url, &source).unwrap();
-            assert_eq!(runtime.evaluate("[answer,runs]").unwrap(), serde_json::json!([137,1]));
-            runtime.execute_script("<mutate>", "answer=999;runs=99;").unwrap();
+            assert_eq!(
+                runtime.evaluate("[answer,runs]").unwrap(),
+                serde_json::json!([137, 1])
+            );
+            runtime
+                .execute_script("<mutate>", "answer=999;runs=99;")
+                .unwrap();
         }
-        assert_eq!(super::CLASSIC_CODE_CACHE_ACCEPTED.load(Ordering::Relaxed), 1,
-            "fresh isolate should consume compiled data for identical source");
+        assert_eq!(
+            super::CLASSIC_CODE_CACHE_ACCEPTED.load(Ordering::Relaxed),
+            1,
+            "fresh isolate should consume compiled data for identical source"
+        );
         // Same URL and byte length must not make changed source share bytecode.
         let changed = source.replace("return 137;", "return 731;");
         let mut runtime = super::ObscuraJsRuntime::with_base_url("https://code-cache.test/page");
         runtime.set_url("https://code-cache.test/page");
         runtime.execute_script(url, &changed).unwrap();
-        assert_eq!(runtime.evaluate("[answer,runs]").unwrap(), serde_json::json!([731,1]));
-        assert_eq!(super::CLASSIC_CODE_CACHE_ACCEPTED.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            runtime.evaluate("[answer,runs]").unwrap(),
+            serde_json::json!([731, 1])
+        );
+        assert_eq!(
+            super::CLASSIC_CODE_CACHE_ACCEPTED.load(Ordering::Relaxed),
+            1
+        );
         drop(runtime);
         let mut other_origin = super::ObscuraJsRuntime::with_base_url("https://other.test/page");
         other_origin.set_url("https://other.test/page");
         other_origin.execute_script(url, &changed).unwrap();
-        assert_eq!(other_origin.evaluate("[answer,runs]").unwrap(), serde_json::json!([731,1]));
-        assert_eq!(super::CLASSIC_CODE_CACHE_ACCEPTED.load(Ordering::Relaxed), 1,
-            "code reuse is partitioned by document origin");
+        assert_eq!(
+            other_origin.evaluate("[answer,runs]").unwrap(),
+            serde_json::json!([731, 1])
+        );
+        assert_eq!(
+            super::CLASSIC_CODE_CACHE_ACCEPTED.load(Ordering::Relaxed),
+            1,
+            "code reuse is partitioned by document origin"
+        );
     }
 
     use super::*;
@@ -6508,26 +7464,40 @@ mod tests {
         let warmup = ObscuraJsRuntime::new();
         let guard = ISOLATE_CREATE_LOCK.lock().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
-        let workers = (0..8).map(|id| {
-            let tx = tx.clone();
-            std::thread::spawn(move || {
-                for _ in 0..4 {
-                    let mut rt = ObscuraJsRuntime::new();
-                    rt.set_dom(parse_html("<p id='value'>fresh</p>"));
-                    rt.run_page_init();
-                    assert_eq!(rt.evaluate("typeof globalThis.worker").unwrap(), serde_json::json!("undefined"));
-                    rt.execute_script("worker", &format!("globalThis.worker={id};")).unwrap();
-                    assert_eq!(rt.evaluate("[worker,document.getElementById('value').textContent]").unwrap(),
-                        serde_json::json!([id, "fresh"]));
-                    tx.send(()).unwrap();
-                }
+        let workers = (0..8)
+            .map(|id| {
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..4 {
+                        let mut rt = ObscuraJsRuntime::new();
+                        rt.set_dom(parse_html("<p id='value'>fresh</p>"));
+                        rt.run_page_init();
+                        assert_eq!(
+                            rt.evaluate("typeof globalThis.worker").unwrap(),
+                            serde_json::json!("undefined")
+                        );
+                        rt.execute_script("worker", &format!("globalThis.worker={id};"))
+                            .unwrap();
+                        assert_eq!(
+                            rt.evaluate("[worker,document.getElementById('value').textContent]")
+                                .unwrap(),
+                            serde_json::json!([id, "fresh"])
+                        );
+                        tx.send(()).unwrap();
+                    }
+                })
             })
-        }).collect::<Vec<_>>();
+            .collect::<Vec<_>>();
         let independent = rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok();
         drop(guard);
-        for worker in workers { worker.join().unwrap(); }
+        for worker in workers {
+            worker.join().unwrap();
+        }
         drop(warmup);
-        assert!(independent, "one busy isolate constructor blocked every page");
+        assert!(
+            independent,
+            "one busy isolate constructor blocked every page"
+        );
         assert_eq!(rx.try_iter().count(), 31);
     }
 
@@ -6538,7 +7508,9 @@ mod tests {
         let mut rt = ObscuraJsRuntime::new();
         rt.set_dom(parse_html("<p id='value'>text</p>"));
         rt.run_page_init();
-        let result = rt.evaluate(r#"(() => {
+        let result = rt
+            .evaluate(
+                r#"(() => {
             const text = fn => Function.prototype.toString.call(fn);
             const accessor = (proto, key) => Object.getOwnPropertyDescriptor(proto, key);
             const mismatches = [];
@@ -6568,16 +7540,21 @@ mod tests {
                 enough: checked > 1000,
                 mismatches: mismatches.slice(0, 5),
             };
-        })()"#).unwrap();
-        assert_eq!(result, serde_json::json!({
-            "getter": "function get nodeType() { [native code] }",
-            "setter": "function set textContent() { [native code] }",
-            "method": "function appendChild() { [native code] }",
-            "viaInstance": "function get textContent() { [native code] }",
-            "pageFunction": "function () { return 1; }",
-            "enough": true,
-            "mismatches": [],
-        }));
+        })()"#,
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!({
+                "getter": "function get nodeType() { [native code] }",
+                "setter": "function set textContent() { [native code] }",
+                "method": "function appendChild() { [native code] }",
+                "viaInstance": "function get textContent() { [native code] }",
+                "pageFunction": "function () { return 1; }",
+                "enough": true,
+                "mismatches": [],
+            })
+        );
     }
 
     #[test]
@@ -6585,24 +7562,39 @@ mod tests {
         retain_read_only_heap();
         retain_read_only_heap();
         for _ in 0..500 {
-            if READ_ONLY_HEAP_RETAINED.load(std::sync::atomic::Ordering::Acquire) { break; }
+            if READ_ONLY_HEAP_RETAINED.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(READ_ONLY_HEAP_RETAINED.load(std::sync::atomic::Ordering::Acquire));
         // Create and dispose runtimes one after another, as a navigating page
         // does, on this thread and on others at once.
-        let workers = (0..4).map(|id| std::thread::spawn(move || {
-            for round in 0..5 {
-                let mut rt = ObscuraJsRuntime::new();
-                rt.set_dom(parse_html("<p id='value'>fresh</p>"));
-                rt.run_page_init();
-                assert_eq!(rt.evaluate("typeof globalThis.mark").unwrap(), serde_json::json!("undefined"));
-                rt.execute_script("mark", &format!("globalThis.mark={};", id * 10 + round)).unwrap();
-                assert_eq!(rt.evaluate("[mark,document.getElementById('value').textContent]").unwrap(),
-                    serde_json::json!([id * 10 + round, "fresh"]));
-            }
-        })).collect::<Vec<_>>();
-        for worker in workers { worker.join().unwrap(); }
+        let workers = (0..4)
+            .map(|id| {
+                std::thread::spawn(move || {
+                    for round in 0..5 {
+                        let mut rt = ObscuraJsRuntime::new();
+                        rt.set_dom(parse_html("<p id='value'>fresh</p>"));
+                        rt.run_page_init();
+                        assert_eq!(
+                            rt.evaluate("typeof globalThis.mark").unwrap(),
+                            serde_json::json!("undefined")
+                        );
+                        rt.execute_script("mark", &format!("globalThis.mark={};", id * 10 + round))
+                            .unwrap();
+                        assert_eq!(
+                            rt.evaluate("[mark,document.getElementById('value').textContent]")
+                                .unwrap(),
+                            serde_json::json!([id * 10 + round, "fresh"])
+                        );
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        for worker in workers {
+            worker.join().unwrap();
+        }
     }
 
     #[test]
@@ -6611,13 +7603,21 @@ mod tests {
         for _ in 0..200 {
             let started = std::time::Instant::now();
             rt.execute_script_with_timeout(
-                "fast-script", "globalThis.completed = true;",
+                "fast-script",
+                "globalThis.completed = true;",
                 std::time::Duration::from_secs(2),
-            ).unwrap();
-            assert!(started.elapsed() < std::time::Duration::from_secs(1),
-                "completed script waited for its cancelled watchdog: {:?}", started.elapsed());
+            )
+            .unwrap();
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(1),
+                "completed script waited for its cancelled watchdog: {:?}",
+                started.elapsed()
+            );
         }
-        assert_eq!(rt.evaluate("globalThis.completed").unwrap(), serde_json::json!(true));
+        assert_eq!(
+            rt.evaluate("globalThis.completed").unwrap(),
+            serde_json::json!(true)
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -6633,8 +7633,10 @@ mod tests {
         for guard in guards {
             assert!(!rt.disarm_watchdog(guard));
         }
-        assert!(armed <= before + 8,
-            "bounded operations created unbounded watchdog threads: {before} -> {armed}");
+        assert!(
+            armed <= before + 8,
+            "bounded operations created unbounded watchdog threads: {before} -> {armed}"
+        );
         assert_eq!(rt.evaluate("1 + 1").unwrap(), serde_json::json!(2.0));
     }
 
@@ -6652,15 +7654,36 @@ mod tests {
     #[test]
     fn inner_text_cache_tracks_native_dom_mutations_across_tasks() {
         let mut rt = setup_runtime("<!doctype html><style>.hide{display:none}</style><div id=host><span id=child>visible</span></div>");
-        assert_eq!(rt.evaluate("document.getElementById('host').innerText").unwrap(), serde_json::json!("visible"));
+        assert_eq!(
+            rt.evaluate("document.getElementById('host').innerText")
+                .unwrap(),
+            serde_json::json!("visible")
+        );
         let generation = rt.state.borrow().activity_generation;
-        let child = rt.with_dom(|dom| dom.get_element_by_id("child").unwrap()).unwrap();
-        rt.with_dom(|dom| dom.with_node_mut(child, |node| node.set_attribute("class", "hide".into()))).unwrap();
-        assert_eq!(rt.state.borrow().activity_generation, generation,
-            "this edit bypasses the JavaScript activity counter");
-        assert_eq!(rt.evaluate("document.getElementById('host').innerText").unwrap(), serde_json::json!(""));
-        rt.with_dom(|dom| dom.with_node_mut(child, |node| node.set_attribute("class", "".into()))).unwrap();
-        assert_eq!(rt.evaluate("document.getElementById('host').innerText").unwrap(), serde_json::json!("visible"));
+        let child = rt
+            .with_dom(|dom| dom.get_element_by_id("child").unwrap())
+            .unwrap();
+        rt.with_dom(|dom| {
+            dom.with_node_mut(child, |node| node.set_attribute("class", "hide".into()))
+        })
+        .unwrap();
+        assert_eq!(
+            rt.state.borrow().activity_generation,
+            generation,
+            "this edit bypasses the JavaScript activity counter"
+        );
+        assert_eq!(
+            rt.evaluate("document.getElementById('host').innerText")
+                .unwrap(),
+            serde_json::json!("")
+        );
+        rt.with_dom(|dom| dom.with_node_mut(child, |node| node.set_attribute("class", "".into())))
+            .unwrap();
+        assert_eq!(
+            rt.evaluate("document.getElementById('host').innerText")
+                .unwrap(),
+            serde_json::json!("visible")
+        );
     }
 
     #[cfg(feature = "render")]
@@ -6668,11 +7691,18 @@ mod tests {
     fn static_accessibility_visibility_does_not_allocate_geometry() {
         let rt = setup_runtime("<!doctype html><style>.gone{display:none}.hidden{visibility:hidden}.shown{visibility:visible}</style><div class=gone id=gone>hidden</div><div class=hidden id=hidden><span class=shown id=shown>visible</span></div>");
         let styles = rt.accessibility_styles();
-        let ids = rt.with_dom(|dom| ["gone", "hidden", "shown"].map(|id| dom.get_element_by_id(id).unwrap())).unwrap();
+        let ids = rt
+            .with_dom(|dom| {
+                ["gone", "hidden", "shown"].map(|id| dom.get_element_by_id(id).unwrap())
+            })
+            .unwrap();
         assert!(styles[&ids[0]].display_none);
         assert_eq!(styles[&ids[1]].visibility_hidden, Some(true));
         assert_eq!(styles[&ids[2]].visibility_hidden, Some(false));
-        assert!(rt.state.borrow().prepared_render.is_none(), "a static visibility read must not retain layout/text geometry for an entire document");
+        assert!(
+            rt.state.borrow().prepared_render.is_none(),
+            "a static visibility read must not retain layout/text geometry for an entire document"
+        );
     }
 
     #[test]
@@ -6681,8 +7711,10 @@ mod tests {
         rt.set_dom(parse_html("<html><body></body></html>"));
         rt.set_url("https://example.com/document.xhtml");
         rt.run_page_init();
-        assert_eq!(rt.evaluate("document.contentType").unwrap(),
-            serde_json::json!("application/xhtml+xml"));
+        assert_eq!(
+            rt.evaluate("document.contentType").unwrap(),
+            serde_json::json!("application/xhtml+xml")
+        );
     }
 
     #[test]
@@ -6694,19 +7726,33 @@ mod tests {
         rt.run_page_init();
         for (width, height) in [(1280, 800), (700, 500)] {
             rt.set_screen_size_override(Some((width as f64, height as f64)), true);
-            assert_eq!(rt.evaluate("[screen.width, screen.height, screen.availWidth, screen.availHeight]").unwrap(),
-                serde_json::json!([width, height, width, height]));
-            assert_eq!(rt.evaluate(r#"(() => {
+            assert_eq!(
+                rt.evaluate("[screen.width, screen.height, screen.availWidth, screen.availHeight]")
+                    .unwrap(),
+                serde_json::json!([width, height, width, height])
+            );
+            assert_eq!(
+                rt.evaluate(
+                    r#"(() => {
                 const names = ['__obscura_screen_w', '__obscura_screen_h'];
                 return names.every(name => {
                     const descriptor = Object.getOwnPropertyDescriptor(window, name);
                     return descriptor.writable && descriptor.configurable && !descriptor.enumerable
                         && !Reflect.ownKeys(window).includes(name);
                 });
-            })()"#).unwrap(), serde_json::json!(true));
+            })()"#
+                )
+                .unwrap(),
+                serde_json::json!(true)
+            );
             rt.set_screen_size_override(None, false);
-            assert_eq!(rt.evaluate("[__obscura_screen_w, __obscura_screen_h].every(value => value === undefined)").unwrap(),
-                serde_json::json!(true));
+            assert_eq!(
+                rt.evaluate(
+                    "[__obscura_screen_w, __obscura_screen_h].every(value => value === undefined)"
+                )
+                .unwrap(),
+                serde_json::json!(true)
+            );
         }
     }
 
@@ -6715,7 +7761,9 @@ mod tests {
         let mut rt = setup_runtime("<button id='target'>Click</button>");
         rt.set_viewport(900.0, 700.0);
         rt.set_screen_size_override(Some((1280.0, 800.0)), true);
-        assert_eq!(rt.evaluate(r#"(() => {
+        assert_eq!(
+            rt.evaluate(
+                r#"(() => {
             document.getElementById('target').click();
             globalThis.__obscura_await_rejected = false;
             globalThis.__obscura_page_owned = 42;
@@ -6729,11 +7777,18 @@ mod tests {
                 surfaces.every(keys => keys.includes('__obscura_page_owned')),
                 Object.keys(ordinary).includes('__obscura_screen_w'),
                 innerWidth, innerHeight, screen.width, screen.height];
-        })()"#).unwrap(), serde_json::json!([true, true, true, 900, 700, 1280, 800]));
+        })()"#
+            )
+            .unwrap(),
+            serde_json::json!([true, true, true, 900, 700, 1280, 800])
+        );
         rt.set_screen_size_override(None, false);
         rt.set_screen_size_override(Some((1400.0, 900.0)), true);
-        assert_eq!(rt.evaluate("[Reflect.ownKeys(window).includes('__obscura_screen_w'), screen.width]").unwrap(),
-            serde_json::json!([false, 1400]));
+        assert_eq!(
+            rt.evaluate("[Reflect.ownKeys(window).includes('__obscura_screen_w'), screen.width]")
+                .unwrap(),
+            serde_json::json!([false, 1400])
+        );
     }
 
     #[test]
@@ -6787,42 +7842,60 @@ mod tests {
         assert!(!weak.is_empty(), "a caller-held method must remain live");
         drop(value);
         rt.collect_garbage();
-        assert!(weak.is_empty(), "native-source metadata must not own a removed method");
+        assert!(
+            weak.is_empty(),
+            "native-source metadata must not own a removed method"
+        );
     }
 
     #[test]
     fn native_metadata_does_not_retain_removed_accessors() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        let value = rt.execute_runtime_script("<removed-native-accessor>", r#"(() => {
+        let value = rt
+            .execute_runtime_script(
+                "<removed-native-accessor>",
+                r#"(() => {
             const fn = Object.getOwnPropertyDescriptor(MouseEvent.prototype, 'x').get;
             if (Function.prototype.toString.call(fn) !== 'function get x() { [native code] }') {
                 throw new Error('Live accessor lost its native source');
             }
             delete MouseEvent.prototype.x;
             return fn;
-        })()"#.into()).unwrap();
+        })()"#
+                    .into(),
+            )
+            .unwrap();
         let weak = deno_core::v8::Weak::new(rt.runtime().v8_isolate(), &value);
         rt.collect_garbage();
         assert!(!weak.is_empty(), "a caller-held accessor must remain live");
         drop(value);
         rt.collect_garbage();
-        assert!(weak.is_empty(), "native-source metadata must not own a removed accessor");
+        assert!(
+            weak.is_empty(),
+            "native-source metadata must not own a removed accessor"
+        );
     }
 
     #[test]
     fn native_source_survives_page_replacement_of_weak_collection_methods() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        assert_eq!(rt.evaluate_script(r#"(() => {
+        assert_eq!(
+            rt.evaluate_script(
+                r#"(() => {
             const method = AudioBuffer.prototype.copyToChannel;
             const getter = Object.getOwnPropertyDescriptor(MouseEvent.prototype, 'x').get;
             const fail = () => { throw new Error('Page collection method called'); };
             WeakSet.prototype.has = WeakSet.prototype.add = fail;
             WeakMap.prototype.has = WeakMap.prototype.get = WeakMap.prototype.set = fail;
             return [method.toString(), getter.toString()];
-        })()"#).unwrap(), serde_json::json!([
-            "function copyToChannel() { [native code] }",
-            "function get x() { [native code] }",
-        ]));
+        })()"#
+            )
+            .unwrap(),
+            serde_json::json!([
+                "function copyToChannel() { [native code] }",
+                "function get x() { [native code] }",
+            ])
+        );
     }
 
     // #1013: removeAttribute('id') must update the id_index so getElementById no
@@ -6907,14 +7980,13 @@ mod tests {
             rt.mark_render_resources_in_flight(requests).len(),
             MAX_PENDING_RENDER_RESOURCES
         );
-        assert!(
-            rt.mark_render_resources_in_flight(vec![(
+        assert!(rt
+            .mark_render_resources_in_flight(vec![(
                 "https://assets.test/extra.png".to_string(),
                 None,
                 false,
             )])
-            .is_empty()
-        );
+            .is_empty());
     }
 
     /// A load that answers after the document was retired (abort is not a
@@ -6993,9 +8065,9 @@ mod tests {
         let mut rt = ObscuraJsRuntime::new();
         rt.set_stealth_client(std::sync::Arc::new(
             obscura_net::StealthHttpClient::with_proxy(
-            std::sync::Arc::new(obscura_net::CookieJar::new()),
-            None,
-            true,
+                std::sync::Arc::new(obscura_net::CookieJar::new()),
+                None,
+                true,
             ),
         ));
         assert!(rt.has_page_transport());
@@ -7310,7 +8382,9 @@ mod tests {
     #[test]
     fn initial_blank_iframe_has_no_doctype_and_starts_in_quirks_mode() {
         let mut rt = setup_runtime("<!doctype html><body></body>");
-        assert_eq!(rt.evaluate(r#"(() => {
+        assert_eq!(
+            rt.evaluate(
+                r#"(() => {
             const iframe = document.createElement('iframe');
             document.body.appendChild(iframe);
             const child = iframe.contentWindow;
@@ -7320,9 +8394,14 @@ mod tests {
                 document.documentElement.nodeName, document.head.nodeName, document.body.nodeName
             ])`));
             return [initial, document.compatMode];
-        })()"#).unwrap(), serde_json::json!([
-            ["BackCompat", null, [1], "HTML", "HEAD", "BODY"], "CSS1Compat"
-        ]));
+        })()"#
+            )
+            .unwrap(),
+            serde_json::json!([
+                ["BackCompat", null, [1], "HTML", "HEAD", "BODY"],
+                "CSS1Compat"
+            ])
+        );
     }
 
     #[test]
@@ -7330,7 +8409,9 @@ mod tests {
         crate::set_v8_flags("--stress-compaction --stress-marking=1");
         for _ in 0..10 {
             let mut rt = setup_runtime("<html><body></body></html>");
-            assert_eq!(rt.evaluate(r#"(() => {
+            assert_eq!(
+                rt.evaluate(
+                    r#"(() => {
                 globalThis.retainedFrames = [];
                 for (let i = 0; i < 4; i++) {
                     const frame = document.createElement('iframe');
@@ -7341,7 +8422,11 @@ mod tests {
                     frame.remove();
                 }
                 return retainedFrames.map(child => child.document.body.textContent);
-            })()"#).unwrap(), serde_json::json!(["retained", "retained", "retained", "retained"]));
+            })()"#
+                )
+                .unwrap(),
+                serde_json::json!(["retained", "retained", "retained", "retained"])
+            );
             drop(rt);
         }
     }
@@ -7354,14 +8439,23 @@ mod tests {
             let mut entered = rt.runtime();
             let context = entered.main_context();
             v8::scope_with_context!(scope, entered.v8_isolate(), context);
-            scope.get_current_context().set_slot(Rc::new(String::from("main context state")));
+            scope
+                .get_current_context()
+                .set_slot(Rc::new(String::from("main context state")));
         }
-        rt.evaluate("__obscura_test_ops.op_register_document_realm({}, 123)").unwrap();
+        rt.evaluate("__obscura_test_ops.op_register_document_realm({}, 123)")
+            .unwrap();
         let mut entered = rt.runtime();
         let context = entered.main_context();
         v8::scope_with_context!(scope, entered.v8_isolate(), context);
-        assert_eq!(scope.get_current_context().get_slot::<String>().as_deref().map(String::as_str),
-            Some("main context state"));
+        assert_eq!(
+            scope
+                .get_current_context()
+                .get_slot::<String>()
+                .as_deref()
+                .map(String::as_str),
+            Some("main context state")
+        );
     }
 
     #[test]
@@ -7370,7 +8464,9 @@ mod tests {
         for _ in 0..10 {
             let mut rt = setup_runtime("<html><body></body></html>");
             rt.expose_ops_for_tests();
-            assert_eq!(rt.evaluate(r#"(() => {
+            assert_eq!(
+                rt.evaluate(
+                    r#"(() => {
                 globalThis.retainedFrames = [];
                 for (let i = 0; i < 4; i++) {
                     const frame = document.createElement('iframe');
@@ -7381,7 +8477,11 @@ mod tests {
                     frame.remove();
                 }
                 return retainedFrames.length;
-            })()"#).unwrap(), serde_json::json!(4.0));
+            })()"#
+                )
+                .unwrap(),
+                serde_json::json!(4.0)
+            );
             drop(rt);
         }
     }
@@ -7402,7 +8502,8 @@ mod tests {
                         child.__initialFrameSentinel === 123,
                         globalThis.__initialFrameSentinel === undefined];
                 })()"#,
-            ).unwrap(),
+            )
+            .unwrap(),
             serde_json::json!([true, true, true, true])
         );
     }
@@ -7440,8 +8541,11 @@ mod tests {
     #[test]
     fn document_open_does_not_use_overridden_head_or_body_getters() {
         let mut rt = setup_runtime(
-            "<html><head><base href='https://parent.example/'></head><body>parent</body></html>");
-        assert_eq!(rt.evaluate(r#"(() => {
+            "<html><head><base href='https://parent.example/'></head><body>parent</body></html>",
+        );
+        assert_eq!(
+            rt.evaluate(
+                r#"(() => {
             const iframe = document.createElement('iframe');
             document.body.appendChild(iframe);
             const childDocument = iframe.contentDocument;
@@ -7451,7 +8555,11 @@ mod tests {
             });
             Document.prototype.open.call(childDocument);
             return [document.body.textContent, document.baseURI];
-        })()"#).unwrap(), serde_json::json!(["parent", "https://parent.example/"]));
+        })()"#
+            )
+            .unwrap(),
+            serde_json::json!(["parent", "https://parent.example/"])
+        );
     }
 
     #[cfg(feature = "render")]
@@ -7480,7 +8588,9 @@ mod tests {
     #[test]
     fn document_carets_use_shaped_text_and_utf16_offsets() {
         let mut rt = setup_runtime("<style>body{margin:0;font:20px/24px monospace}span{display:inline-block}</style><span id='text'>A😀BC</span>");
-        assert_eq!(rt.evaluate(r#"(() => {
+        assert_eq!(
+            rt.evaluate(
+                r#"(() => {
             if (typeof document.caretRangeFromPoint !== 'function' ||
                 typeof document.caretPositionFromPoint !== 'function') return 'missing caret API';
             const element = document.getElementById('text'), text = element.firstChild;
@@ -7495,27 +8605,37 @@ mod tests {
                 results.push(document[name](-1, 12) === null);
             }
             return results;
-        })()"#).unwrap(), serde_json::json!([
-            [true, 0], [true, 5], true, [true, 0], [true, 5], true
-        ]));
+        })()"#
+            )
+            .unwrap(),
+            serde_json::json!([[true, 0], [true, 5], true, [true, 0], [true, 5], true])
+        );
     }
 
     #[cfg(feature = "render")]
     #[test]
     fn document_carets_find_flattened_mixed_content_runs() {
         let mut rt = setup_runtime("<style>body{margin:0;font:20px/24px monospace}</style><div>AAAA<div style='height:30px'></div><span id='text'>ABCD</span></div>");
-        assert_eq!(rt.evaluate(r#"(() => {
+        assert_eq!(
+            rt.evaluate(
+                r#"(() => {
             const text = document.getElementById('text').firstChild;
             const caret = document.caretPositionFromPoint(1, 66);
             return [caret.offsetNode === text, caret.offset];
-        })()"#).unwrap(), serde_json::json!([true, 0]));
+        })()"#
+            )
+            .unwrap(),
+            serde_json::json!([true, 0])
+        );
     }
 
     #[cfg(feature = "render")]
     #[test]
     fn document_carets_legacy_ranges_exclude_widget_internal_text() {
         let mut rt = setup_runtime("<style>body{margin:0}input,textarea{display:block;border:0;padding:0;font:20px/24px monospace;width:200px;height:24px}</style><div></div><input id='input'><textarea id='textarea'>ABCD</textarea>");
-        assert_eq!(rt.evaluate(r#"(() => {
+        assert_eq!(
+            rt.evaluate(
+                r#"(() => {
             const result = [];
             for (const id of ['input', 'textarea']) {
                 const widget = document.getElementById(id);
@@ -7528,9 +8648,16 @@ mod tests {
                 }
             }
             return result;
-        })()"#).unwrap(), serde_json::json!([
-            [true, 1, true], [true, 1, true], [true, 2, true], [true, 2, true]
-        ]));
+        })()"#
+            )
+            .unwrap(),
+            serde_json::json!([
+                [true, 1, true],
+                [true, 1, true],
+                [true, 2, true],
+                [true, 2, true]
+            ])
+        );
     }
 
     #[cfg(feature = "render")]
@@ -7620,7 +8747,8 @@ mod tests {
     #[test]
     fn borrowed_document_hit_testing_uses_the_receiver_realm() {
         let mut rt = setup_runtime(
-            "<style>body{margin:4px}#parent{width:45px;height:30px}</style><div id='parent'></div>");
+            "<style>body{margin:4px}#parent{width:45px;height:30px}</style><div id='parent'></div>",
+        );
         assert_eq!(rt.evaluate(r#"(() => {
             const iframe = document.createElement('iframe');
             document.body.appendChild(iframe);
@@ -7662,8 +8790,11 @@ mod tests {
     #[test]
     fn borrowed_document_methods_keep_the_receiver_realm_after_prototype_remap() {
         let mut rt = setup_runtime(
-            "<html><head><base href='https://parent.example/'></head><body>parent</body></html>");
-        assert_eq!(rt.evaluate(r#"(() => {
+            "<html><head><base href='https://parent.example/'></head><body>parent</body></html>",
+        );
+        assert_eq!(
+            rt.evaluate(
+                r#"(() => {
             const iframe = document.createElement('iframe');
             document.body.appendChild(iframe);
             const child = iframe.contentWindow;
@@ -7674,9 +8805,17 @@ mod tests {
             Document.prototype.open.call(childDocument);
             return [document.body.textContent, document.baseURI, document.readyState,
                 separateBody, initialUrl];
-        })()"#).unwrap(), serde_json::json!([
-            "parent", "https://parent.example/", "complete", true, "about:blank"
-        ]));
+        })()"#
+            )
+            .unwrap(),
+            serde_json::json!([
+                "parent",
+                "https://parent.example/",
+                "complete",
+                true,
+                "about:blank"
+            ])
+        );
     }
 
     #[test]
@@ -7863,7 +9002,7 @@ mod tests {
         // reached globalThis.
         let mut rt = setup_runtime("<html><body></body></html>");
         rt.evaluate("setTimeout('var __leaked = 42; function __leakedFn(){ return 7; }', 0)")
-        .unwrap();
+            .unwrap();
         rt.run_event_loop_bounded(100).await.unwrap();
         let v = rt
             .evaluate(
@@ -7911,7 +9050,8 @@ mod tests {
     #[tokio::test]
     async fn microtask_exception_reports_error_without_discarding_queued_work() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        rt.evaluate(r#"(() => {
+        rt.evaluate(
+            r#"(() => {
             globalThis.microtaskOrder = [];
             const failure = new Error('fixture microtask failure');
             addEventListener('error', event => {
@@ -7923,17 +9063,22 @@ mod tests {
             queueMicrotask(() => microtaskOrder.push('after'));
             Promise.resolve().then(() => microtaskOrder.push('promise'));
             return true;
-        })()"#).unwrap();
+        })()"#,
+        )
+        .unwrap();
         rt.run_event_loop().await.unwrap();
-        assert_eq!(rt.evaluate("microtaskOrder").unwrap(),
-            serde_json::json!(["before", "error", "after", "promise"]));
+        assert_eq!(
+            rt.evaluate("microtaskOrder").unwrap(),
+            serde_json::json!(["before", "error", "after", "promise"])
+        );
     }
 
     #[tokio::test]
     async fn microtask_exception_reports_only_uncanceled_runtime_errors() {
         let mut rt = setup_runtime("<html><body></body></html>");
         rt.set_runtime_events_enabled(true);
-        rt.evaluate(r#"(() => {
+        rt.evaluate(
+            r#"(() => {
             globalThis.reportedMicrotaskErrors = [];
             addEventListener('error', event => {
                 reportedMicrotaskErrors.push(event.message);
@@ -7943,15 +9088,22 @@ mod tests {
             queueMicrotask(() => { throw new Error('canceled failure'); });
             queueMicrotask(() => reportedMicrotaskErrors.push('after'));
             return true;
-        })()"#).unwrap();
+        })()"#,
+        )
+        .unwrap();
         rt.run_event_loop().await.unwrap();
-        assert_eq!(rt.evaluate("reportedMicrotaskErrors").unwrap(),
-            serde_json::json!(["uncanceled failure", "canceled failure", "after"]));
-        let exceptions: Vec<_> = rt.take_pending_runtime_events().into_iter()
+        assert_eq!(
+            rt.evaluate("reportedMicrotaskErrors").unwrap(),
+            serde_json::json!(["uncanceled failure", "canceled failure", "after"])
+        );
+        let exceptions: Vec<_> = rt
+            .take_pending_runtime_events()
+            .into_iter()
             .filter_map(|event| match event {
                 RuntimeEvent::Exception(error) => Some(error),
                 _ => None,
-            }).collect();
+            })
+            .collect();
         assert_eq!(exceptions.len(), 1);
         assert_eq!(exceptions[0].name, "TypeError");
         assert!(exceptions[0].description.contains("uncanceled failure"));
@@ -8117,14 +9269,20 @@ mod tests {
             };
         "#).unwrap();
         rt.run_event_loop_bounded(100).await.unwrap();
-        assert_eq!(rt.evaluate("__workerBindings").unwrap(),
-            serde_json::json!(["original", "https://example.com/value.txt", "blob:"]));
+        assert_eq!(
+            rt.evaluate("__workerBindings").unwrap(),
+            serde_json::json!(["original", "https://example.com/value.txt", "blob:"])
+        );
     }
 
     #[test]
     fn worker_url_coercion_precedes_document_base_lookup() {
-        let mut rt = setup_runtime("<html><head><base href='https://example.com/before/'></head><body></body></html>");
-        assert_eq!(rt.evaluate(r#"(() => {
+        let mut rt = setup_runtime(
+            "<html><head><base href='https://example.com/before/'></head><body></body></html>",
+        );
+        assert_eq!(
+            rt.evaluate(
+                r#"(() => {
             let requested;
             const originalFetch = globalThis.fetch;
             globalThis.fetch = async url => { requested = url; return {text:async () => ''}; };
@@ -8134,7 +9292,11 @@ mod tests {
             }});
             worker.terminate(); globalThis.fetch = originalFetch;
             return requested;
-        })()"#).unwrap(), serde_json::json!("https://example.com/after/entry.js"));
+        })()"#
+            )
+            .unwrap(),
+            serde_json::json!("https://example.com/after/entry.js")
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -8148,10 +9310,19 @@ mod tests {
                 let mut bytes = [0u8; 4096];
                 let length = stream.read(&mut bytes).unwrap();
                 let request = String::from_utf8_lossy(&bytes[..length]);
-                let path = request.lines().next().unwrap().split_ascii_whitespace().nth(1).unwrap();
+                let path = request
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .split_ascii_whitespace()
+                    .nth(1)
+                    .unwrap();
                 let (status, headers, body) = match path {
                     "/redirect.js" => ("302 Found", "Location: /workers/entry.js\r\n", ""),
-                    "/workers/entry.js" => ("200 OK", "", r#"onmessage = async () => {
+                    "/workers/entry.js" => (
+                        "200 OK",
+                        "",
+                        r#"onmessage = async () => {
                         const request = new Request('value.txt');
                         const cloned = request.clone();
                         const values = await Promise.all([
@@ -8173,7 +9344,8 @@ mod tests {
                             Object.prototype.propertyIsEnumerable.call(self, 'Request'),
                             Object.prototype.propertyIsEnumerable.call(self, 'Worker'), metadata,
                             stableLocation, locationReadonly]);
-                    };"#),
+                    };"#,
+                    ),
                     "/workers/child.js" => ("200 OK", "", "postMessage(location.pathname);"),
                     "/workers/value.txt" => ("200 OK", "", "worker-value"),
                     _ => ("200 OK", "", "document-value"),
@@ -8186,9 +9358,13 @@ mod tests {
         let mut rt = ObscuraJsRuntime::with_base_url(&url);
         rt.set_dom(parse_html("<html><body></body></html>"));
         rt.set_url(&url);
-        rt.set_http_client(std::sync::Arc::new(obscura_net::ObscuraHttpClient::with_full_options(
-            std::sync::Arc::new(obscura_net::CookieJar::new()), None, true,
-        )));
+        rt.set_http_client(std::sync::Arc::new(
+            obscura_net::ObscuraHttpClient::with_full_options(
+                std::sync::Arc::new(obscura_net::CookieJar::new()),
+                None,
+                true,
+            ),
+        ));
         rt.run_page_init();
         let result = rt.call_function_on_for_cdp(r#"async () => {
             const worker = new Worker('/redirect.js');
@@ -8216,18 +9392,66 @@ mod tests {
             return [value, blobValue, normalizedValue, location.pathname, location.hash,
                 await fetch('/pages/value.txt').then(r => r.text())];
         }"#, None, &[], true, true).await.unwrap();
-        assert_eq!(result.value.unwrap(), serde_json::json!([
-            ["/workers/entry.js", "/workers/value.txt", ["worker-value", "worker-value"],
-             "/workers/child.js", false, "", true, false, false, [
-                 ["Request", 1, "function Request() { [native code] }", "[object Function]", true],
-                 ["Worker", 1, "function Worker() { [native code] }", "[object Function]", true],
-                 ["clone", 0, "function clone() { [native code] }", "[object Function]", false],
-                 ["fetch", 1, "function fetch() { [native code] }", "[object Function]", false],
-                 ["toString", 0, "function toString() { [native code] }", "[object Function]", false]
-             ], true, true],
-            [true, "TypeError", "TypeError"], [true, "TypeError", "TypeError"],
-            "/pages/document.html", "", "document-value"
-        ]));
+        assert_eq!(
+            result.value.unwrap(),
+            serde_json::json!([
+                [
+                    "/workers/entry.js",
+                    "/workers/value.txt",
+                    ["worker-value", "worker-value"],
+                    "/workers/child.js",
+                    false,
+                    "",
+                    true,
+                    false,
+                    false,
+                    [
+                        [
+                            "Request",
+                            1,
+                            "function Request() { [native code] }",
+                            "[object Function]",
+                            true
+                        ],
+                        [
+                            "Worker",
+                            1,
+                            "function Worker() { [native code] }",
+                            "[object Function]",
+                            true
+                        ],
+                        [
+                            "clone",
+                            0,
+                            "function clone() { [native code] }",
+                            "[object Function]",
+                            false
+                        ],
+                        [
+                            "fetch",
+                            1,
+                            "function fetch() { [native code] }",
+                            "[object Function]",
+                            false
+                        ],
+                        [
+                            "toString",
+                            0,
+                            "function toString() { [native code] }",
+                            "[object Function]",
+                            false
+                        ]
+                    ],
+                    true,
+                    true
+                ],
+                [true, "TypeError", "TypeError"],
+                [true, "TypeError", "TypeError"],
+                "/pages/document.html",
+                "",
+                "document-value"
+            ])
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -8643,7 +9867,9 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn window_self_post_transfers_port_without_reusing_sender_wrapper() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        rt.execute_script("window-port-transfer", r#"
+        rt.execute_script(
+            "window-port-transfer",
+            r#"
             globalThis.__portTransfer = { delivered: false };
             const channel = new MessageChannel();
             channel.port1.onmessage = event => { __portTransfer.reply = event.data; };
@@ -8660,17 +9886,22 @@ mod tests {
             channel.port2.postMessage('ignored');
             try { postMessage('again', '*', [channel.port2]); }
             catch (error) { __portTransfer.secondError = error.name; }
-        "#).unwrap();
+        "#,
+        )
+        .unwrap();
         rt.run_event_loop_bounded(100).await.unwrap();
-        assert_eq!(rt.evaluate("__portTransfer").unwrap(), serde_json::json!({
-            "delivered": true,
-            "portCount": 1,
-            "newWrapper": true,
-            "instance": true,
-            "reply": "reply",
-            "queued": "queued",
-            "secondError": "DataCloneError",
-        }));
+        assert_eq!(
+            rt.evaluate("__portTransfer").unwrap(),
+            serde_json::json!({
+                "delivered": true,
+                "portCount": 1,
+                "newWrapper": true,
+                "instance": true,
+                "reply": "reply",
+                "queued": "queued",
+                "secondError": "DataCloneError",
+            })
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -8974,7 +10205,9 @@ mod tests {
     #[test]
     fn user_timing_named_measures_resolve_recorded_timestamps() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        let result = rt.evaluate(r#"(function() {
+        let result = rt
+            .evaluate(
+                r#"(function() {
             performance.mark('start', {startTime: 20});
             performance.mark('start', {startTime: 5});
             performance.mark('end', {startTime: 12});
@@ -8982,14 +10215,21 @@ mod tests {
             return [measure.startTime, measure.duration, measure.entryType,
                 performance.getEntriesByType('mark').map(e => e.startTime),
                 performance.getEntriesByName('work', 'measure').length];
-        })()"#).unwrap();
-        assert_eq!(result, serde_json::json!([20, -8, "measure", [5, 12, 20], 1]));
+        })()"#,
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!([20, -8, "measure", [5, 12, 20], 1])
+        );
     }
 
     #[test]
     fn user_timing_options_clone_details_without_registering_constructors() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        let result = rt.evaluate(r#"(function() {
+        let result = rt
+            .evaluate(
+                r#"(function() {
             const detail = {values: new Map([['count', 7]])}; detail.self = detail;
             const entry = performance.measure('work', {start: 3, duration: 4, detail});
             detail.values.set('count', 9);
@@ -9001,15 +10241,34 @@ mod tests {
                 performance.getEntriesByName('standalone').length,
                 performance.measure('backward', {start: 8, end: 2}).duration,
                 performance.measure('derived', {end: 3, duration: 4}).startTime];
-        })()"#).unwrap();
-        assert_eq!(result, serde_json::json!([3, 4, 7, true, true, true, [],
-            "[object PerformanceMeasure]", 0, 0, -6, -1]));
+        })()"#,
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!([
+                3,
+                4,
+                7,
+                true,
+                true,
+                true,
+                [],
+                "[object PerformanceMeasure]",
+                0,
+                0,
+                -6,
+                -1
+            ])
+        );
     }
 
     #[test]
     fn user_timing_clear_methods_preserve_other_entry_types() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        let result = rt.evaluate(r#"(function() {
+        let result = rt
+            .evaluate(
+                r#"(function() {
             performance.mark('same', {startTime: 1});
             performance.mark('other', {startTime: 2});
             performance.measure('same', {start: 1, end: 3});
@@ -9017,14 +10276,21 @@ mod tests {
             const before = performance.getEntries().map(e => e.entryType + ':' + e.name);
             performance.clearMeasures();
             return [before, performance.getEntries().map(e => e.name)];
-        })()"#).unwrap();
-        assert_eq!(result, serde_json::json!([["measure:same", "mark:other"], ["other"]]));
+        })()"#,
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!([["measure:same", "mark:other"], ["other"]])
+        );
     }
 
     #[test]
     fn user_timing_rejects_invalid_measurements_without_recording_them() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        let result = rt.evaluate(r#"(function() {
+        let result = rt
+            .evaluate(
+                r#"(function() {
             const errors = [
                 () => performance.mark(), () => performance.measure(),
                 () => performance.mark('navigationStart'),
@@ -9042,17 +10308,41 @@ mod tests {
                 () => new PerformanceEntry(), () => new PerformanceMeasure(),
             ].map(fn => { try { fn(); return 'none'; } catch (error) { return error.name; } });
             return [errors, performance.getEntries().length];
-        })()"#).unwrap();
-        assert_eq!(result, serde_json::json!([[
-            "TypeError", "TypeError", "SyntaxError", "TypeError", "TypeError", "DataCloneError",
-            "SyntaxError", "TypeError", "TypeError", "TypeError", "TypeError", "TypeError",
-            "TypeError", "TypeError", "TypeError", "TypeError"], 0]));
+        })()"#,
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!([
+                [
+                    "TypeError",
+                    "TypeError",
+                    "SyntaxError",
+                    "TypeError",
+                    "TypeError",
+                    "DataCloneError",
+                    "SyntaxError",
+                    "TypeError",
+                    "TypeError",
+                    "TypeError",
+                    "TypeError",
+                    "TypeError",
+                    "TypeError",
+                    "TypeError",
+                    "TypeError",
+                    "TypeError"
+                ],
+                0
+            ])
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn user_timing_observer_delivers_buffered_entries_after_the_current_task() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        rt.execute_script("user-timing-observer", r#"
+        rt.execute_script(
+            "user-timing-observer",
+            r#"
             globalThis.__timingDelivery = [];
             let synchronous = true;
             performance.mark('old', {startTime: 9});
@@ -9066,11 +10356,20 @@ mod tests {
             performance.mark('new', {startTime: 2});
             performance.clearMarks();
             synchronous = false;
-        "#).unwrap();
+        "#,
+        )
+        .unwrap();
         rt.run_event_loop_bounded(100).await.unwrap();
-        assert_eq!(rt.evaluate("__timingDelivery").unwrap(), serde_json::json!([
-            [true, true, ["new", "old"], 1, "[object PerformanceObserverEntryList]"]
-        ]));
+        assert_eq!(
+            rt.evaluate("__timingDelivery").unwrap(),
+            serde_json::json!([[
+                true,
+                true,
+                ["new", "old"],
+                1,
+                "[object PerformanceObserverEntryList]"
+            ]])
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -9096,24 +10395,33 @@ mod tests {
             catch (error) { __timingDrain.modeError = error.name; }
         "#).unwrap();
         rt.run_event_loop_bounded(100).await.unwrap();
-        assert_eq!(rt.evaluate("__timingDrain").unwrap(), serde_json::json!({
-            "callbacks": [["second", "first"]], "records": ["first", "second"],
-            "cancelledRecords": 0, "modeError": "InvalidModificationError",
-        }));
+        assert_eq!(
+            rt.evaluate("__timingDrain").unwrap(),
+            serde_json::json!({
+                "callbacks": [["second", "first"]], "records": ["first", "second"],
+                "cancelledRecords": 0, "modeError": "InvalidModificationError",
+            })
+        );
     }
 
     #[test]
     fn user_timing_unknown_entry_types_return_empty_lists() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        let result = rt.evaluate(r#"['__proto__', 'constructor', 'toString', 'unsupported']
-            .map(type => performance.getEntriesByType(type).length)"#).unwrap();
+        let result = rt
+            .evaluate(
+                r#"['__proto__', 'constructor', 'toString', 'unsupported']
+            .map(type => performance.getEntriesByType(type).length)"#,
+            )
+            .unwrap();
         assert_eq!(result, serde_json::json!([0, 0, 0, 0]));
     }
 
     #[test]
     fn user_timing_webidl_dictionary_getters_are_read_once() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        let result = rt.evaluate(r#"(function() {
+        let result = rt
+            .evaluate(
+                r#"(function() {
             let durationReads = 0, typeReads = 0;
             const measure = performance.measure('work', {start: 3,
                 get duration() { durationReads++; return 4; }});
@@ -9121,14 +10429,18 @@ mod tests {
             observer.observe({get type() { typeReads++; return 'mark'; }});
             observer.disconnect();
             return [measure.duration, durationReads, typeReads];
-        })()"#).unwrap();
+        })()"#,
+            )
+            .unwrap();
         assert_eq!(result, serde_json::json!([4, 1, 1]));
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn user_timing_buffered_observers_accept_large_timelines() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        rt.execute_script("large-timing-timeline", r#"
+        rt.execute_script(
+            "large-timing-timeline",
+            r#"
             for (let i = 0; i < 150000; i++) performance.mark('work', {startTime: i});
             globalThis.__largeTimingDelivery = [];
             const observer = new PerformanceObserver(list => {
@@ -9139,10 +10451,14 @@ mod tests {
             });
             observer.observe({type: 'mark', buffered: true});
             performance.clearMarks();
-        "#).unwrap();
+        "#,
+        )
+        .unwrap();
         rt.run_event_loop_bounded(1000).await.unwrap();
-        assert_eq!(rt.evaluate("__largeTimingDelivery").unwrap(),
-            serde_json::json!([150000, 0, 149999]));
+        assert_eq!(
+            rt.evaluate("__largeTimingDelivery").unwrap(),
+            serde_json::json!([150000, 0, 149999])
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -9163,9 +10479,10 @@ mod tests {
             performance.mark('first');
         "#).unwrap();
         rt.run_event_loop_bounded(100).await.unwrap();
-        assert_eq!(rt.evaluate("__timingOptions").unwrap(), serde_json::json!([
-            [["first"], 0], [["second"], "unset"], [["third"], 0]
-        ]));
+        assert_eq!(
+            rt.evaluate("__timingOptions").unwrap(),
+            serde_json::json!([[["first"], 0], [["second"], "unset"], [["third"], 0]])
+        );
     }
 
     #[test]
@@ -9183,9 +10500,22 @@ mod tests {
                 ['Performance', 'PerformanceMark', 'PerformanceMeasure', 'PerformanceObserver'].map(name =>
                     Object.getOwnPropertyDescriptor(globalThis, name).enumerable)];
         })()"#).unwrap();
-        assert_eq!(result, serde_json::json!([true, "TypeError", 7, 3,
-            [[false, 1, "mark"], [false, 0, "clearMarks"], [false, 1, "measure"],
-                [false, 0, "clearMeasures"]], [false, false, false, false]]));
+        assert_eq!(
+            result,
+            serde_json::json!([
+                true,
+                "TypeError",
+                7,
+                3,
+                [
+                    [false, 1, "mark"],
+                    [false, 0, "clearMarks"],
+                    [false, 1, "measure"],
+                    [false, 0, "clearMeasures"]
+                ],
+                [false, false, false, false]
+            ])
+        );
     }
 
     #[test]
@@ -9208,7 +10538,12 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn document_close_navigation_timing_records_real_lifecycle_only_once() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        assert_eq!(rt.evaluate("performance.timing.loadEventEnd").unwrap().as_f64(), Some(0.0));
+        assert_eq!(
+            rt.evaluate("performance.timing.loadEventEnd")
+                .unwrap()
+                .as_f64(),
+            Some(0.0)
+        );
         rt.execute_script("document-close-timing", r#"
             document.open();
             globalThis.samples = [];
@@ -9220,7 +10555,9 @@ mod tests {
             document.write('<p>Written document</p>'); document.close();
         "#).unwrap();
         rt.run_event_loop_bounded(100).await.unwrap();
-        assert_eq!(rt.evaluate(r#"(() => {
+        assert_eq!(
+            rt.evaluate(
+                r#"(() => {
             const [dom, load] = samples;
             const end = performance.timing.loadEventEnd;
             const origin = performance.timeOrigin;
@@ -9229,10 +10566,20 @@ mod tests {
             return [dom[0] > 0 && dom[1] === 0, load[0] > 0 && load[1] === 0,
                 end >= load[0], performance.timing.loadEventEnd === end,
                 performance.timeOrigin === origin];
-        })()"#).unwrap(), serde_json::json!([true, true, true, true, true]));
-        let before = rt.evaluate("[performance.timeOrigin, performance.timing.loadEventEnd]").unwrap();
+        })()"#
+            )
+            .unwrap(),
+            serde_json::json!([true, true, true, true, true])
+        );
+        let before = rt
+            .evaluate("[performance.timeOrigin, performance.timing.loadEventEnd]")
+            .unwrap();
         rt.run_event_loop_bounded(100).await.unwrap();
-        assert_eq!(rt.evaluate("[performance.timeOrigin, performance.timing.loadEventEnd]").unwrap(), before);
+        assert_eq!(
+            rt.evaluate("[performance.timeOrigin, performance.timing.loadEventEnd]")
+                .unwrap(),
+            before
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -9316,7 +10663,11 @@ mod tests {
             "#,
         )
         .unwrap();
-        assert_eq!(rt.take_pending_navigation(), None, "a fragment change must not load a new document");
+        assert_eq!(
+            rt.take_pending_navigation(),
+            None,
+            "a fragment change must not load a new document"
+        );
         rt.run_event_loop_bounded(100).await.unwrap();
         let result = rt
             .evaluate("[__syncHash, location.href, history.length, __marker, __events]")
@@ -9336,14 +10687,19 @@ mod tests {
             ])
         );
         rt.evaluate("history.back()").unwrap();
-        assert_eq!(rt.evaluate("location.hash").unwrap(), serde_json::json!("#two"));
+        assert_eq!(
+            rt.evaluate("location.hash").unwrap(),
+            serde_json::json!("#two")
+        );
     }
 
     #[test]
     fn location_replace_with_a_fragment_replaces_the_history_entry() {
         let mut rt = setup_runtime("<html><body></body></html>");
         let result = rt
-            .evaluate("(function(){ location.replace('#r'); return [location.hash, history.length]; })()")
+            .evaluate(
+                "(function(){ location.replace('#r'); return [location.hash, history.length]; })()",
+            )
             .unwrap();
         assert_eq!(result, serde_json::json!(["#r", 1]));
         assert_eq!(rt.take_pending_navigation(), None);
@@ -9355,7 +10711,11 @@ mod tests {
         rt.evaluate("location.search = 'q=1'").unwrap();
         assert_eq!(
             rt.take_pending_navigation(),
-            Some(("http://example.com/test?q=1".into(), "GET".into(), String::new())),
+            Some((
+                "http://example.com/test?q=1".into(),
+                "GET".into(),
+                String::new()
+            )),
         );
         let mut rt = setup_runtime("<html><body></body></html>");
         rt.evaluate("location.pathname = '/other'").unwrap();
@@ -9368,7 +10728,9 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn location_hash_preserves_leading_hashes_and_ignores_an_unchanged_empty_fragment() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        rt.execute_script("hash-setter", r#"
+        rt.execute_script(
+            "hash-setter",
+            r#"
             globalThis.__hashEvents = [];
             addEventListener('hashchange', e => __hashEvents.push([e.oldURL, e.newURL]));
             location.hash = '';
@@ -9376,21 +10738,32 @@ mod tests {
             globalThis.__emptyHashResult = [location.href, history.length];
             location.hash = '##panel';
             location.hash = '##panel';
-        "#).unwrap();
+        "#,
+        )
+        .unwrap();
         assert_eq!(rt.take_pending_navigation(), None);
         rt.run_event_loop_bounded(100).await.unwrap();
-        assert_eq!(rt.evaluate("[__emptyHashResult, location.href, location.hash, history.length, __hashEvents]").unwrap(),
+        assert_eq!(
+            rt.evaluate(
+                "[__emptyHashResult, location.href, location.hash, history.length, __hashEvents]"
+            )
+            .unwrap(),
             serde_json::json!([
                 ["http://example.com/test", 1],
-                "http://example.com/test##panel", "##panel", 2,
+                "http://example.com/test##panel",
+                "##panel",
+                2,
                 [["http://example.com/test", "http://example.com/test##panel"]],
-            ]));
+            ])
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn same_fragment_navigation_preserves_history_state() {
         let mut rt = setup_runtime("<html><body><a id=tab href='#panel'>tab</a></body></html>");
-        rt.execute_script("same-fragment", r#"
+        rt.execute_script(
+            "same-fragment",
+            r#"
             history.replaceState({saved: 1}, '', '#panel');
             globalThis.__sameHashEvents = 0;
             addEventListener('hashchange', () => __sameHashEvents++);
@@ -9398,11 +10771,16 @@ mod tests {
             location.href = '#panel';
             location.replace('#panel');
             document.getElementById('tab').click();
-        "#).unwrap();
+        "#,
+        )
+        .unwrap();
         rt.run_event_loop_bounded(100).await.unwrap();
         assert_eq!(rt.take_pending_navigation(), None);
-        assert_eq!(rt.evaluate("[history.state, history.length, location.hash, __sameHashEvents]").unwrap(),
-            serde_json::json!([{ "saved": 1 }, 1, "#panel", 0]));
+        assert_eq!(
+            rt.evaluate("[history.state, history.length, location.hash, __sameHashEvents]")
+                .unwrap(),
+            serde_json::json!([{ "saved": 1 }, 1, "#panel", 0])
+        );
     }
 
     #[test]
@@ -9445,7 +10823,10 @@ mod tests {
         assert_eq!(result["replace_cross"], serde_json::json!("SecurityError"));
         assert_eq!(result["same_origin"], serde_json::json!("no-throw"));
         // The rejected cross-origin URLs never became the page URL.
-        assert_eq!(result["href"], serde_json::json!("http://example.com/dashboard"));
+        assert_eq!(
+            result["href"],
+            serde_json::json!("http://example.com/dashboard")
+        );
     }
 
     #[test]
@@ -9481,11 +10862,17 @@ mod tests {
     fn history_reads_host_session_entries_and_queues_cross_document_traversal() {
         let mut rt = setup_runtime("<html><body></body></html>");
         rt.set_session_history(
-            vec!["http://example.com/one".into(), "http://example.com/two".into()],
+            vec![
+                "http://example.com/one".into(),
+                "http://example.com/two".into(),
+            ],
             1,
             1,
         );
-        assert_eq!(rt.evaluate("history.length").unwrap(), serde_json::json!(2.0));
+        assert_eq!(
+            rt.evaluate("history.length").unwrap(),
+            serde_json::json!(2.0)
+        );
         rt.evaluate("history.back()").unwrap();
         assert_eq!(
             rt.take_pending_navigation(),
@@ -9496,21 +10883,28 @@ mod tests {
 
     #[test]
     fn element_style_is_not_replaced_by_a_page_expando() {
-        let mut rt = setup_runtime(
-            r#"<html><body><div id="d" style="color: red">hi</div></body></html>"#,
-        );
-        assert_eq!(rt.evaluate(r#"(() => {
+        let mut rt =
+            setup_runtime(r#"<html><body><div id="d" style="color: red">hi</div></body></html>"#);
+        assert_eq!(
+            rt.evaluate(
+                r#"(() => {
             const element = document.getElementById('d');
             element._style = { color: 'poisoned' };
             const style = element.style;
             return [style instanceof CSSStyleDeclaration, style.color, style === element.style];
-        })()"#).unwrap(), serde_json::json!([true, "red", true]));
+        })()"#
+            )
+            .unwrap(),
+            serde_json::json!([true, "red", true])
+        );
     }
 
     #[test]
     fn first_element_style_access_ignores_replaced_page_intrinsics() {
         let mut rt = setup_runtime("<html><body>Style</body></html>");
-        assert_eq!(rt.evaluate(r#"(() => {
+        assert_eq!(
+            rt.evaluate(
+                r#"(() => {
             const element = document.body;
             const original = [globalThis.Proxy, Object.defineProperty,
                 WeakMap.prototype.get, WeakMap.prototype.set, Reflect.apply];
@@ -9528,13 +10922,19 @@ mod tests {
                     WeakMap.prototype.set, Reflect.apply] = original;
             }
             return [style instanceof CSSStyleDeclaration, style === element.style];
-        })()"#).unwrap(), serde_json::json!([true, true]));
+        })()"#
+            )
+            .unwrap(),
+            serde_json::json!([true, true])
+        );
     }
 
     #[test]
     fn element_style_first_read_observes_prior_attribute_mutations() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        assert_eq!(rt.evaluate(r#"(() => {
+        assert_eq!(
+            rt.evaluate(
+                r#"(() => {
             const element = document.createElement('div');
             element.setAttribute('style', 'color: red');
             element.removeAttributeNS(null, 'style');
@@ -9548,7 +10948,11 @@ mod tests {
             style.color = 'purple';
             return [before, assigned, removed, style === element.style,
                 element.getAttribute('style')];
-        })()"#).unwrap(), serde_json::json!(["blue", "green", "", true, "color: purple;"]));
+        })()"#
+            )
+            .unwrap(),
+            serde_json::json!(["blue", "green", "", true, "color: purple;"])
+        );
     }
 
     #[test]
@@ -10219,9 +11623,7 @@ mod tests {
         assert_eq!(
             result,
             serde_json::json!([
-                [
-                    true, true, true, true, true, true, true, true, true, true, true, "rendered"
-                ],
+                [true, true, true, true, true, true, true, true, true, true, true, "rendered"],
                 [true, true, true],
                 [true, true, true],
                 [true, true, "inside", true, true, true],
@@ -10300,11 +11702,28 @@ mod tests {
         assert_eq!(
             result,
             serde_json::json!([
-                "TypeError", "TypeError", "TypeError", "TypeError", "TypeError", "TypeError",
-                "HierarchyRequestError", "HierarchyRequestError", "HierarchyRequestError",
-                "NotFoundError", "HierarchyRequestError", "HierarchyRequestError",
-                "HierarchyRequestError", "HierarchyRequestError", "HierarchyRequestError",
-                [10, 1], true, true, true, true, 2, 1
+                "TypeError",
+                "TypeError",
+                "TypeError",
+                "TypeError",
+                "TypeError",
+                "TypeError",
+                "HierarchyRequestError",
+                "HierarchyRequestError",
+                "HierarchyRequestError",
+                "NotFoundError",
+                "HierarchyRequestError",
+                "HierarchyRequestError",
+                "HierarchyRequestError",
+                "HierarchyRequestError",
+                "HierarchyRequestError",
+                [10, 1],
+                true,
+                true,
+                true,
+                true,
+                2,
+                1
             ])
         );
     }
@@ -10340,8 +11759,13 @@ mod tests {
         assert_eq!(
             result,
             serde_json::json!([
-                [8, 10], "HierarchyRequestError", "HierarchyRequestError", "none", "a",
-                "HierarchyRequestError", "HierarchyRequestError"
+                [8, 10],
+                "HierarchyRequestError",
+                "HierarchyRequestError",
+                "none",
+                "a",
+                "HierarchyRequestError",
+                "HierarchyRequestError"
             ])
         );
     }
@@ -10502,9 +11926,15 @@ mod tests {
         assert_eq!(
             result,
             serde_json::json!([
-                [["q", [], ["U"], null, null], ["p", ["A", "#text", "U"], [], "I", null]],
+                [
+                    ["q", [], ["U"], null, null],
+                    ["p", ["A", "#text", "U"], [], "I", null]
+                ],
                 [["p", ["B", "#text"], [], null, "I"]],
-                [["p", [], ["I"], "#text", "A"], ["p", ["I", "#text"], [], "#text", "A"]],
+                [
+                    ["p", [], ["I"], "#text", "A"],
+                    ["p", ["I", "#text"], [], "#text", "A"]
+                ],
                 ["HierarchyRequestError"],
                 ["B", "#text", "I", "#text", "A", "#text", "U"]
             ])
@@ -10537,7 +11967,10 @@ mod tests {
             .unwrap();
         assert_eq!(
             result,
-            serde_json::json!([["attributes", "title", "a"], ["characterData", null, "text"]])
+            serde_json::json!([
+                ["attributes", "title", "a"],
+                ["characterData", null, "text"]
+            ])
         );
         rt.run_event_loop_bounded(100).await.unwrap();
         assert_eq!(
@@ -10548,7 +11981,9 @@ mod tests {
 
     #[test]
     fn range_mutations_move_nodes_and_queue_records() {
-        let mut rt = setup_runtime("<html><body><div id='d'><b>bold</b><i>ital</i><u>under</u></div></body></html>");
+        let mut rt = setup_runtime(
+            "<html><body><div id='d'><b>bold</b><i>ital</i><u>under</u></div></body></html>",
+        );
         let result = rt
             .evaluate(
                 r#"
@@ -10591,7 +12026,11 @@ mod tests {
                 "bolditalunder",
                 [["B", "ld"], ["I", "ital"], ["U", "und"]],
                 ["<b>bo</b><u>er</u>", true, 1, true],
-                [["characterData", []], ["childList", ["I"]], ["characterData", []]],
+                [
+                    ["characterData", []],
+                    ["childList", ["I"]],
+                    ["characterData", []]
+                ],
                 ["<b>bo</b><mark></mark><u>er</u>", true, 2],
                 true,
                 0
@@ -10643,9 +12082,15 @@ mod tests {
                 [true, true],
                 [true, true, true],
                 true,
-                true, true,
-                true, "root", "application/xml",
-                true, true, true, true
+                true,
+                true,
+                true,
+                "root",
+                "application/xml",
+                true,
+                true,
+                true,
+                true
             ])
         );
     }
@@ -10765,7 +12210,8 @@ mod tests {
 
     #[test]
     fn computed_style_is_empty_outside_a_document() {
-        let mut rt = setup_runtime("<html><body><div id='c' style='color: red'></div></body></html>");
+        let mut rt =
+            setup_runtime("<html><body><div id='c' style='color: red'></div></body></html>");
         let result = rt
             .evaluate(
                 r#"
@@ -11134,10 +12580,7 @@ mod tests {
                 })()"#,
             )
             .unwrap();
-        assert_eq!(
-            result,
-            serde_json::json!([])
-        );
+        assert_eq!(result, serde_json::json!([]));
     }
 
     #[test]
@@ -11166,7 +12609,13 @@ mod tests {
             .unwrap();
         assert_eq!(
             result,
-            serde_json::json!(["SVGElement", "SVGElement", "SVGElement", "SVGElement", "Element"])
+            serde_json::json!([
+                "SVGElement",
+                "SVGElement",
+                "SVGElement",
+                "SVGElement",
+                "Element"
+            ])
         );
     }
 
@@ -11271,7 +12720,9 @@ mod tests {
             return results;
         "#).unwrap();
         let expected = serde_json::json!([
-            [["before", null, null], [null, "restored", "restored"]], "restored", "restored"
+            [["before", null, null], [null, "restored", "restored"]],
+            "restored",
+            "restored"
         ]);
         assert_eq!(result, serde_json::json!([expected, expected, expected]));
     }
@@ -11279,7 +12730,9 @@ mod tests {
     #[test]
     fn custom_element_namespace_reactions_observe_updated_attributes_and_style() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        let result = rt.evaluate(r#"
+        let result = rt
+            .evaluate(
+                r#"
             const log = [];
             class StyledEl extends HTMLElement {
                 static get observedAttributes() { return ['style']; }
@@ -11295,12 +12748,21 @@ mod tests {
             el.setAttributeNS(null, 'style', 'color: green');
             el.removeAttributeNS(null, 'style');
             return [log, el.getAttribute('style'), el.style.color];
-        "#).unwrap();
-        assert_eq!(result, serde_json::json!([
-            [["color: green", "color: green", "green"], [null, null, ""],
-                ["color: red", "color: red", "red"]],
-            "color: red", "red"
-        ]));
+        "#,
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!([
+                [
+                    ["color: green", "color: green", "green"],
+                    [null, null, ""],
+                    ["color: red", "color: red", "red"]
+                ],
+                "color: red",
+                "red"
+            ])
+        );
     }
 
     #[test]
@@ -11338,9 +12800,19 @@ mod tests {
         assert_eq!(
             result,
             serde_json::json!([
-                "ctor", "created", "connected", "appended:true",
-                "parsed:false", "ctor", "connected", "inner:true",
-                "disconnected", "disconnected", "ctor", "connected", "set:true",
+                "ctor",
+                "created",
+                "connected",
+                "appended:true",
+                "parsed:false",
+                "ctor",
+                "connected",
+                "inner:true",
+                "disconnected",
+                "disconnected",
+                "ctor",
+                "connected",
+                "set:true",
                 "disconnected"
             ])
         );
@@ -11348,7 +12820,9 @@ mod tests {
 
     #[test]
     fn custom_elements_get_reactions_for_moves_and_observed_attributes() {
-        let mut rt = setup_runtime(r#"<html><body><a-el id="a" mode="x" other="y"></a-el><p id="p"></p></body></html>"#);
+        let mut rt = setup_runtime(
+            r#"<html><body><a-el id="a" mode="x" other="y"></a-el><p id="p"></p></body></html>"#,
+        );
         let result = rt
             .evaluate(
                 r#"
@@ -11378,8 +12852,13 @@ mod tests {
         assert_eq!(
             result,
             serde_json::json!([
-                "mode:null>x", "connected", "mode:x>y", "mode:y>null",
-                "disconnected", "connected", "disconnected"
+                "mode:null>x",
+                "connected",
+                "mode:x>y",
+                "mode:y>null",
+                "disconnected",
+                "connected",
+                "disconnected"
             ])
         );
     }
@@ -11410,7 +12889,10 @@ mod tests {
                 "#,
             )
             .unwrap();
-        assert_eq!(result, serde_json::json!([["inner", "outer", "inner"], true]));
+        assert_eq!(
+            result,
+            serde_json::json!([["inner", "outer", "inner"], true])
+        );
     }
 
     #[test]
@@ -11701,7 +13183,9 @@ mod tests {
     #[test]
     fn window_named_access_uses_native_attributes_not_page_overrides() {
         let mut rt = setup_runtime("<html><body><div id='nativeName'></div></body></html>");
-        let result = rt.evaluate(r#"
+        let result = rt
+            .evaluate(
+                r#"
             const element = document.getElementById('nativeName');
             let calls = 0;
             element.getAttribute = () => { calls++; return null; };
@@ -11725,21 +13209,27 @@ mod tests {
             const inserted = window.insertedName === span && window.insertedImage === image;
             subtree.remove();
             return [existing, inserted, 'insertedName' in window, 'insertedImage' in window, calls];
-        "#).unwrap();
-        assert_eq!(result, serde_json::json!([true,true,false,false,0]));
+        "#,
+            )
+            .unwrap();
+        assert_eq!(result, serde_json::json!([true, true, false, false, 0]));
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn inserting_a_frame_before_itself_retires_its_old_document_without_reordering() {
         let mut rt = setup_runtime("<html><body><b id='before'></b><iframe id='frame'></iframe><b id='after'></b></body></html>");
-        rt.execute_script("frame-self-insertion", r#"
+        rt.execute_script(
+            "frame-self-insertion",
+            r#"
             const frame = document.getElementById('frame');
             const oldWindow = frame.contentWindow;
             globalThis.oldSignal = oldWindow.AbortSignal.timeout(5);
             globalThis.oldCalls = 0;
             oldWindow.setTimeout(() => oldCalls++,5);
             globalThis.sameNode = document.body.insertBefore(frame,frame) === frame;
-        "#).unwrap();
+        "#,
+        )
+        .unwrap();
         rt.run_event_loop_bounded(100).await.unwrap();
         assert_eq!(rt.evaluate("return {aborted:oldSignal.aborted, calls:oldCalls, sameNode, order:Array.from(document.body.children,node=>node.id)};").unwrap(),
             serde_json::json!({"aborted":false,"calls":0,"sameNode":true,
@@ -11781,21 +13271,30 @@ mod tests {
             }
         "#).unwrap();
         rt.run_event_loop_bounded(100).await.unwrap();
-        let result = rt.evaluate("return {retainedSignal:retainedSignal.aborted, retainedTimers, \
+        let result = rt
+            .evaluate(
+                "return {retainedSignal:retainedSignal.aborted, retainedTimers, \
             removedSignals:removedSignals.map(signal=>signal.aborted), removedTimers, \
-            freshFrameTimers, freshFrameWindows};").unwrap();
-        assert_eq!(result, serde_json::json!({
-            "retainedSignal":true, "retainedTimers":1,
-            "removedSignals":[false,false,false,false,false,false,false,false],
-            "removedTimers":[0,0,0,0,0,0,0,0],
-            "freshFrameTimers":[1,1,1], "freshFrameWindows":[true,true,true],
-        }));
+            freshFrameTimers, freshFrameWindows};",
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!({
+                "retainedSignal":true, "retainedTimers":1,
+                "removedSignals":[false,false,false,false,false,false,false,false],
+                "removedTimers":[0,0,0,0,0,0,0,0],
+                "freshFrameTimers":[1,1,1], "freshFrameWindows":[true,true,true],
+            })
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn destroying_a_child_document_cancels_its_pending_native_sleeps() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        rt.execute_script("frame-pending-timers", r#"
+        rt.execute_script(
+            "frame-pending-timers",
+            r#"
             const frame = document.createElement('iframe');
             document.body.appendChild(frame);
             globalThis.oldFrame = frame.contentWindow;
@@ -11803,39 +13302,60 @@ mod tests {
             oldFrame.setTimeout(() => timerCalls++,60000);
             oldFrame.setInterval(() => timerCalls++,60000);
             frame.remove();
-        "#).unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(1),rt.run_event_loop())
-            .await.expect("Destroyed frame timers must not keep the native event loop alive")
+        "#,
+        )
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), rt.run_event_loop())
+            .await
+            .expect("Destroyed frame timers must not keep the native event loop alive")
             .unwrap();
-        assert_eq!(rt.evaluate("return timerCalls;").unwrap().as_f64(),Some(0.0));
+        assert_eq!(
+            rt.evaluate("return timerCalls;").unwrap().as_f64(),
+            Some(0.0)
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn child_frame_teardown_does_not_panic_or_cancel_siblings_when_the_owner_is_borrowed() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        rt.execute_script("frame-owner-contention", r#"
+        rt.execute_script(
+            "frame-owner-contention",
+            r#"
             globalThis.frameCalls = [0,0];
             for (let i=0;i<2;i++) {
                 const frame = document.createElement('iframe');
                 document.body.appendChild(frame);
                 frame.contentWindow.setTimeout(() => frameCalls[i]++,5);
             }
-        "#).unwrap();
+        "#,
+        )
+        .unwrap();
         let pending = rt.take_pending_frames().remove(0);
-        let doomed = crate::frame::FrameRealm::new(&mut rt,pending.frame_id,
-            pending.parent_frame_id,&pending.url,&pending.html).unwrap();
+        let doomed = crate::frame::FrameRealm::new(
+            &mut rt,
+            pending.frame_id,
+            pending.parent_frame_id,
+            &pending.url,
+            &pending.html,
+        )
+        .unwrap();
         let owner = rt.state.clone();
         let borrowed = owner.borrow_mut();
         drop(doomed);
         drop(borrowed);
         rt.run_event_loop_bounded(100).await.unwrap();
-        assert_eq!(rt.evaluate("return frameCalls;").unwrap(),serde_json::json!([0,1]));
+        assert_eq!(
+            rt.evaluate("return frameCalls;").unwrap(),
+            serde_json::json!([0, 1])
+        );
     }
 
     #[test]
     fn window_named_access_distinguishes_iframe_ids_from_child_context_names() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        let result = rt.evaluate(r#"(() => {
+        let result = rt
+            .evaluate(
+                r#"(() => {
             const byId = document.createElement('iframe'); byId.id = 'idOnlyFrame';
             const collision = document.createElement('div'); collision.id = 'namedContext';
             const first = document.createElement('iframe');
@@ -11857,8 +13377,13 @@ mod tests {
             results.push(window.idOnlyFrame instanceof HTMLCollection,
                 window.idOnlyFrame.length===2, window.idOnlyFrame[0]===byId);
             return results;
-        })()"#).unwrap();
-        assert_eq!(result, serde_json::json!([true,true,true,true,true,true,true,true,true,true]));
+        })()"#,
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!([true, true, true, true, true, true, true, true, true, true])
+        );
     }
 
     #[test]
@@ -11957,11 +13482,17 @@ mod tests {
         rt.set_screen_size_override(Some((1280.0, 720.0)), true);
         rt.run_page_init();
         let size = "[outerWidth, outerHeight, innerWidth, innerHeight]";
-        assert_eq!(rt.evaluate(size).unwrap(), serde_json::json!([1280, 720, 1280, 720]));
+        assert_eq!(
+            rt.evaluate(size).unwrap(),
+            serde_json::json!([1280, 720, 1280, 720])
+        );
 
         rt.set_viewport(390.0, 844.0);
         rt.set_screen_size_override(Some((360.0, 800.0)), true);
-        assert_eq!(rt.evaluate(size).unwrap(), serde_json::json!([390, 844, 390, 844]));
+        assert_eq!(
+            rt.evaluate(size).unwrap(),
+            serde_json::json!([390, 844, 390, 844])
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -12029,9 +13560,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             result,
-            serde_json::json!([
-                true, false, true, true, false, true, true, false, true, false
-            ])
+            serde_json::json!([true, false, true, true, false, true, true, false, true, false])
         );
     }
 
@@ -12115,7 +13644,8 @@ mod tests {
             rt.evaluate(
                 "const style = getComputedStyle(document.getElementById('toggle'), '::before');\
                  return [style.content, style.display]"
-            ).unwrap(),
+            )
+            .unwrap(),
             serde_json::json!(["\"❯\"", "inline"])
         );
     }
@@ -12182,7 +13712,12 @@ mod tests {
                      target.element === element]"
             )
             .unwrap(),
-            serde_json::json!(["[object HTMLDivElement]", "[object SVGElement]", false, true])
+            serde_json::json!([
+                "[object HTMLDivElement]",
+                "[object SVGElement]",
+                false,
+                true
+            ])
         );
     }
 
@@ -12194,7 +13729,9 @@ mod tests {
         let mut rt = setup_runtime(
             r#"<html><head></head><body><iframe id="frame"></iframe><div id="plain"></div></body></html>"#,
         );
-        let result = rt.evaluate(r#"
+        let result = rt
+            .evaluate(
+                r#"
             const frame = document.getElementById('frame');
             const created = document.createElement('iframe');
             const nodes = [document.head, document.documentElement, document.body,
@@ -12204,17 +13741,27 @@ mod tests {
                 frame.cloneNode() instanceof HTMLIFrameElement,
                 frame instanceof HTMLElement && frame instanceof Element,
                 nodes.map(node => node instanceof HTMLIFrameElement)];
-        "#).unwrap();
-        assert_eq!(result, serde_json::json!([
-            true, true, true, true,
-            [false, false, false, false, false, false]
-        ]));
+        "#,
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!([
+                true,
+                true,
+                true,
+                true,
+                [false, false, false, false, false, false]
+            ])
+        );
     }
 
     #[test]
     fn list_element_brands_survive_parsing_creation_and_cloning() {
         let mut rt = setup_runtime("<html><body><ol><li>item</li></ol></body></html>");
-        let result = rt.evaluate(r#"
+        let result = rt
+            .evaluate(
+                r#"
             return [['ol', HTMLOListElement], ['li', HTMLLIElement]].map(([tag, C]) => {
                 const parsed = document.querySelector(tag);
                 const created = document.createElement(tag);
@@ -12228,13 +13775,24 @@ mod tests {
                         document.createElementNS('http://www.w3.org/2000/svg', tag)]
                         .map(node => node instanceof C)];
             });
-        "#).unwrap();
-        assert_eq!(result, serde_json::json!([
-            [[true, true, true, true, true], "[object HTMLOListElement]",
-                [false, false, false, false, false]],
-            [[true, true, true, true, true], "[object HTMLLIElement]",
-                [false, false, false, false, false]]
-        ]));
+        "#,
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!([
+                [
+                    [true, true, true, true, true],
+                    "[object HTMLOListElement]",
+                    [false, false, false, false, false]
+                ],
+                [
+                    [true, true, true, true, true],
+                    "[object HTMLLIElement]",
+                    [false, false, false, false, false]
+                ]
+            ])
+        );
     }
 
     #[test]
@@ -12242,7 +13800,9 @@ mod tests {
         let mut rt = setup_runtime(
             "<html><body><ol reversed start='-2' type='A'><li value='-4'>item</li></ol></body></html>",
         );
-        let result = rt.evaluate(r#"
+        let result = rt
+            .evaluate(
+                r#"
             const parsed = document.querySelector('ol');
             const list = document.createElement('ol');
             const initial = [parsed.reversed, parsed.start, parsed.type,
@@ -12269,13 +13829,24 @@ mod tests {
                 ['reversed', 'start', 'type'].every(name =>
                     Object.getOwnPropertyDescriptor(HTMLOListElement.prototype, name)?.enumerable),
                 Object.getOwnPropertyDescriptor(HTMLLIElement.prototype, 'value')?.enumerable];
-        "#).unwrap();
-        assert_eq!(result, serde_json::json!([
-            [true, -2, "A", -4, false, 1, ""],
-            [[true, ""], [false, null], [true, "false"], [false, null]],
-            ["i", "i"], "invalid", "", "null", false, false,
-            true, true
-        ]));
+        "#,
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!([
+                [true, -2, "A", -4, false, 1, ""],
+                [[true, ""], [false, null], [true, "false"], [false, null]],
+                ["i", "i"],
+                "invalid",
+                "",
+                "null",
+                false,
+                false,
+                true,
+                true
+            ])
+        );
     }
 
     #[test]
@@ -12301,13 +13872,33 @@ mod tests {
             });
             return [attributes, setters, bigints];
         "#).unwrap();
-        assert_eq!(result, serde_json::json!([
-            [[1, 0], [1, 0], [1, 0], [12, 12], [-3, -3], [1, 0], [1, 0], [1, 0], [0, 0]],
-            [[1, "1", 1, "1"], [-2147483648i64, "-2147483648", -2147483648i64, "-2147483648"],
-                [2147483647, "2147483647", 2147483647, "2147483647"], [0, "0", 0, "0"],
-                [0, "0", 0, "0"], [0, "0", 0, "0"], [3, "3", 3, "3"], [0, "0", 0, "0"]],
-            ["TypeError", "TypeError", "TypeError"]
-        ]));
+        assert_eq!(
+            result,
+            serde_json::json!([
+                [
+                    [1, 0],
+                    [1, 0],
+                    [1, 0],
+                    [12, 12],
+                    [-3, -3],
+                    [1, 0],
+                    [1, 0],
+                    [1, 0],
+                    [0, 0]
+                ],
+                [
+                    [1, "1", 1, "1"],
+                    [-2147483648i64, "-2147483648", -2147483648i64, "-2147483648"],
+                    [2147483647, "2147483647", 2147483647, "2147483647"],
+                    [0, "0", 0, "0"],
+                    [0, "0", 0, "0"],
+                    [0, "0", 0, "0"],
+                    [3, "3", 3, "3"],
+                    [0, "0", 0, "0"]
+                ],
+                ["TypeError", "TypeError", "TypeError"]
+            ])
+        );
     }
 
     #[test]
@@ -12338,10 +13929,20 @@ mod tests {
                 document.createElement('div') instanceof HTMLMetaElement,
                 document.createElementNS('urn:test', 'META').cloneNode() instanceof HTMLMetaElement];
         "#).unwrap();
-        assert_eq!(result, serde_json::json!([
-            ["plain"], ["", "Content-Security-Policy", "Refresh", "Refresh"],
-            "Content-Type", "", "null", true, true, false, false
-        ]));
+        assert_eq!(
+            result,
+            serde_json::json!([
+                ["plain"],
+                ["", "Content-Security-Policy", "Refresh", "Refresh"],
+                "Content-Type",
+                "",
+                "null",
+                true,
+                true,
+                false,
+                false
+            ])
+        );
     }
 
     #[test]
@@ -12351,7 +13952,9 @@ mod tests {
                 <input id="input" type="button" value="Input label"><div id="other"></div>
             </body></html>"#,
         );
-        let result = rt.evaluate(r#"
+        let result = rt
+            .evaluate(
+                r#"
             const button = document.getElementById('button');
             const input = document.getElementById('input');
             const created = document.createElement('input');
@@ -12367,17 +13970,26 @@ mod tests {
             value.set.call(created, 'edited');
             checked.set.call(created, true);
             return [brands, labels, value.get.call(created), checked.get.call(created)];
-        "#).unwrap();
-        assert_eq!(result, serde_json::json!([
-            [true, false, false, true, true, false, true],
-            ["Visible label", "Input label"], "edited", true
-        ]));
+        "#,
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!([
+                [true, false, false, true, true, false, true],
+                ["Visible label", "Input label"],
+                "edited",
+                true
+            ])
+        );
     }
 
     #[test]
     fn readonly_controls_reflect_boolean_attributes_without_polluting_other_elements() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        let result = rt.evaluate(r#"
+        let result = rt
+            .evaluate(
+                r#"
             const enumerated = [];
             const states = ['input', 'textarea'].map(tag => {
                 const field = document.createElement(tag);
@@ -12394,13 +14006,32 @@ mod tests {
                 return values;
             });
             return [states, 'readOnly' in document.createElement('div'), enumerated];
-        "#).unwrap();
-        assert_eq!(result, serde_json::json!([
-            [
-                [[false, null], [true, ""], [false, null], [true, "false"], [false, null]],
-                [[false, null], [true, ""], [false, null], [true, "false"], [false, null]]
-            ], false, [false, false]
-        ]));
+        "#,
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!([
+                [
+                    [
+                        [false, null],
+                        [true, ""],
+                        [false, null],
+                        [true, "false"],
+                        [false, null]
+                    ],
+                    [
+                        [false, null],
+                        [true, ""],
+                        [false, null],
+                        [true, "false"],
+                        [false, null]
+                    ]
+                ],
+                false,
+                [false, false]
+            ])
+        );
     }
 
     #[test]
@@ -12451,11 +14082,15 @@ mod tests {
 
     #[test]
     fn hyperlink_url_members_do_not_make_detached_elements_look_like_shadow_hosts() {
-        let mut rt = setup_runtime(r#"<html><body>
+        let mut rt = setup_runtime(
+            r#"<html><body>
             <a id="a" href="https://u:p@example.test:8443/path?x=1#h"></a>
             <area id="area" href="https://u:p@example.test:8443/path?x=1#h">
-        </body></html>"#);
-        let result = rt.evaluate(r#"(function() {
+        </body></html>"#,
+        );
+        let result = rt
+            .evaluate(
+                r#"(function() {
             const members = ['protocol','username','password','host','hostname',
                 'port','pathname','search','hash','origin'];
             const exposed = ['div','button','input'].map(tag => {
@@ -12489,18 +14124,48 @@ mod tests {
                 return [before, link.href];
             });
             return [exposed, roots, urls];
-        })()"#).unwrap();
-        assert_eq!(result, serde_json::json!([
-            [[], [], []], [false, false, true, true],
-            [
-                [["https:", "u", "p", "example.test:8443", "example.test", "8443",
-                    "/path", "?x=1", "#h", "https://example.test:8443"],
-                    "https://u:p@other.example:8080/path?x=1#h"],
-                [["https:", "u", "p", "example.test:8443", "example.test", "8443",
-                    "/path", "?x=1", "#h", "https://example.test:8443"],
-                    "https://u:p@other.example:8080/path?x=1#h"]
-            ]
-        ]));
+        })()"#,
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!([
+                [[], [], []],
+                [false, false, true, true],
+                [
+                    [
+                        [
+                            "https:",
+                            "u",
+                            "p",
+                            "example.test:8443",
+                            "example.test",
+                            "8443",
+                            "/path",
+                            "?x=1",
+                            "#h",
+                            "https://example.test:8443"
+                        ],
+                        "https://u:p@other.example:8080/path?x=1#h"
+                    ],
+                    [
+                        [
+                            "https:",
+                            "u",
+                            "p",
+                            "example.test:8443",
+                            "example.test",
+                            "8443",
+                            "/path",
+                            "?x=1",
+                            "#h",
+                            "https://example.test:8443"
+                        ],
+                        "https://u:p@other.example:8080/path?x=1#h"
+                    ]
+                ]
+            ])
+        );
     }
 
     #[cfg(feature = "render")]
@@ -12617,76 +14282,121 @@ mod tests {
     #[cfg(feature = "render")]
     #[tokio::test(flavor = "current_thread")]
     async fn computed_style_refreshes_after_viewport_changes_without_dom_mutation() {
-        let mut rt = setup_runtime(r#"<style>
+        let mut rt = setup_runtime(
+            r#"<style>
             body { margin:0 }
             #box { width:50vw; height:25vh; color:rgb(12,34,56) }
             @media(max-width:250px) { #box { color:rgb(78,90,12) } }
-        </style><div id=box></div>"#);
+        </style><div id=box></div>"#,
+        );
         rt.set_viewport(300.0, 80.0);
-        assert_eq!(rt.evaluate(r#"(() => {
+        assert_eq!(
+            rt.evaluate(
+                r#"(() => {
             globalThis.savedStyle = getComputedStyle(document.getElementById('box'));
             return [savedStyle.width, savedStyle.height, savedStyle.color];
-        })()"#).unwrap(), serde_json::json!(["150px", "20px", "rgb(12, 34, 56)"]));
+        })()"#
+            )
+            .unwrap(),
+            serde_json::json!(["150px", "20px", "rgb(12, 34, 56)"])
+        );
         rt.set_viewport(200.0, 120.0);
-        assert_eq!(rt.evaluate(r#"(() => {
+        assert_eq!(
+            rt.evaluate(
+                r#"(() => {
             const fresh = getComputedStyle(document.getElementById('box'));
             return [[savedStyle.width, savedStyle.height, savedStyle.color],
                 [fresh.width, fresh.height, fresh.color]];
-        })()"#).unwrap(), serde_json::json!([
-            ["100px", "30px", "rgb(78, 90, 12)"],
-            ["100px", "30px", "rgb(78, 90, 12)"]
-        ]));
+        })()"#
+            )
+            .unwrap(),
+            serde_json::json!([
+                ["100px", "30px", "rgb(78, 90, 12)"],
+                ["100px", "30px", "rgb(78, 90, 12)"]
+            ])
+        );
     }
 
     #[cfg(feature = "render")]
     #[tokio::test(flavor = "current_thread")]
     async fn computed_style_animation_only_reads_reuse_the_prepared_frame() {
-        let mut rt = setup_runtime(r#"<!doctype html><style>
+        let mut rt = setup_runtime(
+            r#"<!doctype html><style>
             @keyframes move { to { transform:translateX(20px) } }
             #box { width:20px; height:20px; color:blue; animation:move 1s linear infinite }
-        </style><div id=box></div>"#);
+        </style><div id=box></div>"#,
+        );
         rt.set_viewport(100.0, 100.0);
         assert!(rt.set_animation_sample(obscura_render::AnimationSample::document(0.0)));
-        assert_eq!(rt.evaluate("document.getElementById('box').getBoundingClientRect().width").unwrap(),
-            serde_json::json!(20.0));
+        assert_eq!(
+            rt.evaluate("document.getElementById('box').getBoundingClientRect().width")
+                .unwrap(),
+            serde_json::json!(20.0)
+        );
         rt.state.borrow_mut().animation_timeline_origin =
             std::time::Instant::now() - std::time::Duration::from_millis(500);
-        assert_eq!(rt.evaluate(r#"(() => {
+        assert_eq!(
+            rt.evaluate(
+                r#"(() => {
             const style = getComputedStyle(document.getElementById('box'));
             return [style.display, style.color];
-        })()"#).unwrap(), serde_json::json!(["block", "rgb(0, 0, 255)"]));
+        })()"#
+            )
+            .unwrap(),
+            serde_json::json!(["block", "rgb(0, 0, 255)"])
+        );
         let state = rt.state.borrow();
-        assert!(state.style_query_cache.is_none(),
-            "animation-only reads must not duplicate an existing retained style graph");
-        assert_eq!(state.prepared_render.as_ref().unwrap().animation_sample(), state.animation_sample);
+        assert!(
+            state.style_query_cache.is_none(),
+            "animation-only reads must not duplicate an existing retained style graph"
+        );
+        assert_eq!(
+            state.prepared_render.as_ref().unwrap().animation_sample(),
+            state.animation_sample
+        );
     }
 
     #[cfg(feature = "render")]
     #[tokio::test(flavor = "current_thread")]
     async fn computed_style_sibling_reads_do_not_repeat_the_ancestor_cascade() {
-        let variables = (0..2500).map(|i| format!("--token-{i}:{i}px;"))
+        let variables = (0..2500)
+            .map(|i| format!("--token-{i}:{i}px;"))
             .collect::<String>();
-        let mut rt = setup_runtime(&format!(r#"<!doctype html><style>
+        let mut rt = setup_runtime(&format!(
+            r#"<!doctype html><style>
             body {{ {variables} color:rgb(12,34,56) }}
             .row {{ display:block; width:var(--token-80); height:1px }}
             body[data-active=yes] {{ color:rgb(78,90,12) }}
         </style><body><main><section>{}</section></main></body>"#,
-            "<div class=row></div>".repeat(1024)));
+            "<div class=row></div>".repeat(1024)
+        ));
         // Prime the compiled stylesheet, then leave layout damage pending.
-        rt.evaluate("document.body.getBoundingClientRect().width").unwrap();
+        rt.evaluate("document.body.getBoundingClientRect().width")
+            .unwrap();
         let started = std::time::Instant::now();
-        assert_eq!(rt.evaluate(r#"(() => {
+        assert_eq!(
+            rt.evaluate(
+                r#"(() => {
             let matched = 0;
             for (const row of document.querySelectorAll('.row')) {
                 const style = getComputedStyle(row);
                 matched += style.display === 'block' && style.color === 'rgb(12, 34, 56)';
             }
             return matched;
-        })()"#).unwrap(), serde_json::json!(1024.0));
-        assert!(started.elapsed() < std::time::Duration::from_secs(1),
-            "style-only reads serialized the full CSS variable environment: {:?}", started.elapsed());
+        })()"#
+            )
+            .unwrap(),
+            serde_json::json!(1024.0)
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "style-only reads serialized the full CSS variable environment: {:?}",
+            started.elapsed()
+        );
         let started = std::time::Instant::now();
-        assert_eq!(rt.evaluate(r#"(() => {
+        assert_eq!(
+            rt.evaluate(
+                r#"(() => {
             document.body.setAttribute('data-active', 'yes');
             let matched = 0;
             for (const row of document.querySelectorAll('.row')) {
@@ -12694,30 +14404,51 @@ mod tests {
                 matched += style.display === 'block' && style.color === 'rgb(78, 90, 12)';
             }
             return matched;
-        })()"#).unwrap(), serde_json::json!(1024.0));
-        assert!(started.elapsed() < std::time::Duration::from_secs(1),
-            "sibling style reads repeated their large inherited cascade: {:?}", started.elapsed());
+        })()"#
+            )
+            .unwrap(),
+            serde_json::json!(1024.0)
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "sibling style reads repeated their large inherited cascade: {:?}",
+            started.elapsed()
+        );
         assert!(!rt.state.borrow().pending_style_mutations.is_empty());
-        assert_eq!(rt.evaluate("getComputedStyle(document.querySelector('.row')).width").unwrap(),
-            serde_json::json!("80px"));
-        assert_eq!(rt.evaluate(r#"(() => {
+        assert_eq!(
+            rt.evaluate("getComputedStyle(document.querySelector('.row')).width")
+                .unwrap(),
+            serde_json::json!("80px")
+        );
+        assert_eq!(
+            rt.evaluate(
+                r#"(() => {
             const style = getComputedStyle(document.querySelector('.row'));
             return [style.getPropertyValue('--token-80'), style.length > 2500];
-        })()"#).unwrap(), serde_json::json!(["80px", true]));
+        })()"#
+            )
+            .unwrap(),
+            serde_json::json!(["80px", true])
+        );
     }
 
     #[cfg(feature = "render")]
     #[tokio::test(flavor = "current_thread")]
     async fn non_geometric_style_cache_observes_mutations_between_sibling_reads() {
-        let mut rt = setup_runtime(r#"<!doctype html><style>
+        let mut rt = setup_runtime(
+            r#"<!doctype html><style>
             body { --tone:blue; color:var(--tone) }
             body[data-active=yes] { --tone:red }
             section { display:flex }
             .row { display:inline }
         </style><body><section><span class=row id=first></span>
-            <span class=row id=second></span></section></body>"#);
-        rt.evaluate("document.body.getBoundingClientRect().width").unwrap();
-        assert_eq!(rt.evaluate(r#"(() => {
+            <span class=row id=second></span></section></body>"#,
+        );
+        rt.evaluate("document.body.getBoundingClientRect().width")
+            .unwrap();
+        assert_eq!(
+            rt.evaluate(
+                r#"(() => {
             const first = document.getElementById('first');
             const second = document.getElementById('second');
             document.body.setAttribute('data-active', 'yes');
@@ -12728,9 +14459,16 @@ mod tests {
             const display = getComputedStyle(second).display;
             document.querySelector('style').sheet.insertRule('.row { color:green }', 0);
             return [before, after, display, getComputedStyle(first).color];
-        })()"#).unwrap(), serde_json::json!([
-            "rgb(255, 0, 0)", "rgb(0, 0, 255)", "inline", "rgb(0, 128, 0)"
-        ]));
+        })()"#
+            )
+            .unwrap(),
+            serde_json::json!([
+                "rgb(255, 0, 0)",
+                "rgb(0, 0, 255)",
+                "inline",
+                "rgb(0, 128, 0)"
+            ])
+        );
     }
 
     #[cfg(feature = "render")]
@@ -12741,17 +14479,31 @@ mod tests {
         rt.set_viewport(400.0, 200.0);
         rt.run_page_init();
         assert!(rt.state.borrow().prepared_render.is_none());
-        assert_eq!(rt.evaluate("getComputedStyle(document.getElementById('target')).display").unwrap(),
-            serde_json::json!("block"));
-        assert!(rt.state.borrow().prepared_render.is_none(),
-            "a cold non-geometric style read must not run full layout");
-        assert_eq!(rt.evaluate("getComputedStyle(document.getElementById('target')).color").unwrap(),
-            serde_json::json!("rgb(255, 0, 0)"));
-        assert_eq!(rt.evaluate("document.getElementById('target').innerText").unwrap(),
-            serde_json::json!("text"));
+        assert_eq!(
+            rt.evaluate("getComputedStyle(document.getElementById('target')).display")
+                .unwrap(),
+            serde_json::json!("block")
+        );
+        assert!(
+            rt.state.borrow().prepared_render.is_none(),
+            "a cold non-geometric style read must not run full layout"
+        );
+        assert_eq!(
+            rt.evaluate("getComputedStyle(document.getElementById('target')).color")
+                .unwrap(),
+            serde_json::json!("rgb(255, 0, 0)")
+        );
+        assert_eq!(
+            rt.evaluate("document.getElementById('target').innerText")
+                .unwrap(),
+            serde_json::json!("text")
+        );
         assert!(rt.state.borrow().prepared_render.is_none());
-        assert!(rt.evaluate("document.getElementById('target').getBoundingClientRect().width").unwrap()
-            .as_f64().is_some_and(|width| width > 0.0));
+        assert!(rt
+            .evaluate("document.getElementById('target').getBoundingClientRect().width")
+            .unwrap()
+            .as_f64()
+            .is_some_and(|width| width > 0.0));
         assert!(rt.state.borrow().prepared_render.is_some());
     }
 
@@ -12759,29 +14511,50 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn computed_style_non_geometric_reads_defer_layout_without_losing_damage() {
         let mut rt = ObscuraJsRuntime::new();
-        rt.set_dom(parse_html(r#"<!doctype html><style>
+        rt.set_dom(parse_html(
+            r#"<!doctype html><style>
             body { margin:0; --tone:blue; color:var(--tone) }
             body[data-active=yes] { --tone:red }
             #box { width:80px; height:20px }
             body[data-active=yes] #box { width:160px }
-        </style><body><div id=box>text</div></body>"#));
+        </style><body><div id=box>text</div></body>"#,
+        ));
         rt.set_viewport(400.0, 200.0);
         rt.run_page_init();
-        assert_eq!(rt.evaluate("document.getElementById('box').getBoundingClientRect().width").unwrap(), serde_json::json!(80.0));
-        let result = rt.evaluate(r#"(() => {
+        assert_eq!(
+            rt.evaluate("document.getElementById('box').getBoundingClientRect().width")
+                .unwrap(),
+            serde_json::json!(80.0)
+        );
+        let result = rt
+            .evaluate(
+                r#"(() => {
             globalThis.savedStyle = getComputedStyle(document.getElementById('box'));
             document.body.setAttribute('data-active', 'yes');
             return [savedStyle.color, savedStyle.display, savedStyle.opacity];
-        })()"#).unwrap();
+        })()"#,
+            )
+            .unwrap();
         assert_eq!(result, serde_json::json!(["rgb(255, 0, 0)", "block", "1"]));
-        assert!(!rt.state.borrow().pending_style_mutations.is_empty(),
-            "a non-geometric read must leave pending layout damage for the next geometry consumer");
-        assert_eq!(rt.evaluate("savedStyle.width").unwrap(), serde_json::json!("160px"));
+        assert!(
+            !rt.state.borrow().pending_style_mutations.is_empty(),
+            "a non-geometric read must leave pending layout damage for the next geometry consumer"
+        );
+        assert_eq!(
+            rt.evaluate("savedStyle.width").unwrap(),
+            serde_json::json!("160px")
+        );
         assert!(rt.state.borrow().pending_style_mutations.is_empty());
-        assert_eq!(rt.evaluate(r#"(() => {
+        assert_eq!(
+            rt.evaluate(
+                r#"(() => {
             document.body.removeAttribute('data-active');
             return [savedStyle.color, savedStyle.width, savedStyle.length > 20];
-        })()"#).unwrap(), serde_json::json!(["rgb(0, 0, 255)", "80px", true]));
+        })()"#
+            )
+            .unwrap(),
+            serde_json::json!(["rgb(0, 0, 255)", "80px", true])
+        );
     }
 
     #[cfg(feature = "render")]
@@ -13014,9 +14787,7 @@ mod tests {
                 "#,
             )
             .unwrap(),
-            serde_json::json!([
-                "17px", "17px", 1, "17px", "17px", "1.25", "17px", "1.25", true
-            ])
+            serde_json::json!(["17px", "17px", 1, "17px", "17px", "1.25", "17px", "1.25", true])
         );
 
         assert_eq!(
@@ -13053,7 +14824,9 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn network_idle_activity_wait_drives_timer_microtasks_and_observers() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        rt.execute_script("network-idle-tasks", r#"
+        rt.execute_script(
+            "network-idle-tasks",
+            r#"
             globalThis.__idleEvents = [];
             new MutationObserver(() => __idleEvents.push('observer'))
                 .observe(document.body, { attributes: true });
@@ -13064,7 +14837,9 @@ mod tests {
                     document.body.setAttribute('data-ready', 'yes');
                 });
             }, 15);
-        "#).unwrap();
+        "#,
+        )
+        .unwrap();
         // No periodic sleep drives the runtime here. If it loses the timer's
         // waker, the generous safety deadline fails instead of pumping it.
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -13076,47 +14851,68 @@ mod tests {
                     break;
                 }
             }
-        }).await.expect("timer and observer must wake the parked runtime");
-        assert_eq!(rt.evaluate("__idleEvents").unwrap(),
-            serde_json::json!(["timer", "microtask", "observer"]));
+        })
+        .await
+        .expect("timer and observer must wake the parked runtime");
+        assert_eq!(
+            rt.evaluate("__idleEvents").unwrap(),
+            serde_json::json!(["timer", "microtask", "observer"])
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn network_idle_activity_wait_drives_network_completion() {
         let (mut rt, accepted) = delayed_fetch_runtime(std::time::Duration::from_millis(30));
-        rt.execute_script("network-idle-fetch", r#"
+        rt.execute_script(
+            "network-idle-fetch",
+            r#"
             fetch('/value').then(r => r.text()).then(value => {
                 document.body.setAttribute('data-response', value);
             });
-        "#).unwrap();
+        "#,
+        )
+        .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             loop {
                 rt.wait_for_event_loop_activity().await.unwrap();
-                if rt.evaluate("document.body.getAttribute('data-response')").unwrap()
+                if rt
+                    .evaluate("document.body.getAttribute('data-response')")
+                    .unwrap()
                     == serde_json::json!("hydrated")
                 {
                     break;
                 }
             }
-        }).await.expect("network response must wake the parked runtime");
+        })
+        .await
+        .expect("network response must wake the parked runtime");
         accepted.try_recv().expect("real HTTP request was received");
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn network_idle_activity_wait_cancellation_preserves_timer() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        rt.execute_script("network-idle-cancel", r#"
+        rt.execute_script(
+            "network-idle-cancel",
+            r#"
             globalThis.__afterCancel = false;
             setTimeout(() => { __afterCancel = true; }, 15);
-        "#).unwrap();
+        "#,
+        )
+        .unwrap();
         {
             let mut wait = std::pin::pin!(rt.wait_for_event_loop_activity());
             let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
             assert!(wait.as_mut().poll(&mut cx).is_pending());
         }
         tokio::time::timeout(std::time::Duration::from_secs(2), rt.run_event_loop())
-            .await.expect("timer survives cancellation").unwrap();
-        assert_eq!(rt.evaluate("__afterCancel").unwrap(), serde_json::json!(true));
+            .await
+            .expect("timer survives cancellation")
+            .unwrap();
+        assert_eq!(
+            rt.evaluate("__afterCancel").unwrap(),
+            serde_json::json!(true)
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -13242,7 +15038,7 @@ mod tests {
             "clear-zero-interval",
             "clearInterval(globalThis.__zeroInterval)",
         )
-            .unwrap();
+        .unwrap();
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -13252,7 +15048,8 @@ mod tests {
             "ready-interval",
             "globalThis.__readyTicks = 0;\
              globalThis.__readyInterval = setInterval(() => __readyTicks++, 0);",
-        ).unwrap();
+        )
+        .unwrap();
 
         for (autonomous, expected_ticks) in [(true, 1.0), (false, 2.0)] {
             // Make the timer due before the first poll. Even if the future
@@ -13274,14 +15071,21 @@ mod tests {
                 }
             };
             result.unwrap();
-            assert_eq!(rt.evaluate("__readyTicks").unwrap(), serde_json::json!(expected_ticks));
+            assert_eq!(
+                rt.evaluate("__readyTicks").unwrap(),
+                serde_json::json!(expected_ticks)
+            );
         }
-        rt.execute_script("clear-ready-interval", "clearInterval(__readyInterval)").unwrap();
+        rt.execute_script("clear-ready-interval", "clearInterval(__readyInterval)")
+            .unwrap();
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn adaptive_settle_yields_to_tokio_during_ready_posted_tasks() {
-        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
         let mut rt = setup_runtime("<html><body></body></html>");
         let awake = Arc::new(AtomicBool::new(false));
         let observed = awake.clone();
@@ -13290,7 +15094,9 @@ mod tests {
             observed.store(true, Ordering::Relaxed);
         });
         tokio::task::yield_now().await;
-        rt.execute_script("ready-posted-tasks", r#"
+        rt.execute_script(
+            "ready-posted-tasks",
+            r#"
             const channel = new MessageChannel();
             const deadline = Date.now() + 1000;
             globalThis.__settleMessages = 0;
@@ -13299,12 +15105,20 @@ mod tests {
                 if (Date.now() < deadline) channel.port2.postMessage(null);
             };
             channel.port2.postMessage(null);
-        "#).unwrap();
+        "#,
+        )
+        .unwrap();
         rt.run_event_loop_until_quiescent(100, 30).await.unwrap();
         heartbeat.abort();
-        assert!(awake.load(Ordering::Relaxed),
-            "adaptive settle starved Tokio while page tasks stayed ready");
-        assert!(rt.evaluate("__settleMessages > 0").unwrap().as_bool().unwrap());
+        assert!(
+            awake.load(Ordering::Relaxed),
+            "adaptive settle starved Tokio while page tasks stayed ready"
+        );
+        assert!(rt
+            .evaluate("__settleMessages > 0")
+            .unwrap()
+            .as_bool()
+            .unwrap());
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -13327,10 +15141,15 @@ mod tests {
         let mut ticks = 0.0;
         for _ in 0..14 {
             rt.run_autonomous_event_loop_turn().await.unwrap();
-            let next = rt.evaluate("globalThis.__nestedTimerDelays.length")
-                .unwrap().as_f64().unwrap();
-            assert!(next <= ticks + 1.0,
-                "a repeating timer must yield between ticks: {ticks} -> {next}");
+            let next = rt
+                .evaluate("globalThis.__nestedTimerDelays.length")
+                .unwrap()
+                .as_f64()
+                .unwrap();
+            assert!(
+                next <= ticks + 1.0,
+                "a repeating timer must yield between ticks: {ticks} -> {next}"
+            );
             ticks = next;
             if ticks == 7.0 {
                 break;
@@ -13358,7 +15177,7 @@ mod tests {
             "clear-top-interval",
             "clearInterval(globalThis.__topInterval)",
         )
-            .unwrap();
+        .unwrap();
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -13381,12 +15200,16 @@ mod tests {
         .unwrap();
 
         tokio::time::timeout(std::time::Duration::from_secs(1), async {
-            while rt.evaluate("globalThis.__deepInterval !== undefined").unwrap()
+            while rt
+                .evaluate("globalThis.__deepInterval !== undefined")
+                .unwrap()
                 != serde_json::json!(true)
             {
                 rt.run_autonomous_event_loop_turn().await.unwrap();
             }
-        }).await.expect("nested interval was installed");
+        })
+        .await
+        .expect("nested interval was installed");
         assert_eq!(
             rt.evaluate("globalThis.__deepIntervalTicks").unwrap(),
             serde_json::json!(0.0),
@@ -13399,13 +15222,21 @@ mod tests {
             while rt.evaluate("globalThis.__deepIntervalTicks").unwrap() == serde_json::json!(0.0) {
                 rt.run_autonomous_event_loop_turn().await.unwrap();
             }
-        }).await.expect("nested interval delivered its first callback");
+        })
+        .await
+        .expect("nested interval delivered its first callback");
         assert_eq!(
             rt.evaluate("globalThis.__deepIntervalTicks").unwrap(),
             serde_json::json!(1.0),
         );
-        assert!(rt.evaluate("__deepIntervalFiredAt - __deepIntervalInstalledAt")
-            .unwrap().as_f64().unwrap() >= 4.0, "nested intervals must retain the four-ms clamp");
+        assert!(
+            rt.evaluate("__deepIntervalFiredAt - __deepIntervalInstalledAt")
+                .unwrap()
+                .as_f64()
+                .unwrap()
+                >= 4.0,
+            "nested intervals must retain the four-ms clamp"
+        );
         rt.execute_script(
             "clear-deep-interval",
             "clearInterval(globalThis.__deepInterval)",
@@ -13542,7 +15373,8 @@ mod tests {
             "overlapping-deadlines",
             "while (true) {}",
             std::time::Duration::from_secs(2),
-        ).unwrap();
+        )
+        .unwrap();
         assert!(rt.disarm_watchdog(deadline));
         assert_eq!(rt.evaluate("1 + 1").unwrap(), serde_json::json!(2.0));
     }
@@ -13868,7 +15700,11 @@ mod tests {
                 ],
                 true,
                 2,
-                if cfg!(feature = "render") { "loading" } else { "loaded" },
+                if cfg!(feature = "render") {
+                    "loading"
+                } else {
+                    "loaded"
+                },
                 true
             ])
         );
@@ -13877,7 +15713,9 @@ mod tests {
     #[test]
     fn font_face_set_check_ignores_unloaded_faces_outside_sample_text() {
         let mut rt = setup_runtime("<html><body><p>Plain text</p></body></html>");
-        let result = rt.evaluate(r#"(() => {
+        let result = rt
+            .evaluate(
+                r#"(() => {
             const face = new FontFace('OnlyHan', 'url(data:font/ttf;base64,AA==)',
                 {unicodeRange: 'U+4E00-9FFF'});
             document.fonts.add(face);
@@ -13890,8 +15728,13 @@ mod tests {
                 document.fonts.check('16px OnlyEmoji', '🌀'),
                 document.fonts.check('16px OnlyEmoji', '🚀'),
                 face.status, emoji.status];
-        })()"#).unwrap();
-        assert_eq!(result, serde_json::json!([true, false, true, true, false, "unloaded", "unloaded"]));
+        })()"#,
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!([true, false, true, true, false, "unloaded", "unloaded"])
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -13900,9 +15743,13 @@ mod tests {
         #[cfg(feature = "render")]
         rt.state.borrow_mut().render_resources.seed_font_shared(
             "http://example.com/used-subset.woff2".into(),
-            std::sync::Arc::from(&include_bytes!("../../obscura-render/assets/dejavu-sans.ttf")[..]),
+            std::sync::Arc::from(
+                &include_bytes!("../../obscura-render/assets/dejavu-sans.ttf")[..],
+            ),
         );
-        let result = rt.evaluate_for_cdp_with_timeout(r#"(async () => {
+        let result = rt
+            .evaluate_for_cdp_with_timeout(
+                r#"(async () => {
             const latin = new FontFace('OnlyHanLatin', 'url(data:font/ttf;base64,AA==)',
                 {unicodeRange: 'U+4E00-9FFF'});
             const empty = new FontFace('OnlyHanEmpty', 'url(data:font/ttf;base64,AA==)',
@@ -13918,8 +15765,20 @@ mod tests {
             };
             return [await run('OnlyHanLatin', 'A'), await run('OnlyHanEmpty', ''),
                 await run('OnlyHanUsed', '中'), latin.status, empty.status, used.status];
-        })()"#, true, true, 1_000).await.unwrap().value;
-        assert_eq!(result, Some(serde_json::json!([0, 0, 1, "unloaded", "unloaded", "loaded"])));
+        })()"#,
+                true,
+                true,
+                1_000,
+            )
+            .await
+            .unwrap()
+            .value;
+        assert_eq!(
+            result,
+            Some(serde_json::json!([
+                0, 0, 1, "unloaded", "unloaded", "loaded"
+            ]))
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -13928,7 +15787,9 @@ mod tests {
         #[cfg(feature = "render")]
         rt.state.borrow_mut().render_resources.seed_font_shared(
             "http://example.com/lifecycle.woff2".into(),
-            std::sync::Arc::from(&include_bytes!("../../obscura-render/assets/dejavu-sans.ttf")[..]),
+            std::sync::Arc::from(
+                &include_bytes!("../../obscura-render/assets/dejavu-sans.ttf")[..],
+            ),
         );
         rt.execute_script(
             "font-face-lifecycle",
@@ -15111,11 +16972,9 @@ mod tests {
         assert_eq!(values[7], values[11]);
         assert_eq!(values[8], values[10]);
         assert_eq!(values[9], values[11]);
-        assert!(
-            values[12..]
+        assert!(values[12..]
             .iter()
-                .all(|value| value == &serde_json::json!(true))
-        );
+            .all(|value| value == &serde_json::json!(true)));
     }
 
     #[cfg(feature = "render")]
@@ -16111,15 +17970,13 @@ mod tests {
                     .count(),
                 1,
             );
-            assert!(
-                state
-                    .pending_style_mutations
-                    .iter()
-                    .any(|mutation| matches!(
-                mutation,
-                obscura_render::RetainedStyleMutation::Attribute(_)
-                    ))
-            );
+            assert!(state
+                .pending_style_mutations
+                .iter()
+                .any(|mutation| matches!(
+                    mutation,
+                    obscura_render::RetainedStyleMutation::Attribute(_)
+                )));
         }
 
         let after = rt
@@ -16596,7 +18453,8 @@ mod tests {
             "<style>body{margin:0}#parent{display:flex}.item{flex:0 0 40px;height:20px}</style>\
              <div id=parent><div id=a class=item></div><div id=b class=item></div></div>",
         );
-        rt.evaluate("document.getElementById('b').getBoundingClientRect().x").unwrap();
+        rt.evaluate("document.getElementById('b').getBoundingClientRect().x")
+            .unwrap();
         assert!(rt.state.borrow().prepared_render.is_some());
         let records = rt.evaluate(
             "(function(){ const parent=document.getElementById('parent'), b=document.getElementById('b'); \
@@ -16604,10 +18462,14 @@ mod tests {
              parent.appendChild(b); return moveObserver.takeRecords().map(record=>[record.type, \
                record.removedNodes[0]?.id || null, record.addedNodes[0]?.id || null]); })()"
         ).unwrap();
-        assert_eq!(records, serde_json::json!([
-            ["childList", "b", null], ["childList", null, "b"],
-        ]));
-        assert!(rt.state.borrow().prepared_render.is_some(), "a last-child move must retain geometry");
+        assert_eq!(
+            records,
+            serde_json::json!([["childList", "b", null], ["childList", null, "b"],])
+        );
+        assert!(
+            rt.state.borrow().prepared_render.is_some(),
+            "a last-child move must retain geometry"
+        );
         let moved = rt.evaluate(
             "(function(){ const parent=document.getElementById('parent'), a=document.getElementById('a'), \
              b=document.getElementById('b'); parent.appendChild(a); const records=moveObserver.takeRecords(); \
@@ -16761,7 +18623,7 @@ mod tests {
 
         assert!(
             rt.set_animation_sample_time(obscura_render::AnimationSampleTime {
-            milliseconds: 100.0,
+                milliseconds: 100.0,
             })
         );
         let first = rt
@@ -16774,7 +18636,7 @@ mod tests {
 
         assert!(
             rt.set_animation_sample_time(obscura_render::AnimationSampleTime {
-            milliseconds: 250.0,
+                milliseconds: 250.0,
             })
         );
         let second = rt
@@ -16957,7 +18819,7 @@ mod tests {
 
         assert!(
             rt.set_animation_sample_time(obscura_render::AnimationSampleTime {
-            milliseconds: 150.0,
+                milliseconds: 150.0,
             })
         );
         let completed = rt
@@ -16971,7 +18833,7 @@ mod tests {
 
         assert!(
             rt.set_animation_sample_time(obscura_render::AnimationSampleTime {
-            milliseconds: 300.0,
+                milliseconds: 300.0,
             })
         );
         let later = rt
@@ -17031,7 +18893,7 @@ mod tests {
         };
         assert!(
             rt.set_animation_sample_time(obscura_render::AnimationSampleTime {
-            milliseconds: 5_000.0,
+                milliseconds: 5_000.0,
             })
         );
         let later = rt
@@ -17086,7 +18948,7 @@ mod tests {
         rt.evaluate(
             "var box=document.getElementById('box');box.remove();document.body.appendChild(box)",
         )
-            .unwrap();
+        .unwrap();
         assert!(rt.set_animation_sample(obscura_render::AnimationSample::document(1_100.0)));
         rt.screenshot_prepared((200.0, 80.0), Some("http://example.test/page"))
             .unwrap();
@@ -17438,7 +19300,7 @@ mod tests {
         assert!(rt.state.borrow().prepared_render.is_some());
 
         rt.evaluate("document.getElementById('box').setAttributeNS(null, 'class', 'box')")
-        .unwrap();
+            .unwrap();
         assert!(
             rt.state.borrow().prepared_render.is_some(),
             "an identical null-namespace attribute must retain layout"
@@ -17834,7 +19696,7 @@ mod tests {
         rt.run_event_loop_bounded(40).await.unwrap();
         assert_eq!(
             rt.evaluate("__resizeRecords.map(record => [record.content[0], record.border[0]])")
-            .unwrap(),
+                .unwrap(),
             serde_json::json!([[102, 120], [122, 140]])
         );
         assert_eq!(
@@ -18294,11 +20156,14 @@ mod tests {
               return [viewport, escaped, await ratios(root)];
             })()"#, true, true,
         ).await.unwrap();
-        assert_eq!(result.value.unwrap(), serde_json::json!([
-            {"absolute":1, "fixed":1, "child":1},
-            {"absolute":0, "fixed":0, "child":0},
-            {"absolute":1, "fixed":1, "child":1},
-        ]));
+        assert_eq!(
+            result.value.unwrap(),
+            serde_json::json!([
+                {"absolute":1, "fixed":1, "child":1},
+                {"absolute":0, "fixed":0, "child":0},
+                {"absolute":1, "fixed":1, "child":1},
+            ])
+        );
     }
 
     #[cfg(feature = "render")]
@@ -18971,7 +20836,9 @@ mod tests {
         rt.set_dom(dom);
         rt.set_viewport(800.0, 600.0);
         rt.run_page_init();
-        let result = rt.evaluate(r#"
+        let result = rt
+            .evaluate(
+                r#"
             const scroller = document.getElementById('scroller');
             const target = document.getElementById('target');
             const results = [];
@@ -18985,17 +20852,27 @@ mod tests {
             target.scrollIntoView({block: 'nearest'});
             results.push([scroller.scrollTop, scrollY, target.getBoundingClientRect().top]);
             return results;
-        "#).unwrap();
-        assert_eq!(result, serde_json::json!([
-            [440, 0, 360], [520, 0, 280], [600, 200, 0],
-            [440, 0, 360], [440, 0, 360],
-        ]));
+        "#,
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!([
+                [440, 0, 360],
+                [520, 0, 280],
+                [600, 200, 0],
+                [440, 0, 360],
+                [440, 0, 360],
+            ])
+        );
     }
 
     #[test]
     fn removing_a_focused_subtree_clears_focus_without_firing_blur() {
         let mut rt = setup_runtime("<main id=parent></main>");
-        let result = rt.evaluate(r#"
+        let result = rt
+            .evaluate(
+                r#"
             const parent = document.getElementById('parent');
             const rows = [];
             for (const remove of [
@@ -19020,8 +20897,13 @@ mod tests {
                 rows.push([focused, document.activeElement === document.body, blurred]);
             }
             return rows;
-        "#).unwrap();
-        assert_eq!(result, serde_json::json!(vec![serde_json::json!([true,true,0]); 7]));
+        "#,
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!(vec![serde_json::json!([true, true, 0]); 7])
+        );
     }
 
     #[cfg(feature = "render")]
@@ -19397,19 +21279,19 @@ mod tests {
             .unwrap();
         assert_eq!(
             result,
-            serde_json::json!([
-                "http://example.com/test#/route",
-                "route",
-                "function",
-            ])
+            serde_json::json!(["http://example.com/test#/route", "route", "function",])
         );
         // A fragment-only navigate must not load a new document.
         assert_eq!(rt.take_pending_navigation(), None);
         rt.run_event_loop_bounded(100).await.unwrap();
         assert_eq!(
-            rt.evaluate("[__entryEvents, __hashEvents, history.length]").unwrap(),
-            serde_json::json!([["http://example.com/test -> http://example.com/test#/route"],
-                ["http://example.com/test#/route"], 2])
+            rt.evaluate("[__entryEvents, __hashEvents, history.length]")
+                .unwrap(),
+            serde_json::json!([
+                ["http://example.com/test -> http://example.com/test#/route"],
+                ["http://example.com/test#/route"],
+                2
+            ])
         );
     }
 
@@ -19431,7 +21313,11 @@ mod tests {
         assert_eq!(result, serde_json::json!("http://example.com/other"));
         assert_eq!(
             rt.take_pending_navigation(),
-            Some(("http://example.com/other".into(), "GET".into(), String::new()))
+            Some((
+                "http://example.com/other".into(),
+                "GET".into(),
+                String::new()
+            ))
         );
     }
 
@@ -19444,7 +21330,8 @@ mod tests {
                   new CSSStyleSheet() instanceof StyleSheet,\
                   typeof CSSGroupingRule.prototype.insertRule,\
                   typeof Object.getOwnPropertyDescriptor(StyleSheet.prototype, 'disabled')?.set]"
-            ).unwrap(),
+            )
+            .unwrap(),
             serde_json::json!(["function", "function", true, "function", "function"])
         );
     }
@@ -19452,7 +21339,9 @@ mod tests {
     #[test]
     fn stylesheet_rule_iteration_does_not_copy_the_sheet_per_rule() {
         let mut rt = setup_runtime("<html><head></head><body></body></html>");
-        let result = rt.evaluate(r#"
+        let result = rt
+            .evaluate(
+                r#"
             (() => {
                 const style = document.createElement('style');
                 style.textContent = Array.from({length: 512}, (_, i) =>
@@ -19479,9 +21368,13 @@ mod tests {
                 return {iterationReads, count: selectors.length, last: selectors.at(-1),
                     edited, replaced, appended, removed: rules.length === 1};
             })()
-        "#).unwrap();
-        assert!(result["iterationReads"].as_u64().unwrap() <= 1,
-            "unchanged CSSRuleList iteration copied its whole source repeatedly: {result}");
+        "#,
+            )
+            .unwrap();
+        assert!(
+            result["iterationReads"].as_u64().unwrap() <= 1,
+            "unchanged CSSRuleList iteration copied its whole source repeatedly: {result}"
+        );
         assert_eq!(result["count"], 512);
         assert_eq!(result["last"], ".r511");
         for key in ["edited", "replaced", "appended", "removed"] {
@@ -19523,9 +21416,18 @@ mod tests {
                 return {preserved, records, serialized, inserted, edited, deleted, reset};
             })()
         "#).unwrap();
-        assert_eq!(result["preserved"], true, "CSSOM writes changed DOM source: {result}");
-        assert_eq!(result["records"], 0, "CSSOM writes emitted DOM mutations: {result}");
-        assert!(result["serialized"].as_u64().unwrap() <= 4, "append serialized prior rules repeatedly: {result}");
+        assert_eq!(
+            result["preserved"], true,
+            "CSSOM writes changed DOM source: {result}"
+        );
+        assert_eq!(
+            result["records"], 0,
+            "CSSOM writes emitted DOM mutations: {result}"
+        );
+        assert!(
+            result["serialized"].as_u64().unwrap() <= 4,
+            "append serialized prior rules repeatedly: {result}"
+        );
         assert_eq!(result["inserted"], 73);
         assert_eq!(result["edited"], 91);
         assert_eq!(result["deleted"], 11);
@@ -19536,21 +21438,27 @@ mod tests {
     #[test]
     fn stylesheet_same_text_data_assignment_discards_cssom_override() {
         let mut rt = setup_runtime("<html><head><style id='s'>#box { width: 11px }</style></head><body><div id='box'></div></body></html>");
-        let result = rt.evaluate(r#"(() => {
+        let result = rt
+            .evaluate(
+                r#"(() => {
             const style = document.getElementById('s');
             const box = document.getElementById('box');
             style.sheet.insertRule('#box { width: 73px }', 1);
             const inserted = box.getBoundingClientRect().width;
             style.firstChild.data = style.firstChild.data;
             return [inserted, box.getBoundingClientRect().width, style.sheet.cssRules.length];
-        })()"#).unwrap();
+        })()"#,
+            )
+            .unwrap();
         assert_eq!(result, serde_json::json!([73, 11, 1]));
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn cache_storage_feature_detection_does_not_select_a_noop_backend() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        let result = rt.evaluate_for_cdp_with_timeout(r#"
+        let result = rt
+            .evaluate_for_cdp_with_timeout(
+                r#"
             (async () => {
                 const response = new Response('resource bytes');
                 if (!('caches' in globalThis)) return response.text();
@@ -19559,19 +21467,46 @@ mod tests {
                 const stored = await cache.match('https://example.com/resource');
                 return stored ? stored.text() : null;
             })()
-        "#, true, true, 1000).await.unwrap();
-        assert_eq!(result.value, Some(serde_json::json!("resource bytes")),
-            "an advertised cache must retain bytes, otherwise callers must be able to fall back");
+        "#,
+                true,
+                true,
+                1000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            result.value,
+            Some(serde_json::json!("resource bytes")),
+            "an advertised cache must retain bytes, otherwise callers must be able to fall back"
+        );
     }
 
     #[test]
     fn linked_stylesheet_reads_are_bounded_and_host_updates_invalidate() {
         let mut rt = setup_runtime("<html><head><link id='sheet' rel='stylesheet' href='/rules.css'></head><body></body></html>");
-        let owner = rt.state.borrow().dom.as_ref().unwrap().get_element_by_id("sheet").unwrap();
-        let css = (0..512).map(|i| format!(".r{i} {{ width: {i}px }}")).collect::<Vec<_>>().join("\n");
-        assert!(rt.state.borrow().dom.as_ref().unwrap().replace_external_stylesheet(owner, css, true));
+        let owner = rt
+            .state
+            .borrow()
+            .dom
+            .as_ref()
+            .unwrap()
+            .get_element_by_id("sheet")
+            .unwrap();
+        let css = (0..512)
+            .map(|i| format!(".r{i} {{ width: {i}px }}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rt
+            .state
+            .borrow()
+            .dom
+            .as_ref()
+            .unwrap()
+            .replace_external_stylesheet(owner, css, true));
         rt.execute_script("<linked-sheet>", "globalThis.__obscura_registerLinkedStylesheet(document.getElementById('sheet'), 'http://example.com/rules.css')").unwrap();
-        let result = rt.evaluate(r#"
+        let result = rt
+            .evaluate(
+                r#"
             (() => {
                 globalThis.linkedSheet = document.getElementById('sheet').sheet;
                 globalThis.linkedRules = linkedSheet.cssRules;
@@ -19586,17 +21521,48 @@ mod tests {
                     return { copies, count: selectors.length, last: selectors.at(-1) };
                 } finally { JSON.parse = parse; }
             })()
-        "#).unwrap();
+        "#,
+            )
+            .unwrap();
         assert_eq!(result["count"], 512);
         assert_eq!(result["last"], ".r511");
-        assert!(result["copies"].as_u64().unwrap() <= 1, "linked sheet copied per rule: {result}");
+        assert!(
+            result["copies"].as_u64().unwrap() <= 1,
+            "linked sheet copied per rule: {result}"
+        );
         // Host loading bypasses JS DOM mutation hooks, including @import taint.
-        assert!(rt.state.borrow().dom.as_ref().unwrap().append_external_stylesheet(owner, ".host { height: 9px }".into(), true));
-        assert_eq!(rt.evaluate("[linkedRules.length, linkedRules[512].selectorText]").unwrap(), serde_json::json!([513, ".host"]));
-        assert!(rt.state.borrow().dom.as_ref().unwrap().append_external_stylesheet(owner, ".secret { color: red }".into(), false));
+        assert!(rt
+            .state
+            .borrow()
+            .dom
+            .as_ref()
+            .unwrap()
+            .append_external_stylesheet(owner, ".host { height: 9px }".into(), true));
+        assert_eq!(
+            rt.evaluate("[linkedRules.length, linkedRules[512].selectorText]")
+                .unwrap(),
+            serde_json::json!([513, ".host"])
+        );
+        assert!(rt
+            .state
+            .borrow()
+            .dom
+            .as_ref()
+            .unwrap()
+            .append_external_stylesheet(owner, ".secret { color: red }".into(), false));
         assert_eq!(rt.evaluate("(() => { try { linkedSheet.cssRules; return 'leaked'; } catch(e) { return e.name; } })()").unwrap(), serde_json::json!("SecurityError"));
-        assert!(rt.state.borrow().dom.as_ref().unwrap().replace_external_stylesheet(owner, ".replacement { width: 3px }".into(), true));
-        assert_eq!(rt.evaluate("[linkedRules.length, linkedRules[0].selectorText]").unwrap(), serde_json::json!([1, ".replacement"]));
+        assert!(rt
+            .state
+            .borrow()
+            .dom
+            .as_ref()
+            .unwrap()
+            .replace_external_stylesheet(owner, ".replacement { width: 3px }".into(), true));
+        assert_eq!(
+            rt.evaluate("[linkedRules.length, linkedRules[0].selectorText]")
+                .unwrap(),
+            serde_json::json!([1, ".replacement"])
+        );
     }
 
     #[test]
@@ -20036,7 +22002,9 @@ mod tests {
     #[test]
     fn canvas_2d_rect_is_a_path_and_rectangular_clips_restore() {
         let mut rt = setup_runtime("<canvas width='8' height='8'></canvas>");
-        let result = rt.evaluate(r#"(() => {
+        let result = rt
+            .evaluate(
+                r#"(() => {
             const canvas = document.querySelector('canvas');
             const ctx = canvas.getContext('2d');
             const pixel = (x, y) => [...ctx.getImageData(x, y, 1, 1).data];
@@ -20069,20 +22037,35 @@ mod tests {
             ctx.lineWidth = 2;
             ctx.stroke();
             return [before, clipped, filled, pixel(2, 4), pixel(4, 4)];
-        })()"#).unwrap();
-        assert_eq!(result, serde_json::json!([
-            [0, 0, 0, 0],
-            [[255, 0, 0, 255], [255, 0, 0, 255], [0, 0, 0, 0], [255, 0, 0, 255],
-                [0, 0, 255, 255], [0, 0, 0, 0], [255, 255, 255, 255]],
-            [[0, 128, 0, 255], [0, 0, 0, 0]],
-            [0, 0, 255, 255], [0, 128, 0, 255]
-        ]));
+        })()"#,
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!([
+                [0, 0, 0, 0],
+                [
+                    [255, 0, 0, 255],
+                    [255, 0, 0, 255],
+                    [0, 0, 0, 0],
+                    [255, 0, 0, 255],
+                    [0, 0, 255, 255],
+                    [0, 0, 0, 0],
+                    [255, 255, 255, 255]
+                ],
+                [[0, 128, 0, 255], [0, 0, 0, 0]],
+                [0, 0, 255, 255],
+                [0, 128, 0, 255]
+            ])
+        );
     }
 
     #[test]
     fn canvas_2d_clip_preserves_subpaths_and_does_not_clip_image_data() {
         let mut rt = setup_runtime("<canvas width='12' height='8'></canvas>");
-        let result = rt.evaluate(r#"(() => {
+        let result = rt
+            .evaluate(
+                r#"(() => {
             const ctx = document.querySelector('canvas').getContext('2d');
             const alpha = (x, y) => ctx.getImageData(x, y, 1, 1).data[3];
             ctx.save();
@@ -20116,8 +22099,13 @@ mod tests {
             ctx.rect(6, 2, -4, 4);
             ctx.fill();
             return [clipped, unclippedWrite, empty, alpha(3, 3), alpha(7, 3)];
-        })()"#).unwrap();
-        assert_eq!(result, serde_json::json!([[255, 0, 255, 0, 255, 0], [255, 0, 0, 255], 0, 0, 255]));
+        })()"#,
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!([[255, 0, 255, 0, 255, 0], [255, 0, 0, 255], 0, 0, 255])
+        );
     }
 
     #[cfg(feature = "render")]
@@ -20342,11 +22330,14 @@ mod tests {
                     && typeof document.createElement('div').constructor.supports === 'undefined',
             };
         })()"#).unwrap();
-        assert_eq!(result, serde_json::json!({
-            "values": [true,true,true,false,false,false,false,false,false,false,false,true],
-            "missing": true, "symbol": true, "construction": true,
-            "length": 1, "name": "supports", "script": true, "other": true,
-        }));
+        assert_eq!(
+            result,
+            serde_json::json!({
+                "values": [true,true,true,false,false,false,false,false,false,false,false,true],
+                "missing": true, "symbol": true, "construction": true,
+                "length": 1, "name": "supports", "script": true, "other": true,
+            })
+        );
     }
 
     #[test]
@@ -20688,15 +22679,16 @@ mod tests {
             .unwrap();
         let value: serde_json::Value = serde_json::from_str(result.as_str().unwrap()).unwrap();
         assert_eq!(value["labels"], serde_json::json!(["Greek", "English"]));
-        assert_eq!(value["optionLabels"], serde_json::json!(["Ελληνικά", "English"]));
+        assert_eq!(
+            value["optionLabels"],
+            serde_json::json!(["Ελληνικά", "English"])
+        );
         assert_eq!(value["selectedIndex"], 1);
         assert_eq!(value["value"], "en");
-        assert!(
-            value["html"]
+        assert!(value["html"]
             .as_str()
             .unwrap()
-                .contains(r#"<option value="en" selected="">English</option>"#)
-        );
+            .contains(r#"<option value="en" selected="">English</option>"#));
     }
 
     /// Regression for #105: `element.querySelector` and `querySelectorAll`
@@ -20990,7 +22982,7 @@ mod tests {
             "require-anonymous-cors",
             r#"image.crossOrigin = "anonymous";"#,
         )
-            .unwrap();
+        .unwrap();
         rt.run_event_loop_bounded(100).await.unwrap();
         assert_eq!(
             rt.evaluate("[image.complete, image.naturalWidth, __profileEvents]")
@@ -21265,7 +23257,8 @@ mod tests {
         );
         rt.run_event_loop_bounded(100).await.unwrap();
         assert_eq!(
-            rt.evaluate("[document.body.dataset.loaded, document.body.dataset.fallback]").unwrap(),
+            rt.evaluate("[document.body.dataset.loaded, document.body.dataset.fallback]")
+                .unwrap(),
             serde_json::json!(["yes", "true"]),
             "HTML content handlers must observe completion before script reads the image",
         );
@@ -21275,10 +23268,14 @@ mod tests {
         );
         let mut requests = requests.lock().unwrap().clone();
         requests.sort();
-        assert_eq!(requests, vec![
-            "http://example.com/page/missing.png",
-            "http://example.com/page/ready.png",
-        ], "unobserved images stay lazy and the fallback reuses retained bytes");
+        assert_eq!(
+            requests,
+            vec![
+                "http://example.com/page/missing.png",
+                "http://example.com/page/ready.png",
+            ],
+            "unobserved images stay lazy and the fallback reuses retained bytes"
+        );
     }
 
     #[cfg(feature = "render")]
@@ -21299,7 +23296,8 @@ mod tests {
         "#).unwrap();
         rt.run_event_loop_bounded(100).await.unwrap();
         assert_eq!(
-            rt.evaluate("[document.body.dataset.cached,document.body.dataset.failed]").unwrap(),
+            rt.evaluate("[document.body.dataset.cached,document.body.dataset.failed]")
+                .unwrap(),
             serde_json::json!(["loaded", "yes"]),
         );
         assert_eq!(
@@ -21316,8 +23314,12 @@ mod tests {
             move |_url: &str| None,
         );
         rt.run_event_loop_bounded(100).await.unwrap();
-        assert_eq!(rt.evaluate("Number(document.body.dataset.errors)").unwrap().as_f64(),
-            Some(1.0));
+        assert_eq!(
+            rt.evaluate("Number(document.body.dataset.errors)")
+                .unwrap()
+                .as_f64(),
+            Some(1.0)
+        );
         rt.execute_script("late-image-observers", r#"
             const failed = document.querySelector('img');
             failed.onerror = () => { document.body.dataset.errors = Number(document.body.dataset.errors)+1; };
@@ -21388,55 +23390,84 @@ mod tests {
                     .then(|| png.clone())
             },
         );
-        rt.state.borrow_mut().render_resources.set_document_scoped(true);
+        rt.state
+            .borrow_mut()
+            .render_resources
+            .set_document_scoped(true);
         rt.set_viewport(80.0, 60.0);
-        rt.execute_script("observe-image-retry", r#"
+        rt.execute_script(
+            "observe-image-retry",
+            r#"
             globalThis.__retryEvents = [];
             const retry = document.getElementById('retry');
             retry.onload = () => __retryEvents.push('load');
             retry.onerror = () => __retryEvents.push('error');
             void retry.complete;
-        "#).unwrap();
+        "#,
+        )
+        .unwrap();
         rt.run_event_loop_bounded(100).await.unwrap();
         assert_eq!(
-            rt.evaluate("[retry.complete, retry.naturalWidth, __retryEvents]").unwrap(),
+            rt.evaluate("[retry.complete, retry.naturalWidth, __retryEvents]")
+                .unwrap(),
             serde_json::json!([true, 0, ["error"]]),
         );
-        rt.evaluate(r#"(() => {
+        rt.evaluate(
+            r#"(() => {
             for (let index = 0; index < 20; index++) {
                 void retry.complete;
                 void retry.naturalWidth;
                 void retry.getBoundingClientRect().width;
             }
-        })()"#).unwrap();
-        rt.run_event_loop_bounded(100).await.unwrap();
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1,
-            "reading the failed image must not retry it");
-
-        tokio::time::sleep(std::time::Duration::from_millis(2_100)).await;
-        rt.evaluate("[retry.complete, retry.naturalWidth, retry.getBoundingClientRect().width]").unwrap();
-        rt.run_event_loop_bounded(100).await.unwrap();
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1,
-            "unchanged HTML image queries must not retry after the generic cache window");
-        rt.screenshot_prepared((80.0, 60.0), Some("http://example.com/page/index.html"))
-            .expect("paint the failed image");
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1,
-            "painting the unchanged failed image must not retry its loader");
-        assert!(!rt.state.borrow().render_resources.has_sync_misses(),
-            "painting an unchanged failed HTML image must not request it again");
-
-        rt.execute_script("retry-image-source", "retry.src = retry.src;").unwrap();
+        })()"#,
+        )
+        .unwrap();
         rt.run_event_loop_bounded(100).await.unwrap();
         assert_eq!(
-            rt.evaluate("[retry.complete, retry.naturalWidth, retry.naturalHeight, __retryEvents]").unwrap(),
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "reading the failed image must not retry it"
+        );
+
+        tokio::time::sleep(std::time::Duration::from_millis(2_100)).await;
+        rt.evaluate("[retry.complete, retry.naturalWidth, retry.getBoundingClientRect().width]")
+            .unwrap();
+        rt.run_event_loop_bounded(100).await.unwrap();
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "unchanged HTML image queries must not retry after the generic cache window"
+        );
+        rt.screenshot_prepared((80.0, 60.0), Some("http://example.com/page/index.html"))
+            .expect("paint the failed image");
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "painting the unchanged failed image must not retry its loader"
+        );
+        assert!(
+            !rt.state.borrow().render_resources.has_sync_misses(),
+            "painting an unchanged failed HTML image must not request it again"
+        );
+
+        rt.execute_script("retry-image-source", "retry.src = retry.src;")
+            .unwrap();
+        rt.run_event_loop_bounded(100).await.unwrap();
+        assert_eq!(
+            rt.evaluate("[retry.complete, retry.naturalWidth, retry.naturalHeight, __retryEvents]")
+                .unwrap(),
             serde_json::json!([true, 2, 3, ["error", "load"]]),
         );
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
 
-        rt.execute_script("reuse-loaded-image", "retry.src = retry.src;").unwrap();
+        rt.execute_script("reuse-loaded-image", "retry.src = retry.src;")
+            .unwrap();
         rt.run_event_loop_bounded(100).await.unwrap();
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2,
-            "a loaded image must still reuse its bytes");
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "a loaded image must still reuse its bytes"
+        );
     }
 
     #[cfg(feature = "render")]
@@ -21447,29 +23478,51 @@ mod tests {
         let png = two_by_three_png();
         let mut rt = parser_image_runtime(
             r#"<div id="host"><img id="old" src="transient.png"></div>"#,
-            move |_: &str| (loader_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) != 0)
-                .then(|| png.clone()),
+            move |_: &str| {
+                (loader_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) != 0)
+                    .then(|| png.clone())
+            },
         );
-        rt.state.borrow_mut().render_resources.set_document_scoped(true);
-        rt.execute_script("fail-first-image", "globalThis.old = document.getElementById('old'); void old.complete;").unwrap();
+        rt.state
+            .borrow_mut()
+            .render_resources
+            .set_document_scoped(true);
+        rt.execute_script(
+            "fail-first-image",
+            "globalThis.old = document.getElementById('old'); void old.complete;",
+        )
+        .unwrap();
         rt.run_event_loop_bounded(100).await.unwrap();
-        assert_eq!(rt.evaluate("[old.complete, old.naturalWidth]").unwrap(), serde_json::json!([true, 0]));
-        rt.execute_script("insert-new-image", r#"
+        assert_eq!(
+            rt.evaluate("[old.complete, old.naturalWidth]").unwrap(),
+            serde_json::json!([true, 0])
+        );
+        rt.execute_script(
+            "insert-new-image",
+            r#"
             document.getElementById('host').innerHTML = '<img id="fresh" src="transient.png">';
             globalThis.fresh = document.getElementById('fresh');
             void fresh.complete;
-        "#).unwrap();
+        "#,
+        )
+        .unwrap();
         rt.run_event_loop_bounded(100).await.unwrap();
-        assert_eq!(rt.evaluate("[fresh.complete, fresh.naturalWidth, old.complete, old.naturalWidth]").unwrap(),
-            serde_json::json!([true, 2, true, 0]));
+        assert_eq!(
+            rt.evaluate("[fresh.complete, fresh.naturalWidth, old.complete, old.naturalWidth]")
+                .unwrap(),
+            serde_json::json!([true, 2, true, 0])
+        );
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
         rt.execute_script("replace-parser-image", r#"
             document.getElementById('host').innerHTML = '<img id="replacement" src="transient.png">';
             globalThis.replacement = document.getElementById('replacement'); void replacement.complete;
         "#).unwrap();
         rt.run_event_loop_bounded(100).await.unwrap();
-        assert_eq!(rt.evaluate("[replacement.complete, replacement.naturalWidth, old.naturalWidth]").unwrap(),
-            serde_json::json!([true, 2, 0]));
+        assert_eq!(
+            rt.evaluate("[replacement.complete, replacement.naturalWidth, old.naturalWidth]")
+                .unwrap(),
+            serde_json::json!([true, 2, 0])
+        );
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
@@ -21545,7 +23598,7 @@ mod tests {
         rt.run_event_loop_bounded(100).await.unwrap();
         assert_eq!(
             rt.evaluate("[late.complete, late.naturalWidth, late.naturalHeight, __lateEvents]")
-            .unwrap(),
+                .unwrap(),
             serde_json::json!([true, 2, 3, ["load"]])
         );
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -21566,7 +23619,7 @@ mod tests {
             assert!(state.prepared_render.is_some());
         }
         rt.execute_script("reload-retained-image", r#"late.src = "late.png";"#)
-        .unwrap();
+            .unwrap();
         rt.run_event_loop_bounded(100).await.unwrap();
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(rt.state.borrow().prepared_render.is_some());
@@ -21648,7 +23701,7 @@ mod tests {
         rt.run_event_loop_bounded(100).await.unwrap();
         assert_eq!(
             rt.evaluate("[__stableGetterResizeRecords, __obscura_nextPendingTimeoutDelay()]")
-            .unwrap(),
+                .unwrap(),
             serde_json::json!([1, -1])
         );
 
@@ -21668,7 +23721,7 @@ mod tests {
         // must not enqueue a rendering checkpoint (and its geometry walk).
         assert_eq!(
             rt.evaluate("[__stableGetterResizeRecords, __obscura_nextPendingTimeoutDelay()]")
-            .unwrap(),
+                .unwrap(),
             serde_json::json!([1, -1])
         );
     }
@@ -22003,7 +24056,9 @@ mod tests {
     #[test]
     fn window_origin_is_replaceable_without_changing_the_document_origin() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        assert_eq!(rt.evaluate(r#"(() => {
+        assert_eq!(
+            rt.evaluate(
+                r#"(() => {
             const descriptor = Object.getOwnPropertyDescriptor(window, 'origin');
             const initial = origin;
             const value = { replaced: true };
@@ -22020,21 +24075,40 @@ mod tests {
                 descriptor.get.length, descriptor.set.length,
                 origin === value, replaced.writable, replaced.configurable,
                 replaced.enumerable, descriptor.get.call(window), location.origin, errors];
-        })()"#).unwrap(), serde_json::json!([
-            "http://example.com", true, true, "get origin", "set origin", 0, 1,
-            true, true, true, true, "http://example.com", "http://example.com",
-            ["TypeError", "TypeError"]
-        ]));
+        })()"#
+            )
+            .unwrap(),
+            serde_json::json!([
+                "http://example.com",
+                true,
+                true,
+                "get origin",
+                "set origin",
+                0,
+                1,
+                true,
+                true,
+                true,
+                true,
+                "http://example.com",
+                "http://example.com",
+                ["TypeError", "TypeError"]
+            ])
+        );
         // The navigation was requested even though location (like Chrome's)
         // still describes the current document.
-        assert_eq!(rt.take_pending_navigation().map(|(url, ..)| url).as_deref(),
-            Some("https://destination.example/next"));
+        assert_eq!(
+            rt.take_pending_navigation().map(|(url, ..)| url).as_deref(),
+            Some("https://destination.example/next")
+        );
     }
 
     #[test]
     fn window_origin_uses_the_receiver_realm_and_inherits_blank_frame_origins() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        assert_eq!(rt.evaluate(r#"(() => {
+        assert_eq!(
+            rt.evaluate(
+                r#"(() => {
             const frame = document.createElement('iframe');
             document.body.append(frame);
             const child = frame.contentWindow;
@@ -22048,16 +24122,31 @@ mod tests {
             const deleted = delete child.origin;
             return [initial, replaced, parentUnchanged, deleted,
                 descriptor.get.call(child), Object.hasOwn(child, 'origin')];
-        })()"#).unwrap(), serde_json::json!([
-            ["http://example.com", "http://example.com", "null", "http://example.com"],
-            true, true, true, "http://example.com", false
-        ]));
+        })()"#
+            )
+            .unwrap(),
+            serde_json::json!([
+                [
+                    "http://example.com",
+                    "http://example.com",
+                    "null",
+                    "http://example.com"
+                ],
+                true,
+                true,
+                true,
+                "http://example.com",
+                false
+            ])
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn pbkdf2_derivation_does_not_block_page_timers() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        let result = rt.call_function_on_for_cdp(r#"async () => {
+        let result = rt
+            .call_function_on_for_cdp(
+                r#"async () => {
             const key = await crypto.subtle.importKey(
                 'raw', new TextEncoder().encode('password'), 'PBKDF2', false, ['deriveBits']);
             const derivation = crypto.subtle.deriveBits({
@@ -22069,14 +24158,23 @@ mod tests {
                 new Promise(resolve => setTimeout(() => resolve('timer'), 0)),
             ]);
             return [first, (await derivation).byteLength];
-        }"#, None, &[], true, true).await.unwrap();
+        }"#,
+                None,
+                &[],
+                true,
+                true,
+            )
+            .await
+            .unwrap();
         assert_eq!(result.value, Some(serde_json::json!(["timer", 32])));
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn pbkdf2_async_derivation_snapshots_buffers_and_reports_operation_errors() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        let result = rt.call_function_on_for_cdp(r#"async () => {
+        let result = rt
+            .call_function_on_for_cdp(
+                r#"async () => {
             const key = await crypto.subtle.importKey(
                 'raw', new TextEncoder().encode('password'), 'PBKDF2', false, ['deriveBits']);
             const salt = new TextEncoder().encode('salt');
@@ -22098,11 +24196,25 @@ mod tests {
                 }
             }
             return [hex, errors];
-        }"#, None, &[], true, true).await.unwrap();
-        assert_eq!(result.value, Some(serde_json::json!([
-            "4b007901b765489abead49d926f721d065a429c1",
-            [[true, "OperationError"], [true, "OperationError"], [true, "OperationError"]]
-        ])));
+        }"#,
+                None,
+                &[],
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            result.value,
+            Some(serde_json::json!([
+                "4b007901b765489abead49d926f721d065a429c1",
+                [
+                    [true, "OperationError"],
+                    [true, "OperationError"],
+                    [true, "OperationError"]
+                ]
+            ]))
+        );
     }
 
     #[test]
@@ -22149,7 +24261,10 @@ mod tests {
         "#,
             )
             .unwrap();
-        assert_eq!(result, serde_json::json!([true, true, false, false, false, 0]));
+        assert_eq!(
+            result,
+            serde_json::json!([true, true, false, false, false, 0])
+        );
         rt.run_event_loop_bounded(100).await.unwrap();
         assert_eq!(
             rt.evaluate("summaryToggles").unwrap(),
@@ -22214,11 +24329,7 @@ mod tests {
         rt.run_event_loop_bounded(100).await.unwrap();
         assert_eq!(
             rt.evaluate("toggleStates").unwrap(),
-            serde_json::json!([
-                ["closed", "open"],
-                ["open", "closed"],
-                ["closed", "closed"]
-            ])
+            serde_json::json!([["closed", "open"], ["open", "closed"], ["closed", "closed"]])
         );
     }
 
@@ -22559,17 +24670,33 @@ mod tests {
         // Each call requests a navigation to the coerced URL; location itself
         // stays on the current document until one commits, as in Chrome.
         for (call, path) in [
-            ("location.href = new URL('/from-href', location.href)", "/from-href"),
-            ("location.assign(new URL('/from-assign', location.href))", "/from-assign"),
-            ("location.replace(new URL('/from-replace', location.href))", "/from-replace"),
+            (
+                "location.href = new URL('/from-href', location.href)",
+                "/from-href",
+            ),
+            (
+                "location.assign(new URL('/from-assign', location.href))",
+                "/from-assign",
+            ),
+            (
+                "location.replace(new URL('/from-replace', location.href))",
+                "/from-replace",
+            ),
         ] {
             rt.evaluate(&format!("(() => {{ {call}; }})()")).unwrap();
             assert_eq!(
                 rt.take_pending_navigation(),
-                Some((format!("http://example.com{path}"), "GET".to_string(), "".to_string())),
+                Some((
+                    format!("http://example.com{path}"),
+                    "GET".to_string(),
+                    "".to_string()
+                )),
                 "{call}"
             );
-            assert_eq!(rt.evaluate("location.href").unwrap(), serde_json::json!("http://example.com/test"));
+            assert_eq!(
+                rt.evaluate("location.href").unwrap(),
+                serde_json::json!("http://example.com/test")
+            );
         }
     }
 
@@ -22606,9 +24733,13 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn cdp_evaluation_does_not_call_the_pages_eval() {
         let mut rt = ObscuraJsRuntime::new();
-        rt.evaluate_script("globalThis.eval = () => { throw new Error('page eval called'); };").unwrap();
+        rt.evaluate_script("globalThis.eval = () => { throw new Error('page eval called'); };")
+            .unwrap();
         for await_promise in [false, true] {
-            let result = rt.evaluate_for_cdp("6 * 7", true, await_promise).await.unwrap();
+            let result = rt
+                .evaluate_for_cdp("6 * 7", true, await_promise)
+                .await
+                .unwrap();
             assert!(!result.thrown);
             assert_eq!(result.value, Some(serde_json::json!(42.0)));
         }
@@ -22619,9 +24750,15 @@ mod tests {
         let mut rt = ObscuraJsRuntime::new();
         for (name, await_promise) in [("syncLexical", false), ("asyncLexical", true)] {
             let declaration = format!("let {name} = 40; {name}");
-            let first = rt.evaluate_for_cdp(&declaration, true, await_promise).await.unwrap();
+            let first = rt
+                .evaluate_for_cdp(&declaration, true, await_promise)
+                .await
+                .unwrap();
             assert_eq!(first.value, Some(serde_json::json!(40.0)));
-            let second = rt.evaluate_for_cdp(&format!("{name} += 2; {name}"), true, await_promise).await.unwrap();
+            let second = rt
+                .evaluate_for_cdp(&format!("{name} += 2; {name}"), true, await_promise)
+                .await
+                .unwrap();
             assert!(!second.thrown);
             assert_eq!(second.value, Some(serde_json::json!(42.0)));
         }
@@ -22631,7 +24768,10 @@ mod tests {
     async fn cdp_by_value_results_do_not_retain_unreleasable_objects() {
         let mut rt = ObscuraJsRuntime::new();
         // A real remote handle must survive by-value calls until released.
-        let handle = rt.evaluate_for_cdp("({kept: 42})", false, true).await.unwrap();
+        let handle = rt
+            .evaluate_for_cdp("({kept: 42})", false, true)
+            .await
+            .unwrap();
         let oid = handle.object_id.unwrap();
         for await_promise in [false, true] {
             for call_function in [false, true] {
@@ -22639,15 +24779,23 @@ mod tests {
                     let result = if call_function {
                         rt.call_function_on_for_cdp(
                             "function() { return {payload: Array(1024).fill(7)}; }",
-                            None, &[], true, await_promise,
-                        ).await.unwrap()
+                            None,
+                            &[],
+                            true,
+                            await_promise,
+                        )
+                        .await
+                        .unwrap()
                     } else {
-                        rt.evaluate_for_cdp(
-                            "({payload: Array(1024).fill(7)})", true, await_promise,
-                        ).await.unwrap()
+                        rt.evaluate_for_cdp("({payload: Array(1024).fill(7)})", true, await_promise)
+                            .await
+                            .unwrap()
                     };
                     assert!(result.object_id.is_none());
-                    assert_eq!(result.value.unwrap()["payload"].as_array().unwrap().len(), 1024);
+                    assert_eq!(
+                        result.value.unwrap()["payload"].as_array().unwrap().len(),
+                        1024
+                    );
                 }
                 assert_eq!(
                     rt.evaluate("Object.keys(globalThis.__obscura_objects).length").unwrap(),
@@ -22657,18 +24805,29 @@ mod tests {
                 assert_eq!(rt.object_store.len(), 1, "unreleasable Rust handles");
             }
         }
-        let kept = rt.call_function_on_for_cdp(
-            "function() { return this.kept; }", Some(&oid), &[], true, false,
-        ).await.unwrap();
+        let kept = rt
+            .call_function_on_for_cdp(
+                "function() { return this.kept; }",
+                Some(&oid),
+                &[],
+                true,
+                false,
+            )
+            .await
+            .unwrap();
         assert_eq!(kept.value, Some(serde_json::json!(42.0)));
         rt.release_object(&oid);
         assert_eq!(
-            rt.evaluate("Object.keys(globalThis.__obscura_objects).length").unwrap(),
+            rt.evaluate("Object.keys(globalThis.__obscura_objects).length")
+                .unwrap(),
             serde_json::json!(0.0),
         );
         assert!(rt.object_store.is_empty());
         assert_eq!(
-            rt.evaluate("Object.keys(globalThis).filter(key => key.startsWith('__obscura_done_')).length").unwrap(),
+            rt.evaluate(
+                "Object.keys(globalThis).filter(key => key.startsWith('__obscura_done_')).length"
+            )
+            .unwrap(),
             serde_json::json!(0.0),
             "completed calls must not retain per-call completion globals",
         );
@@ -22694,17 +24853,20 @@ mod tests {
                 getter:[String(singleRead.status),String(statusReads)]
             };
         "#).unwrap();
-        assert_eq!(result, serde_json::json!({
-            "ordinary":["default","",false,"200"],
-            "invalidStatus":["RangeError","RangeError","RangeError","RangeError","RangeError"],
-            "conversion":["200","200","201"],
-            "invalidStatusText":["TypeError","TypeError","TypeError","TypeError"],
-            "validStatusText":["\tOK","\u{0080}"],
-            "nullBodyStatus":["TypeError","TypeError","TypeError"],
-            "nullBodyAllowed":[null,null,null],
-            "nullInit":"200",
-            "getter":["201","1"]
-        }));
+        assert_eq!(
+            result,
+            serde_json::json!({
+                "ordinary":["default","",false,"200"],
+                "invalidStatus":["RangeError","RangeError","RangeError","RangeError","RangeError"],
+                "conversion":["200","200","201"],
+                "invalidStatusText":["TypeError","TypeError","TypeError","TypeError"],
+                "validStatusText":["\tOK","\u{0080}"],
+                "nullBodyStatus":["TypeError","TypeError","TypeError"],
+                "nullBodyAllowed":[null,null,null],
+                "nullInit":"200",
+                "getter":["201","1"]
+            })
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -22728,14 +24890,17 @@ mod tests {
                 jsonNullBodyStatus:[204,205,304].map(status=>error(()=>Response.json('body',{status})))
             };
         "#).unwrap();
-        assert_eq!(result, serde_json::json!({
-            "error":["error","0",null], "clone":["error","0",null],
-            "redirect":["default","302","https://example.com/b"],
-            "invalidRedirectStatus":["RangeError","RangeError","RangeError","RangeError","RangeError"],
-            "invalidRedirectUrl":"TypeError", "json":["default","application/json","preserved"],
-            "jsonUndefined":"TypeError", "jsonSymbol":"TypeError",
-            "jsonNullBodyStatus":["TypeError","TypeError","TypeError"]
-        }));
+        assert_eq!(
+            result,
+            serde_json::json!({
+                "error":["error","0",null], "clone":["error","0",null],
+                "redirect":["default","302","https://example.com/b"],
+                "invalidRedirectStatus":["RangeError","RangeError","RangeError","RangeError","RangeError"],
+                "invalidRedirectUrl":"TypeError", "json":["default","application/json","preserved"],
+                "jsonUndefined":"TypeError", "jsonSymbol":"TypeError",
+                "jsonNullBodyStatus":["TypeError","TypeError","TypeError"]
+            })
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -22851,7 +25016,11 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(result.value.unwrap(), serde_json::json!(expected), "{unser}");
+            assert_eq!(
+                result.value.unwrap(),
+                serde_json::json!(expected),
+                "{unser}"
+            );
         }
     }
 
@@ -22861,8 +25030,13 @@ mod tests {
         // A key the CDP client controls only reaches release_object when the
         // store holds it; simulate a store entry whose id carries source text.
         let hostile = "x'];globalThis.__pwned=1;//";
-        rt.object_store
-            .insert(hostile.to_string(), CdpObjectRecord { retrieval: "undefined".to_string(), frame: None });
+        rt.object_store.insert(
+            hostile.to_string(),
+            CdpObjectRecord {
+                retrieval: "undefined".to_string(),
+                frame: None,
+            },
+        );
         rt.release_object(hostile);
         assert_eq!(
             rt.evaluate("globalThis.__pwned").unwrap(),
@@ -22893,7 +25067,10 @@ mod tests {
                  globalThis.__obscura_registerLinkedStylesheet(l, 'http://x/' + l.getAttribute('href'));",
         )
         .unwrap();
-        assert_eq!(rt.with_dom(|dom| dom.external_stylesheets().len()).unwrap(), 2);
+        assert_eq!(
+            rt.with_dom(|dom| dom.external_stylesheets().len()).unwrap(),
+            2
+        );
 
         // innerHTML replacement of an ancestor.
         rt.evaluate("document.getElementById('outer').innerHTML = '<p>gone</p>'")
@@ -22917,23 +25094,45 @@ mod tests {
     async fn cdp_calls_do_not_use_a_page_overridden_function_call() {
         for await_promise in [false, true] {
             let mut rt = setup_runtime("<body></body>");
-            let receiver = rt.evaluate_for_cdp("({base:40})", false, false).await.unwrap();
-            rt.execute_script("<override-call>",
-                "Function.prototype.call=function(){throw new Error('page call override');};").unwrap();
+            let receiver = rt
+                .evaluate_for_cdp("({base:40})", false, false)
+                .await
+                .unwrap();
+            rt.execute_script(
+                "<override-call>",
+                "Function.prototype.call=function(){throw new Error('page call override');};",
+            )
+            .unwrap();
             for declaration in [
                 "function(value){return this.base+value;}",
                 "function(value){return this.base+value;}\n//# sourceURL=cdp-function.js",
             ] {
-                let result = rt.call_function_on_for_cdp(
-                    declaration, receiver.object_id.as_deref(),
-                    &[serde_json::json!({"value":2})], true, await_promise,
-                ).await.unwrap();
+                let result = rt
+                    .call_function_on_for_cdp(
+                        declaration,
+                        receiver.object_id.as_deref(),
+                        &[serde_json::json!({"value":2})],
+                        true,
+                        await_promise,
+                    )
+                    .await
+                    .unwrap();
                 assert!(!result.thrown);
-                assert_eq!(result.value.as_ref().and_then(serde_json::Value::as_f64), Some(42.0));
+                assert_eq!(
+                    result.value.as_ref().and_then(serde_json::Value::as_f64),
+                    Some(42.0)
+                );
             }
-            let thrown = rt.call_function_on_for_cdp(
-                "function(){throw new Error('native call error');}", None, &[], true, await_promise,
-            ).await.unwrap();
+            let thrown = rt
+                .call_function_on_for_cdp(
+                    "function(){throw new Error('native call error');}",
+                    None,
+                    &[],
+                    true,
+                    await_promise,
+                )
+                .await
+                .unwrap();
             assert!(thrown.thrown);
             assert_eq!(thrown.subtype.as_deref(), Some("error"));
             assert!(thrown.description.contains("native call error"));
@@ -22944,8 +25143,11 @@ mod tests {
     async fn cdp_call_json_arguments_preserve_proto_data_properties() {
         for await_promise in [false, true] {
             let mut rt = setup_runtime("<body></body>");
-            rt.execute_script("<override-json>",
-                "JSON.parse=function(){throw new Error('page JSON override');};").unwrap();
+            rt.execute_script(
+                "<override-json>",
+                "JSON.parse=function(){throw new Error('page JSON override');};",
+            )
+            .unwrap();
             let argument = serde_json::from_str(r#"{"value":{"__proto__":{"sentinel":42},"marker":7,"nested":[{"__proto__":null}]}}"#).unwrap();
             let result = rt.call_function_on_for_cdp(r#"function(value){
                 const child=value.nested[0];
@@ -22954,7 +25156,10 @@ mod tests {
                     Object.getPrototypeOf(child)===Object.prototype, child.__proto__===null];
             }"#, None, &[argument], true, await_promise).await.unwrap();
             assert!(!result.thrown);
-            assert_eq!(result.value, Some(serde_json::json!([true,true,42,7,true,true,true])));
+            assert_eq!(
+                result.value,
+                Some(serde_json::json!([true, true, 42, 7, true, true, true]))
+            );
         }
     }
 
@@ -23075,7 +25280,10 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn pending_promise_wait_yields_to_other_tasks() {
-        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
 
         let mut rt = setup_runtime("<html><body></body></html>");
         let turns = Arc::new(AtomicUsize::new(0));
@@ -23089,16 +25297,19 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(!rt.resolve_promises_until(|_| false, 80).await);
         heartbeat.abort();
-        assert!(turns.load(Ordering::Relaxed) > 1,
-            "an idle promise wait must yield instead of spinning until its deadline");
+        assert!(
+            turns.load(Ordering::Relaxed) > 1,
+            "an idle promise wait must yield instead of spinning until its deadline"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn awaited_fetch_progresses_while_posted_tasks_remain_ready() {
         let (mut rt, accepted) = delayed_fetch_runtime(std::time::Duration::from_millis(20));
         let started = std::time::Instant::now();
-        let result = rt.evaluate_for_cdp(
-            r#"(async () => {
+        let result = rt
+            .evaluate_for_cdp(
+                r#"(async () => {
                 const channel = new MessageChannel();
                 const deadline = Date.now() + 2000;
                 let turns = 0;
@@ -23114,29 +25325,49 @@ mod tests {
                 channel.port2.close();
                 return { text, turns };
             })()"#,
-            true, true,
-        ).await.unwrap();
+                true,
+                true,
+            )
+            .await
+            .unwrap();
         let elapsed = started.elapsed();
-        accepted.recv_timeout(std::time::Duration::from_millis(100)).unwrap();
+        accepted
+            .recv_timeout(std::time::Duration::from_millis(100))
+            .unwrap();
         let value = result.value.unwrap();
         assert_eq!(value["text"], "hydrated");
         assert!(value["turns"].as_f64().unwrap() > 0.0);
-        assert!(elapsed < std::time::Duration::from_millis(1000),
-            "network progress waited for the posted-task queue to drain: {elapsed:?}");
+        assert!(
+            elapsed < std::time::Duration::from_millis(1000),
+            "network progress waited for the posted-task queue to drain: {elapsed:?}"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn resolved_cdp_promise_does_not_run_unrelated_ready_timer() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        rt.execute_script("ready-timer", "globalThis.timerRan = false; setTimeout(() => timerRan = true, 0);").unwrap();
+        rt.execute_script(
+            "ready-timer",
+            "globalThis.timerRan = false; setTimeout(() => timerRan = true, 0);",
+        )
+        .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        let result = rt.evaluate_for_cdp("Promise.resolve(42)", true, true).await.unwrap();
+        let result = rt
+            .evaluate_for_cdp("Promise.resolve(42)", true, true)
+            .await
+            .unwrap();
         assert_eq!(result.value.unwrap(), serde_json::json!(42.0));
-        assert_eq!(rt.evaluate("timerRan").unwrap(), serde_json::json!(false),
-            "an already-resolved CDP promise must not drain unrelated tasks");
+        assert_eq!(
+            rt.evaluate("timerRan").unwrap(),
+            serde_json::json!(false),
+            "an already-resolved CDP promise must not drain unrelated tasks"
+        );
         rt.run_autonomous_event_loop_turn().await.unwrap();
-        assert_eq!(rt.evaluate("timerRan").unwrap(), serde_json::json!(true),
-            "the timer must still run on the autonomous pump");
+        assert_eq!(
+            rt.evaluate("timerRan").unwrap(),
+            serde_json::json!(true),
+            "the timer must still run on the autonomous pump"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -23164,21 +25395,42 @@ mod tests {
         for call_function in [false, true] {
             let result = if call_function {
                 rt.call_function_on_for_cdp_with_timeout(
-                    &format!("() => {expression}"), None, &[], true, true, 1000,
-                ).await
+                    &format!("() => {expression}"),
+                    None,
+                    &[],
+                    true,
+                    true,
+                    1000,
+                )
+                .await
             } else {
-                rt.evaluate_for_cdp_with_timeout(expression, true, true, 1000).await
-            }.unwrap();
+                rt.evaluate_for_cdp_with_timeout(expression, true, true, 1000)
+                    .await
+            }
+            .unwrap();
             assert_eq!(result.value.and_then(|value| value.as_f64()), Some(42.0));
-            let timer = rt.evaluate_for_cdp("globalThis.unrelatedTimerFinished", true, false)
-                .await.unwrap();
+            let timer = rt
+                .evaluate_for_cdp("globalThis.unrelatedTimerFinished", true, false)
+                .await
+                .unwrap();
             assert_eq!(timer.value, Some(serde_json::json!(false)),
                 "an already-settled promise must not drain unrelated timers (callFunctionOn={call_function})");
-            rt.evaluate_for_cdp("new Promise(resolve => setTimeout(resolve, 10))", true, true)
-                .await.unwrap();
-            let timer = rt.evaluate_for_cdp("globalThis.unrelatedTimerFinished", true, false)
-                .await.unwrap();
-            assert_eq!(timer.value, Some(serde_json::json!(true)), "the timer must still run");
+            rt.evaluate_for_cdp(
+                "new Promise(resolve => setTimeout(resolve, 10))",
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+            let timer = rt
+                .evaluate_for_cdp("globalThis.unrelatedTimerFinished", true, false)
+                .await
+                .unwrap();
+            assert_eq!(
+                timer.value,
+                Some(serde_json::json!(true)),
+                "the timer must still run"
+            );
         }
     }
 
@@ -23235,44 +25487,100 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn releasing_remote_objects_keeps_inflight_evaluations_alive() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        let first = rt.start_cdp_evaluation(
-            "new Promise(resolve=>{globalThis.finishFirst=resolve})", true, true,
-        ).unwrap();
-        let second = rt.start_cdp_call(
-            "()=>new Promise(resolve=>setTimeout(()=>{finishFirst(42);resolve({answer:7})},1))",
-            None, &[], false, true,
-        ).unwrap();
-        let CdpEvaluation::Pending(first) = first else { panic!("expected pending evaluation"); };
-        let CdpEvaluation::Pending(second) = second else { panic!("expected pending evaluation"); };
+        let first = rt
+            .start_cdp_evaluation(
+                "new Promise(resolve=>{globalThis.finishFirst=resolve})",
+                true,
+                true,
+            )
+            .unwrap();
+        let second = rt
+            .start_cdp_call(
+                "()=>new Promise(resolve=>setTimeout(()=>{finishFirst(42);resolve({answer:7})},1))",
+                None,
+                &[],
+                false,
+                true,
+            )
+            .unwrap();
+        let CdpEvaluation::Pending(first) = first else {
+            panic!("expected pending evaluation");
+        };
+        let CdpEvaluation::Pending(second) = second else {
+            panic!("expected pending evaluation");
+        };
         rt.release_object_group();
-        assert!(rt.resolve_promises_until(|rt| rt.cdp_evaluation_ready(&first) && rt.cdp_evaluation_ready(&second), 100).await,
-            "releasing client object handles must not discard an inflight evaluation");
+        assert!(
+            rt.resolve_promises_until(
+                |rt| rt.cdp_evaluation_ready(&first) && rt.cdp_evaluation_ready(&second),
+                100
+            )
+            .await,
+            "releasing client object handles must not discard an inflight evaluation"
+        );
         let result = rt.finish_cdp_evaluation(second, false).unwrap();
-        let answer = rt.call_function_on_for_cdp("function(){return this.answer}", result.object_id.as_deref(), &[], true, false).await.unwrap();
-        assert_eq!(answer.value.as_ref().and_then(serde_json::Value::as_f64), Some(7.0));
+        let answer = rt
+            .call_function_on_for_cdp(
+                "function(){return this.answer}",
+                result.object_id.as_deref(),
+                &[],
+                true,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            answer.value.as_ref().and_then(serde_json::Value::as_f64),
+            Some(7.0)
+        );
         rt.release_object_group();
         let result = rt.finish_cdp_evaluation(first, true).unwrap();
-        assert_eq!(result.value.as_ref().and_then(serde_json::Value::as_f64), Some(42.0));
-        assert!(rt.pending_cdp_evaluations.is_empty(), "completed commands must release their native roots");
+        assert_eq!(
+            result.value.as_ref().and_then(serde_json::Value::as_f64),
+            Some(42.0)
+        );
+        assert!(
+            rt.pending_cdp_evaluations.is_empty(),
+            "completed commands must release their native roots"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn cdp_timed_out_rejection_cannot_poison_a_later_success() {
         for call_function in [false, true] {
             let mut rt = setup_runtime("<html><body></body></html>");
-            assert!(rt.evaluate_for_cdp_with_timeout(
-                "new Promise((resolve,reject)=>{globalThis.rejectOld=reject})", true, true, 10,
-            ).await.is_err());
-            assert!(rt.pending_cdp_evaluations.is_empty(), "timed-out commands must release their native roots");
+            assert!(rt
+                .evaluate_for_cdp_with_timeout(
+                    "new Promise((resolve,reject)=>{globalThis.rejectOld=reject})",
+                    true,
+                    true,
+                    10,
+                )
+                .await
+                .is_err());
+            assert!(
+                rt.pending_cdp_evaluations.is_empty(),
+                "timed-out commands must release their native roots"
+            );
             rt.release_object_group();
             let body = "Promise.resolve().then(()=>queueMicrotask(()=>rejectOld(new Error('old-rejection'))));return 42;";
             let result = if call_function {
-                rt.call_function_on_for_cdp(&format!("function(){{{body}}}"), None, &[], true, true).await
+                rt.call_function_on_for_cdp(&format!("function(){{{body}}}"), None, &[], true, true)
+                    .await
             } else {
-                rt.evaluate_for_cdp(&format!("(function(){{{body}}})()"), true, true).await
-            }.unwrap();
-            assert!(!result.thrown, "an older rejected callback contaminated this call: {}", result.description);
-            assert_eq!(result.value.as_ref().and_then(serde_json::Value::as_f64), Some(42.0));
+                rt.evaluate_for_cdp(&format!("(function(){{{body}}})()"), true, true)
+                    .await
+            }
+            .unwrap();
+            assert!(
+                !result.thrown,
+                "an older rejected callback contaminated this call: {}",
+                result.description
+            );
+            assert_eq!(
+                result.value.as_ref().and_then(serde_json::Value::as_f64),
+                Some(42.0)
+            );
         }
     }
 
@@ -23280,18 +25588,35 @@ mod tests {
     async fn cdp_timed_out_success_cannot_hide_a_later_rejection() {
         for call_function in [false, true] {
             let mut rt = setup_runtime("<html><body></body></html>");
-            assert!(rt.evaluate_for_cdp_with_timeout(
-                "new Promise(resolve=>{globalThis.resolveOld=resolve})", true, true, 10,
-            ).await.is_err());
+            assert!(rt
+                .evaluate_for_cdp_with_timeout(
+                    "new Promise(resolve=>{globalThis.resolveOld=resolve})",
+                    true,
+                    true,
+                    10,
+                )
+                .await
+                .is_err());
             rt.release_object_group();
             let body = "Promise.resolve().then(()=>queueMicrotask(()=>resolveOld(99)));return Promise.reject(new Error('current-failure'));";
             let result = if call_function {
-                rt.call_function_on_for_cdp(&format!("function(){{{body}}}"), None, &[], true, true).await
+                rt.call_function_on_for_cdp(&format!("function(){{{body}}}"), None, &[], true, true)
+                    .await
             } else {
-                rt.evaluate_for_cdp(&format!("(function(){{{body}}})()"), true, true).await
-            }.unwrap();
-            assert!(result.thrown, "an older resolved callback hid this call's rejection: {:?}", result.value);
-            assert!(result.description.contains("current-failure"), "{}", result.description);
+                rt.evaluate_for_cdp(&format!("(function(){{{body}}})()"), true, true)
+                    .await
+            }
+            .unwrap();
+            assert!(
+                result.thrown,
+                "an older resolved callback hid this call's rejection: {:?}",
+                result.value
+            );
+            assert!(
+                result.description.contains("current-failure"),
+                "{}",
+                result.description
+            );
         }
     }
 
@@ -23379,7 +25704,7 @@ mod tests {
             info.description
         );
     }
-    
+
     #[tokio::test(flavor = "current_thread")]
     async fn a_synchronous_throw_is_reported_when_a_value_was_asked_for() {
         // returnByValue took a different route entirely, through `evaluate`,
@@ -23393,7 +25718,7 @@ mod tests {
         assert!(info.thrown, "a ReferenceError must not serialize to null");
         assert!(info.description.contains("ReferenceError"));
     }
-    
+
     #[tokio::test(flavor = "current_thread")]
     async fn a_throw_statement_is_run_as_a_script_not_wrapped_in_parentheses() {
         // `Runtime.evaluate` takes a script. Pasted into `(...)` a throw is a
@@ -23411,7 +25736,7 @@ mod tests {
             info.description
         );
     }
-    
+
     #[tokio::test(flavor = "current_thread")]
     async fn a_statement_bundle_yields_its_completion_value() {
         // Chrome reports the completion value of the script. The old wrapper
@@ -23432,7 +25757,7 @@ mod tests {
             "the bundle's completion value, not the wrapper's undefined"
         );
     }
-    
+
     #[tokio::test(flavor = "current_thread")]
     async fn a_trailing_semicolon_and_source_url_still_parse() {
         // Both were handled by hand before: the semicolon had to be trimmed or
@@ -23448,7 +25773,7 @@ mod tests {
             info.value.as_ref().and_then(serde_json::Value::as_f64),
             Some(7.0)
         );
-    
+
         let info = rt
             .evaluate_for_cdp(
                 "(() => 8)()\n//# sourceURL=__puppeteer_evaluation_script__",
@@ -23462,7 +25787,7 @@ mod tests {
             Some(8.0)
         );
     }
-    
+
     #[tokio::test(flavor = "current_thread")]
     async fn a_rejection_does_not_leak_into_the_next_call() {
         // Completed calls must not carry rejection state into either API entrypoint.
@@ -23730,10 +26055,16 @@ mod tests {
             }
             return results;
         })()"#).unwrap();
-        assert_eq!(result, serde_json::json!([
-            ["function",true,true,1,false,false], ["function",true,true,1,false,false],
-            ["function",true,true,1,false,false], ["function","function",1], ["function","function",1],
-        ]));
+        assert_eq!(
+            result,
+            serde_json::json!([
+                ["function", true, true, 1, false, false],
+                ["function", true, true, 1, false, false],
+                ["function", true, true, 1, false, false],
+                ["function", "function", 1],
+                ["function", "function", 1],
+            ])
+        );
     }
 
     #[test]
@@ -23763,9 +26094,16 @@ mod tests {
             element.removeAttributeNS(null, 'onclick'); element.click();
             return [conversions.every(Boolean), attributeRead, handlerOrder, element.onclick === null, emptyRead];
         })()"#).unwrap();
-        assert_eq!(result, serde_json::json!([
-            true,"function",["attribute","idl","updated","retained","ns"],true,"function",
-        ]));
+        assert_eq!(
+            result,
+            serde_json::json!([
+                true,
+                "function",
+                ["attribute", "idl", "updated", "retained", "ns"],
+                true,
+                "function",
+            ])
+        );
     }
 
     #[test]
@@ -23790,13 +26128,18 @@ mod tests {
             Object.setPrototypeOf(parent, null);
             return [brands, calls, before, borrowed, descriptor.get.call(parent) === fn];
         })()"#).unwrap();
-        assert_eq!(result, serde_json::json!([[true,true,true,true],1,true,true,true]));
+        assert_eq!(
+            result,
+            serde_json::json!([[true, true, true, true], 1, true, true, true])
+        );
     }
 
     #[test]
     fn global_event_handler_accessors_preserve_image_error_content_handlers() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        let result = rt.evaluate(r#"(() => {
+        let result = rt
+            .evaluate(
+                r#"(() => {
             globalThis.imageHandlerCalls = [];
             const image = document.createElement('img');
             image.setAttribute('onerror', "imageHandlerCalls.push('attribute')");
@@ -23806,8 +26149,10 @@ mod tests {
             image.onerror = null;
             image.dispatchEvent(new Event('error'));
             return imageHandlerCalls;
-        })()"#).unwrap();
-        assert_eq!(result, serde_json::json!(["attribute","idl"]));
+        })()"#,
+            )
+            .unwrap();
+        assert_eq!(result, serde_json::json!(["attribute", "idl"]));
     }
 
     #[test]
@@ -23823,7 +26168,7 @@ mod tests {
             dialog.dispatchEvent(new Event('close'));
             return [retained, dialogHandlerCalls];
         })()"#).unwrap();
-        assert_eq!(result, serde_json::json!([true,["cancel","close"]]));
+        assert_eq!(result, serde_json::json!([true, ["cancel", "close"]]));
     }
 
     #[test]
@@ -23847,13 +26192,16 @@ mod tests {
             }
             return result;
         })()"#).unwrap();
-        assert_eq!(result, serde_json::json!([
-            ["div","load",["attribute","idl","updated"]],
-            ["img","load",["attribute","idl","updated"]],
-            ["dialog","cancel",["attribute","idl","updated"]],
-            ["dialog","close",["attribute","idl","updated"]],
-            ["body","load",[]],
-        ]));
+        assert_eq!(
+            result,
+            serde_json::json!([
+                ["div", "load", ["attribute", "idl", "updated"]],
+                ["img", "load", ["attribute", "idl", "updated"]],
+                ["dialog", "cancel", ["attribute", "idl", "updated"]],
+                ["dialog", "close", ["attribute", "idl", "updated"]],
+                ["body", "load", []],
+            ])
+        );
     }
 
     #[test]
@@ -23872,7 +26220,10 @@ mod tests {
             }
             return rows;
         })()"#).unwrap();
-        assert_eq!(result, serde_json::Value::Array(vec![serde_json::json!([1,false]); 30]));
+        assert_eq!(
+            result,
+            serde_json::Value::Array(vec![serde_json::json!([1, false]); 30])
+        );
     }
 
     #[test]
@@ -23890,21 +26241,31 @@ mod tests {
             }
             return result;
         })()"#).unwrap();
-        assert_eq!(result, serde_json::Value::Array(vec![serde_json::json!([1,false,true]); 7]));
+        assert_eq!(
+            result,
+            serde_json::Value::Array(vec![serde_json::json!([1, false, true]); 7])
+        );
     }
 
     #[test]
     fn window_event_handler_state_survives_snapshot_restore() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        let result = rt.evaluate(r#"(() => {
+        let result = rt
+            .evaluate(
+                r#"(() => {
             const defaults = [typeof window.onerror, typeof window.onunhandledrejection];
             let calls = 0;
             const handler = event => { calls++; event.preventDefault(); };
             window.onbeforeinput = handler;
             const dispatched = window.dispatchEvent(new Event('beforeinput', {cancelable:true}));
             return [defaults, calls, dispatched, window.onbeforeinput === handler];
-        })()"#).unwrap();
-        assert_eq!(result, serde_json::json!([["function","function"],1,false,true]));
+        })()"#,
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!([["function", "function"], 1, false, true])
+        );
     }
 
     #[test]
@@ -23917,7 +26278,7 @@ mod tests {
                 'onencrypted' in document.createElement('audio'), 'onencrypted' in document.createElement('div'),
                 'onenterpictureinpicture' in document.createElement('video'), 'onenterpictureinpicture' in document.createElement('audio')];
         })()"#).unwrap();
-        assert_eq!(result, serde_json::json!([true,true,false,true,false]));
+        assert_eq!(result, serde_json::json!([true, true, false, true, false]));
     }
 
     #[test]
@@ -23931,13 +26292,15 @@ mod tests {
             document.documentElement.replaceChild(replacement, document.body);
             return [replacement.onload === handler, window.onload === handler, document.body === replacement];
         })()"#).unwrap();
-        assert_eq!(result, serde_json::json!([true,true,true]));
+        assert_eq!(result, serde_json::json!([true, true, true]));
     }
 
     #[test]
     fn native_event_delivery_ignores_public_handler_getters() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        let result = rt.evaluate(r#"(() => {
+        let result = rt
+            .evaluate(
+                r#"(() => {
             globalThis.nativeHandlerCalls = [];
             let reads = 0;
             const descriptor = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'onclick');
@@ -23953,8 +26316,10 @@ mod tests {
             button.onclick = () => nativeHandlerCalls.push('idl'); button.click();
             button.onclick = null; button.click();
             return [reads, nativeHandlerCalls];
-        })()"#).unwrap();
-        assert_eq!(result, serde_json::json!([0,["attribute","idl"]]));
+        })()"#,
+            )
+            .unwrap();
+        assert_eq!(result, serde_json::json!([0, ["attribute", "idl"]]));
     }
 
     #[test]
@@ -24324,10 +26689,7 @@ mod tests {
         );
 
         let strict_error = rt
-            .execute_script(
-                "strict-document-assignment",
-                "'use strict'; document = {};",
-            )
+            .execute_script("strict-document-assignment", "'use strict'; document = {};")
             .unwrap_err();
         assert!(strict_error.contains("TypeError"), "{strict_error}");
     }
@@ -24362,13 +26724,12 @@ mod tests {
         let (mut rt, jar) = setup_runtime_with_cookies("<html><body></body></html>");
         let url = url::Url::parse("http://example.com/test").unwrap();
         rt.evaluate("document.cookie = 'temp=val; Path=/'").unwrap();
-        assert!(
-            rt.evaluate("document.cookie")
+        assert!(rt
+            .evaluate("document.cookie")
             .unwrap()
             .as_str()
             .unwrap()
-                .contains("temp=val")
-        );
+            .contains("temp=val"));
         rt.evaluate("document.cookie = 'temp=; Max-Age=0'").unwrap();
         let result = rt.evaluate("document.cookie").unwrap();
         assert!(
@@ -24452,40 +26813,56 @@ mod tests {
     #[test]
     fn document_open_removes_old_document_tree_before_writing() {
         let mut rt = setup_runtime("<!doctype html><html><body><p>Old content</p></body></html>");
-        assert_eq!(rt.evaluate(r#"(() => {
+        assert_eq!(
+            rt.evaluate(
+                r#"(() => {
             const oldRoot = document.documentElement, oldType = document.doctype;
             const opened = document.open();
             return [opened === document, document.documentElement, document.head,
                 document.body, document.doctype, document.childNodes.length,
                 oldRoot.isConnected, oldType.isConnected];
-        })()"#).unwrap(), serde_json::json!([true, null, null, null, null, 0, false, false]));
+        })()"#
+            )
+            .unwrap(),
+            serde_json::json!([true, null, null, null, null, 0, false, false])
+        );
     }
 
     #[test]
     fn document_open_close_emits_the_empty_document_at_eof() {
         let mut rt = setup_runtime("<html><body>old</body></html>");
-        assert_eq!(rt.evaluate(r#"(() => {
+        assert_eq!(
+            rt.evaluate(
+                r#"(() => {
             document.open();
             const emptyBeforeClose = document.childNodes.length === 0;
             document.close();
             return [emptyBeforeClose, document.documentElement.nodeName,
                 document.head.nodeName, document.body.nodeName, document.body.childNodes.length];
-        })()"#).unwrap(), serde_json::json!([true, "HTML", "HEAD", "BODY", 0]));
+        })()"#
+            )
+            .unwrap(),
+            serde_json::json!([true, "HTML", "HEAD", "BODY", 0])
+        );
     }
 
     #[test]
     fn document_open_close_retains_unclosed_script_without_running_it() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        assert_eq!(rt.evaluate(r#"(() => {
+        assert_eq!(
+            rt.evaluate(
+                r#"(() => {
             globalThis.unclosedWriteRan = false;
             document.open();
             document.write('<script id="unclosed">globalThis.unclosedWriteRan = true;');
             document.close();
             return [document.getElementById('unclosed').parentNode.nodeName,
                 document.getElementById('unclosed').textContent, globalThis.unclosedWriteRan];
-        })()"#).unwrap(), serde_json::json!([
-            "HEAD", "globalThis.unclosedWriteRan = true;", false
-        ]));
+        })()"#
+            )
+            .unwrap(),
+            serde_json::json!(["HEAD", "globalThis.unclosedWriteRan = true;", false])
+        );
     }
 
     #[test]
@@ -24507,7 +26884,9 @@ mod tests {
     #[test]
     fn document_open_write_uses_document_insertion_modes_across_calls() {
         let mut rt = setup_runtime("<html><head><meta id='old'></head><body>old</body></html>");
-        assert_eq!(rt.evaluate(r#"(() => {
+        assert_eq!(
+            rt.evaluate(
+                r#"(() => {
             document.open();
             document.write('<sty');
             document.write('le id="written-style">body{margin:0}');
@@ -24520,7 +26899,11 @@ mod tests {
                 Array.from(document.body.childNodes, n => n.nodeName),
                 range.startContainer.nodeName, range.startOffset,
                 document.getElementById('old') === null];
-        })()"#).unwrap(), serde_json::json!(["HEAD", ["STYLE"], ["INPUT"], "BODY", 0, true]));
+        })()"#
+            )
+            .unwrap(),
+            serde_json::json!(["HEAD", ["STYLE"], ["INPUT"], "BODY", 0, true])
+        );
     }
 
     #[test]
@@ -24554,7 +26937,9 @@ mod tests {
     #[test]
     fn document_open_write_updates_quirks_mode_without_fragment_leaks() {
         let mut rt = setup_runtime("<!doctype html><p>old</p>");
-        assert_eq!(rt.evaluate(r#"(() => {
+        assert_eq!(
+            rt.evaluate(
+                r#"(() => {
             const modes = [document.compatMode];
             document.open(); modes.push(document.compatMode);
             document.write('<p>new</p>'); modes.push(document.compatMode);
@@ -24565,27 +26950,44 @@ mod tests {
             document.body.innerHTML = '<p>fragment</p>';
             document.write('<span>fragment write</span>'); modes.push(document.compatMode);
             return modes;
-        })()"#).unwrap(), serde_json::json!([
-            "CSS1Compat", "CSS1Compat", "BackCompat", "BackCompat",
-            "CSS1Compat", "CSS1Compat", "CSS1Compat"
-        ]));
+        })()"#
+            )
+            .unwrap(),
+            serde_json::json!([
+                "CSS1Compat",
+                "CSS1Compat",
+                "BackCompat",
+                "BackCompat",
+                "CSS1Compat",
+                "CSS1Compat",
+                "CSS1Compat"
+            ])
+        );
     }
 
     #[test]
     fn document_open_close_sets_quirks_mode_at_eof() {
         let mut rt = setup_runtime("<!doctype html><p>old</p>");
-        assert_eq!(rt.evaluate(r#"(() => {
+        assert_eq!(
+            rt.evaluate(
+                r#"(() => {
             document.open();
             const before = document.compatMode;
             document.close();
             return [before, document.compatMode];
-        })()"#).unwrap(), serde_json::json!(["CSS1Compat", "BackCompat"]));
+        })()"#
+            )
+            .unwrap(),
+            serde_json::json!(["CSS1Compat", "BackCompat"])
+        );
     }
 
     #[test]
     fn document_compat_mode_borrowed_getter_uses_the_receiver_realm() {
         let mut rt = setup_runtime("<!doctype html><body></body>");
-        assert_eq!(rt.evaluate(r#"(() => {
+        assert_eq!(
+            rt.evaluate(
+                r#"(() => {
             const iframe = document.createElement('iframe');
             document.body.appendChild(iframe);
             const child = iframe.contentDocument;
@@ -24594,7 +26996,11 @@ mod tests {
             Document.prototype.close.call(child);
             const getMode = Object.getOwnPropertyDescriptor(Document.prototype, 'compatMode').get;
             return [getMode.call(child), document.compatMode];
-        })()"#).unwrap(), serde_json::json!(["BackCompat", "CSS1Compat"]));
+        })()"#
+            )
+            .unwrap(),
+            serde_json::json!(["BackCompat", "CSS1Compat"])
+        );
     }
 
     #[test]
@@ -24615,7 +27021,9 @@ mod tests {
     #[test]
     fn url_blob_origins_follow_inner_scheme_rules() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        let origins = rt.evaluate(r#"[
+        let origins = rt
+            .evaluate(
+                r#"[
             'blob:https://example.test:8443/id',
             'blob:http://example.test/id',
             'blob:blob:https://example.test/id',
@@ -24623,11 +27031,21 @@ mod tests {
             'blob:wss://example.test/id',
             'blob:ftp://example.test/id',
             'blob:file:///tmp/id',
-        ].map(value => new URL(value).origin)"#).unwrap();
-        assert_eq!(origins, serde_json::json!([
-            "https://example.test:8443", "http://example.test",
-            "null", "null", "null", "null", "null"
-        ]));
+        ].map(value => new URL(value).origin)"#,
+            )
+            .unwrap();
+        assert_eq!(
+            origins,
+            serde_json::json!([
+                "https://example.test:8443",
+                "http://example.test",
+                "null",
+                "null",
+                "null",
+                "null",
+                "null"
+            ])
+        );
     }
 
     #[test]
@@ -24881,7 +27299,8 @@ mod tests {
         let mut rt = setup_runtime_at_deep_url(&body);
         // Build layout before timing reads, so the bound measures reuse rather
         // than font loading or the initial layout of the large document.
-        rt.evaluate("document.getElementById('n0').getBoundingClientRect()").unwrap();
+        rt.evaluate("document.getElementById('n0').getBoundingClientRect()")
+            .unwrap();
 
         let elapsed = rt
             .evaluate(
@@ -24907,23 +27326,62 @@ mod tests {
     #[cfg(feature = "render")]
     #[test]
     fn render_reads_track_base_mutations_and_document_replacement() {
-        let mut rt = setup_runtime_at_deep_url("<html><head></head><body><div>box</div></body></html>");
+        let mut rt =
+            setup_runtime_at_deep_url("<html><head></head><body><div>box</div></body></html>");
         for (mutation, expected) in [
             ("", "http://example.com/deep/page"),
-            ("document.head.innerHTML = '<base href=\"/assets/\">';", "http://example.com/assets/"),
-            ("document.querySelector('base').setAttribute('href', 'relative/');", "http://example.com/deep/relative/"),
-            ("document.querySelector('base').remove();", "http://example.com/deep/page"),
+            (
+                "document.head.innerHTML = '<base href=\"/assets/\">';",
+                "http://example.com/assets/",
+            ),
+            (
+                "document.querySelector('base').setAttribute('href', 'relative/');",
+                "http://example.com/deep/relative/",
+            ),
+            (
+                "document.querySelector('base').remove();",
+                "http://example.com/deep/page",
+            ),
         ] {
-            rt.evaluate(&format!("(() => {{ {mutation} return document.body.scrollTop; }})()")).unwrap();
-            assert_eq!(rt.state.borrow().prepared_render.as_ref().unwrap().base_url(), Some(expected));
+            rt.evaluate(&format!(
+                "(() => {{ {mutation} return document.body.scrollTop; }})()"
+            ))
+            .unwrap();
+            assert_eq!(
+                rt.state
+                    .borrow()
+                    .prepared_render
+                    .as_ref()
+                    .unwrap()
+                    .base_url(),
+                Some(expected)
+            );
         }
         rt.set_url("http://example.com/other/page");
         rt.evaluate("document.body.scrollTop").unwrap();
-        assert_eq!(rt.state.borrow().prepared_render.as_ref().unwrap().base_url(), Some("http://example.com/other/page"));
-        rt.set_dom(parse_html("<html><head><base href='/replacement/'></head><body></body></html>"));
+        assert_eq!(
+            rt.state
+                .borrow()
+                .prepared_render
+                .as_ref()
+                .unwrap()
+                .base_url(),
+            Some("http://example.com/other/page")
+        );
+        rt.set_dom(parse_html(
+            "<html><head><base href='/replacement/'></head><body></body></html>",
+        ));
         rt.run_page_init();
         rt.evaluate("document.body.scrollTop").unwrap();
-        assert_eq!(rt.state.borrow().prepared_render.as_ref().unwrap().base_url(), Some("http://example.com/replacement/"));
+        assert_eq!(
+            rt.state
+                .borrow()
+                .prepared_render
+                .as_ref()
+                .unwrap()
+                .base_url(),
+            Some("http://example.com/replacement/")
+        );
         // Embedders can mutate DomTree directly between JavaScript tasks,
         // without going through the JS mutation/activity counter.
         rt.with_dom(|dom| {
@@ -24931,27 +27389,67 @@ mod tests {
             dom.with_node_mut(base, |node| node.set_attribute("href", "/native/".into()));
         });
         rt.evaluate("document.body.scrollTop").unwrap();
-        assert_eq!(rt.state.borrow().prepared_render.as_ref().unwrap().base_url(), Some("http://example.com/native/"));
+        assert_eq!(
+            rt.state
+                .borrow()
+                .prepared_render
+                .as_ref()
+                .unwrap()
+                .base_url(),
+            Some("http://example.com/native/")
+        );
         rt.with_dom(|dom| {
             let base = dom.query_selector("base").unwrap().unwrap();
-            dom.with_node_mut(base, |node| node.set_attribute("href", "/native-style/".into()));
+            dom.with_node_mut(base, |node| {
+                node.set_attribute("href", "/native-style/".into())
+            });
         });
-        rt.evaluate("getComputedStyle(document.body, '::before').content").unwrap();
-        assert_eq!(rt.state.borrow().prepared_render.as_ref().unwrap().base_url(), Some("http://example.com/native-style/"));
-        rt.evaluate(r#"(() => {
+        rt.evaluate("getComputedStyle(document.body, '::before').content")
+            .unwrap();
+        assert_eq!(
+            rt.state
+                .borrow()
+                .prepared_render
+                .as_ref()
+                .unwrap()
+                .base_url(),
+            Some("http://example.com/native-style/")
+        );
+        rt.evaluate(
+            r#"(() => {
             getComputedStyle(document.body, '::before').content;
             document.querySelector('base').setAttribute('href', '/script-style/');
             return getComputedStyle(document.body, '::before').content;
-        })()"#).unwrap();
-        assert_eq!(rt.state.borrow().prepared_render.as_ref().unwrap().base_url(), Some("http://example.com/script-style/"));
+        })()"#,
+        )
+        .unwrap();
+        assert_eq!(
+            rt.state
+                .borrow()
+                .prepared_render
+                .as_ref()
+                .unwrap()
+                .base_url(),
+            Some("http://example.com/script-style/")
+        );
         // Native paint can run without starting another JS task. It must not
         // reuse the task's base after a host-side edit.
         rt.with_dom(|dom| {
             let base = dom.query_selector("base").unwrap().unwrap();
-            dom.with_node_mut(base, |node| node.set_attribute("href", "/native-paint/".into()));
+            dom.with_node_mut(base, |node| {
+                node.set_attribute("href", "/native-paint/".into())
+            });
         });
         crate::ops::ensure_prepared_render(&mut rt.state.borrow_mut());
-        assert_eq!(rt.state.borrow().prepared_render.as_ref().unwrap().base_url(), Some("http://example.com/native-paint/"));
+        assert_eq!(
+            rt.state
+                .borrow()
+                .prepared_render
+                .as_ref()
+                .unwrap()
+                .base_url(),
+            Some("http://example.com/native-paint/")
+        );
     }
 
     #[test]
@@ -24998,13 +27496,19 @@ mod tests {
     #[test]
     fn native_dom_reads_keep_base_cache_without_rendering() {
         let mut rt = setup_runtime_at_deep_url(BASE_HREF_PAGE);
-        assert_eq!(rt.evaluate("document.baseURI").unwrap().as_str(), Some("http://example.com/app/"));
+        assert_eq!(
+            rt.evaluate("document.baseURI").unwrap().as_str(),
+            Some("http://example.com/app/")
+        );
         assert!(rt.state.borrow().base_url_cache.borrow().is_some());
         rt.with_dom(|dom| dom.document());
         assert!(rt.state.borrow().base_url_cache.borrow().is_some());
         drop(rt.dom_ref());
         assert!(rt.state.borrow().base_url_cache.borrow().is_some());
-        assert_eq!(rt.evaluate("document.baseURI").unwrap().as_str(), Some("http://example.com/app/"));
+        assert_eq!(
+            rt.evaluate("document.baseURI").unwrap().as_str(),
+            Some("http://example.com/app/")
+        );
     }
 
     #[cfg(feature = "render")]
@@ -25017,12 +27521,28 @@ mod tests {
         let check = |rt: &mut ObscuraJsRuntime, expected: &str| {
             let base = {
                 let mut state = rt.state.borrow_mut();
-                ensure_prepared_render(&mut state).unwrap().base_url().unwrap().to_string()
+                ensure_prepared_render(&mut state)
+                    .unwrap()
+                    .base_url()
+                    .unwrap()
+                    .to_string()
             };
             assert_eq!(base, expected);
-            let image = rt.evaluate("document.getElementById('image').currentSrc").unwrap();
-            assert_eq!(image.as_str().unwrap(), url::Url::parse(expected).unwrap().join("picture.svg").unwrap().as_str());
-            assert_eq!(rt.evaluate("document.baseURI").unwrap().as_str().unwrap(), expected);
+            let image = rt
+                .evaluate("document.getElementById('image').currentSrc")
+                .unwrap();
+            assert_eq!(
+                image.as_str().unwrap(),
+                url::Url::parse(expected)
+                    .unwrap()
+                    .join("picture.svg")
+                    .unwrap()
+                    .as_str()
+            );
+            assert_eq!(
+                rt.evaluate("document.baseURI").unwrap().as_str().unwrap(),
+                expected
+            );
         };
         check(&mut rt, "http://example.com/a/");
         // Warm both geometry and image metadata, then change which base wins.
@@ -25039,13 +27559,19 @@ mod tests {
             check(&mut rt, expected);
         }
         // The embedder updates the native document URL separately from JS history.
-        rt.evaluate("document.getElementById('b').setAttribute('href','assets/')").unwrap();
+        rt.evaluate("document.getElementById('b').setAttribute('href','assets/')")
+            .unwrap();
         rt.set_url("http://example.com/other/page");
         rt.run_page_init();
         check(&mut rt, "http://example.com/other/assets/");
-        rt.set_dom(parse_html("<html><head><base href='/replacement/'></head><body></body></html>"));
+        rt.set_dom(parse_html(
+            "<html><head><base href='/replacement/'></head><body></body></html>",
+        ));
         let mut state = rt.state.borrow_mut();
-        assert_eq!(ensure_prepared_render(&mut state).unwrap().base_url(), Some("http://example.com/replacement/"));
+        assert_eq!(
+            ensure_prepared_render(&mut state).unwrap().base_url(),
+            Some("http://example.com/replacement/")
+        );
     }
 
     #[cfg(feature = "render")]
@@ -25054,7 +27580,11 @@ mod tests {
         let rt = setup_runtime_at_deep_url(BASE_HREF_PAGE);
         let base = |rt: &ObscuraJsRuntime| {
             let mut state = rt.state.borrow_mut();
-            ensure_prepared_render(&mut state).unwrap().base_url().unwrap().to_string()
+            ensure_prepared_render(&mut state)
+                .unwrap()
+                .base_url()
+                .unwrap()
+                .to_string()
         };
         assert_eq!(base(&rt), "http://example.com/app/");
         rt.with_dom(|dom| {
@@ -25072,7 +27602,10 @@ mod tests {
         rt.set_dom(parse_html(BASE_HREF_PAGE));
         assert_eq!(base(&rt), "http://example.com/app/");
         rt.take_dom();
-        assert_eq!(crate::ops::document_base_url(&rt.state.borrow()).as_deref(), Some("http://example.com/deep/page"));
+        assert_eq!(
+            crate::ops::document_base_url(&rt.state.borrow()).as_deref(),
+            Some("http://example.com/deep/page")
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -25282,21 +27815,30 @@ mod tests {
         let target = format!("http://{}/resource", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
             let mut requests = 0;
-            while let Ok(Ok((mut stream, _))) = tokio::time::timeout(
-                std::time::Duration::from_millis(500), listener.accept(),
-            ).await {
+            while let Ok(Ok((mut stream, _))) =
+                tokio::time::timeout(std::time::Duration::from_millis(500), listener.accept()).await
+            {
                 let mut buffer = [0u8; 4096];
                 stream.read(&mut buffer).await.unwrap();
-                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\
-                    Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\nok").await.unwrap();
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\
+                    Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await
+                    .unwrap();
                 requests += 1;
             }
             requests
         });
         let mut rt = setup_runtime("<html><body></body></html>");
-        rt.set_http_client(std::sync::Arc::new(obscura_net::ObscuraHttpClient::with_full_options(
-            std::sync::Arc::new(obscura_net::CookieJar::new()), None, true,
-        )));
+        rt.set_http_client(std::sync::Arc::new(
+            obscura_net::ObscuraHttpClient::with_full_options(
+                std::sync::Arc::new(obscura_net::CookieJar::new()),
+                None,
+                true,
+            ),
+        ));
         let result = rt.call_function_on_for_cdp(&format!(r#"async () => {{
             const reason = {{ why: 'cancelled' }};
             const controller = new AbortController(); controller.abort(reason);
@@ -25311,14 +27853,19 @@ mod tests {
         }}"#), None, &[], true, true).await.unwrap();
         let requests = server.await.unwrap();
         assert_eq!(result.value, Some(serde_json::json!([true, true, true])));
-        assert_eq!(requests, 1, "only the explicit signal override may reach the server");
+        assert_eq!(
+            requests, 1,
+            "only the explicit signal override may reach the server"
+        );
         assert!(!rt.has_pending_network_requests());
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn fetch_abort_accepts_cross_realm_signals_but_rejects_forged_prototypes() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        let result = rt.call_function_on_for_cdp(r#"async () => {
+        let result = rt
+            .call_function_on_for_cdp(
+                r#"async () => {
             const frame = document.createElement('iframe'); document.body.appendChild(frame);
             const controller = new frame.contentWindow.AbortController();
             const reason = { cancelled: true }; controller.abort(reason);
@@ -25335,15 +27882,27 @@ mod tests {
             try { new Request('https://example.com/', {signal:forged}); outcomes.push(false); }
             catch (error) { outcomes.push(error instanceof TypeError); }
             return outcomes;
-        }"#, None, &[], true, true).await.unwrap();
-        assert_eq!(result.value, Some(serde_json::json!([true, true, true, true])));
+        }"#,
+                None,
+                &[],
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            result.value,
+            Some(serde_json::json!([true, true, true, true]))
+        );
         assert!(!rt.has_pending_network_requests());
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn fetch_abort_reads_signal_getters_once() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        let result = rt.call_function_on_for_cdp(r#"async () => {
+        let result = rt
+            .call_function_on_for_cdp(
+                r#"async () => {
             const reason = { cancelled: true };
             const signal = AbortSignal.abort(reason);
             let fetchReads = 0, requestReads = 0;
@@ -25354,7 +27913,14 @@ mod tests {
                 get signal() { requestReads++; return signal; }
             });
             return [rejected, request.signal.aborted, fetchReads, requestReads];
-        }"#, None, &[], true, true).await.unwrap();
+        }"#,
+                None,
+                &[],
+                true,
+                true,
+            )
+            .await
+            .unwrap();
         assert_eq!(result.value, Some(serde_json::json!([true, true, 1, 1])));
     }
 
@@ -25379,11 +27945,14 @@ mod tests {
             return {distinct,order,reasons:request.signal.reason===reason &&
                 clone.signal.reason===reason && nested.reason===reason};
         })()"#).unwrap();
-        assert_eq!(result, serde_json::json!({
-            "distinct": true,
-            "order": [["parent",true,true,true],["request"],["clone"],["nested"]],
-            "reasons": true,
-        }));
+        assert_eq!(
+            result,
+            serde_json::json!({
+                "distinct": true,
+                "order": [["parent",true,true,true],["request"],["clone"],["nested"]],
+                "reasons": true,
+            })
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -25395,14 +27964,26 @@ mod tests {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut request = [0u8; 4096];
             stream.read(&mut request).await.unwrap();
-            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\
-                Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\ntail").await.unwrap();
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\
+                Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\ntail",
+                )
+                .await
+                .unwrap();
         });
         let mut rt = setup_runtime("<html><body></body></html>");
-        rt.set_http_client(std::sync::Arc::new(obscura_net::ObscuraHttpClient::with_full_options(
-            std::sync::Arc::new(obscura_net::CookieJar::new()), None, true,
-        )));
-        rt.execute_script("completed-abort-fetch", &format!(r#"
+        rt.set_http_client(std::sync::Arc::new(
+            obscura_net::ObscuraHttpClient::with_full_options(
+                std::sync::Arc::new(obscura_net::CookieJar::new()),
+                None,
+                true,
+            ),
+        ));
+        rt.execute_script(
+            "completed-abort-fetch",
+            &format!(
+                r#"
             globalThis.completedController = new AbortController();
             globalThis.completedReader = null;
             fetch({target:?}, {{signal:completedController.signal}}).then(response => {{
@@ -25410,18 +27991,37 @@ mod tests {
                 globalThis.completedClosed = completedReader.closed.then(
                     () => false, error => error.name === 'AbortError');
             }});
-        "#)).unwrap();
-        assert!(rt.resolve_promises_until(|rt| {
-            rt.evaluate("completedReader !== null").unwrap() == serde_json::json!(true)
-                && !rt.has_pending_network_requests()
-        }, 2_000).await, "the body must complete before abort");
+        "#
+            ),
+        )
+        .unwrap();
+        assert!(
+            rt.resolve_promises_until(
+                |rt| {
+                    rt.evaluate("completedReader !== null").unwrap() == serde_json::json!(true)
+                        && !rt.has_pending_network_requests()
+                },
+                2_000
+            )
+            .await,
+            "the body must complete before abort"
+        );
         server.await.unwrap();
-        let result = rt.call_function_on_for_cdp(r#"async () => {
+        let result = rt
+            .call_function_on_for_cdp(
+                r#"async () => {
             completedController.abort();
             return [await completedReader.read().then(
                 () => false, error => error.name === 'AbortError'), await completedClosed];
-        }"#, None, &[], true, true).await.unwrap();
-        assert_eq!(result.value, Some(serde_json::json!([true,true])));
+        }"#,
+                None,
+                &[],
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.value, Some(serde_json::json!([true, true])));
         assert!(!rt.has_pending_network_requests());
     }
 
@@ -25451,9 +28051,12 @@ mod tests {
             lifetimeController.abort();
             return {live,observed,events:lifetimeEvents};
         })()"#).unwrap();
-        assert_eq!(result, serde_json::json!({
-            "live": 0, "observed": true, "events": ["listener","handler"],
-        }));
+        assert_eq!(
+            result,
+            serde_json::json!({
+                "live": 0, "observed": true, "events": ["listener","handler"],
+            })
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -25476,21 +28079,34 @@ mod tests {
         }"#, None, &[], true, true);
         let fulfill = async {
             let request = rx.recv().await.expect("intercepted fetch");
-            request.resolver.send(crate::ops::InterceptResolution::Fulfill {
-                status: 200, headers: std::collections::HashMap::new(),
-                body: "fulfilled body".into(), body_base64: String::new(),
-            }).unwrap();
+            request
+                .resolver
+                .send(crate::ops::InterceptResolution::Fulfill {
+                    status: 200,
+                    headers: std::collections::HashMap::new(),
+                    body: "fulfilled body".into(),
+                    body_base64: String::new(),
+                })
+                .unwrap();
         };
-        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(3),
-            async { tokio::join!(fetch, fulfill) }).await.expect("fulfilled fetch completion");
-        assert_eq!(result.unwrap().value, Some(serde_json::json!(["fulfilled body",true,true,true])));
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(fetch, fulfill)
+        })
+        .await
+        .expect("fulfilled fetch completion");
+        assert_eq!(
+            result.unwrap().value,
+            Some(serde_json::json!(["fulfilled body", true, true, true]))
+        );
         assert!(!rt.has_pending_network_requests());
     }
 
     #[test]
     fn abort_signal_generated_events_are_trusted_but_author_events_are_not() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        let result = rt.evaluate(r#"(() => {
+        let result = rt
+            .evaluate(
+                r#"(() => {
             const controller = new AbortController();
             const signal = controller.signal;
             const events = [];
@@ -25501,17 +28117,24 @@ mod tests {
             signal.dispatchEvent(new Event('abort'));
             controller.abort(); controller.abort();
             return events;
-        })()"#).unwrap();
-        assert_eq!(result, serde_json::json!([
-            {"trusted":false,"bubbles":false,"cancelable":false},
-            {"trusted":true,"bubbles":false,"cancelable":false},
-        ]));
+        })()"#,
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!([
+                {"trusted":false,"bubbles":false,"cancelable":false},
+                {"trusted":true,"bubbles":false,"cancelable":false},
+            ])
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn fetch_abort_does_not_call_overridden_public_signal_event_methods() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        let result = rt.call_function_on_for_cdp(r#"async () => {
+        let result = rt
+            .call_function_on_for_cdp(
+                r#"async () => {
             const controller = new AbortController();
             controller.signal.addEventListener = controller.signal.removeEventListener = () => {
                 throw new Error('public event method invoked');
@@ -25519,7 +28142,14 @@ mod tests {
             const fetching = fetch('data:text/plain,complete', {signal:controller.signal});
             controller.abort();
             return fetching.then(() => false, error => error === controller.signal.reason);
-        }"#, None, &[], true, true).await.unwrap();
+        }"#,
+                None,
+                &[],
+                true,
+                true,
+            )
+            .await
+            .unwrap();
         assert_eq!(result.value, Some(serde_json::json!(true)));
         assert!(!rt.has_pending_network_requests());
     }
@@ -25534,8 +28164,13 @@ mod tests {
             let mut request = [0u8; 4096];
             stream.read(&mut request).await.unwrap();
             if after_headers {
-                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\
-                    Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n").await.unwrap();
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\
+                    Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
             }
             accepted_tx.send(()).unwrap();
             // No timed response: cancellation must actually close this socket.
@@ -25543,37 +28178,71 @@ mod tests {
         });
         let mut rt = setup_runtime("<html><body></body></html>");
         let client = std::sync::Arc::new(obscura_net::ObscuraHttpClient::with_full_options(
-            std::sync::Arc::new(obscura_net::CookieJar::new()), None, true,
+            std::sync::Arc::new(obscura_net::CookieJar::new()),
+            None,
+            true,
         ));
         rt.set_http_client(client.clone());
         #[cfg(feature = "stealth")]
-        rt.set_stealth_client(std::sync::Arc::new(obscura_net::StealthHttpClient::with_proxy(
-            client.cookie_jar.clone(), None, true,
-        )));
-        rt.execute_script("start-abort-fetch", &format!(r#"
+        rt.set_stealth_client(std::sync::Arc::new(
+            obscura_net::StealthHttpClient::with_proxy(client.cookie_jar.clone(), None, true),
+        ));
+        rt.execute_script(
+            "start-abort-fetch",
+            &format!(
+                r#"
             globalThis.abortController = new AbortController();
             globalThis.abortOutcome = null; globalThis.abortHeaders = false;
             fetch({target:?}, {{ signal: abortController.signal }}).then(response => {{
                 abortHeaders = response.status === 200; return response.text();
             }}).then(() => abortOutcome = 'resolved', error => abortOutcome = error.name);
-        "#)).unwrap();
+        "#
+            ),
+        )
+        .unwrap();
         let mut accepted = false;
-        assert!(rt.resolve_promises_until(|rt| {
-            accepted |= accepted_rx.try_recv().is_ok();
-            accepted && (!after_headers || rt.evaluate("abortHeaders").unwrap() == serde_json::json!(true))
-        }, 2_000).await, "the request must start before cancellation");
-        rt.execute_script("abort-fetch", "abortController.abort();").unwrap();
-        let settled = rt.resolve_promises_until(|rt|
-            rt.evaluate("abortOutcome !== null").unwrap() == serde_json::json!(true), 2_000,
-        ).await;
+        assert!(
+            rt.resolve_promises_until(
+                |rt| {
+                    accepted |= accepted_rx.try_recv().is_ok();
+                    accepted
+                        && (!after_headers
+                            || rt.evaluate("abortHeaders").unwrap() == serde_json::json!(true))
+                },
+                2_000
+            )
+            .await,
+            "the request must start before cancellation"
+        );
+        rt.execute_script("abort-fetch", "abortController.abort();")
+            .unwrap();
+        let settled = rt
+            .resolve_promises_until(
+                |rt| rt.evaluate("abortOutcome !== null").unwrap() == serde_json::json!(true),
+                2_000,
+            )
+            .await;
         let socket_closed = matches!(server.await.unwrap(), Ok(Ok(0)));
         assert!(settled, "abort must settle without a server response");
-        assert_eq!(rt.evaluate("abortOutcome").unwrap(), serde_json::json!("AbortError"));
-        assert!(socket_closed, "abort must stop native network work, not race a JS promise");
+        assert_eq!(
+            rt.evaluate("abortOutcome").unwrap(),
+            serde_json::json!("AbortError")
+        );
+        assert!(
+            socket_closed,
+            "abort must stop native network work, not race a JS promise"
+        );
         assert!(!rt.has_pending_network_requests());
-        assert_eq!(client.in_flight.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(
+            client.in_flight.load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
         let events = rt.take_js_network_events();
-        assert_eq!(events.len(), 1, "one terminal failure, no successful completion");
+        assert_eq!(
+            events.len(),
+            1,
+            "one terminal failure, no successful completion"
+        );
         assert_eq!(events[0].status, 0);
     }
 
@@ -25588,7 +28257,8 @@ mod tests {
     }
 
     async fn held_fetch_body_runtime() -> (
-        ObscuraJsRuntime, tokio::sync::oneshot::Sender<()>,
+        ObscuraJsRuntime,
+        tokio::sync::oneshot::Sender<()>,
         tokio::task::JoinHandle<std::io::Result<()>>,
     ) {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -25600,35 +28270,44 @@ mod tests {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut request = [0u8; 4096];
             stream.read(&mut request).await.unwrap();
-            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\
-                Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n").await.unwrap();
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\
+                Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
             body_release.await.unwrap();
             stream.write_all(b"tail").await
         });
         let mut rt = setup_runtime("<html><body></body></html>");
         let cookie_jar = std::sync::Arc::new(obscura_net::CookieJar::new());
         rt.set_http_client(std::sync::Arc::new(
-            obscura_net::ObscuraHttpClient::with_full_options(
-                cookie_jar.clone(), None, true,
-            ),
+            obscura_net::ObscuraHttpClient::with_full_options(cookie_jar.clone(), None, true),
         ));
         #[cfg(feature = "stealth")]
         rt.set_stealth_client(std::sync::Arc::new(
             obscura_net::StealthHttpClient::with_proxy(cookie_jar, None, true),
         ));
-        rt.execute_script("header-first-fetch", &format!(
+        rt.execute_script(
+            "header-first-fetch",
+            &format!(
             "globalThis.headerResponse = null; fetch({target:?}).then(r => headerResponse = r);"
-        )).unwrap();
+        ),
+        )
+        .unwrap();
         (rt, release, server)
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn fetch_resolves_headers_before_the_response_body_finishes() {
         let (mut rt, release, server) = held_fetch_body_runtime().await;
-        let headers_first = rt.resolve_promises_until(
-            |rt| rt.evaluate("headerResponse !== null").unwrap() == serde_json::json!(true),
-            2_000,
-        ).await;
+        let headers_first = rt
+            .resolve_promises_until(
+                |rt| rt.evaluate("headerResponse !== null").unwrap() == serde_json::json!(true),
+                2_000,
+            )
+            .await;
         let pending_body = rt.has_pending_network_requests();
         // Release and verify the bytes even on RED, so the fixture never hangs.
         release.send(()).unwrap();
@@ -25640,32 +28319,55 @@ mod tests {
             None, &[], true, true,
         ).await.unwrap();
         server.await.unwrap().unwrap();
-        assert_eq!(result.value, Some(serde_json::json!({
-            "status": 200, "unread": true, "text": "tail", "used": true,
-        })));
-        assert!(headers_first, "fetch must expose headers while the body is still held");
-        assert!(pending_body, "headers must not mark the unfinished body as network-idle");
+        assert_eq!(
+            result.value,
+            Some(serde_json::json!({
+                "status": 200, "unread": true, "text": "tail", "used": true,
+            }))
+        );
+        assert!(
+            headers_first,
+            "fetch must expose headers while the body is still held"
+        );
+        assert!(
+            pending_body,
+            "headers must not mark the unfinished body as network-idle"
+        );
         assert!(!rt.has_pending_network_requests());
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn repeated_fetch_clone_cancellation_preserves_the_other_body() {
         let (mut rt, release, server) = held_fetch_body_runtime().await;
-        let headers_first = rt.resolve_promises_until(
-            |rt| rt.evaluate("headerResponse !== null").unwrap() == serde_json::json!(true),
-            2_000,
-        ).await;
+        let headers_first = rt
+            .resolve_promises_until(
+                |rt| rt.evaluate("headerResponse !== null").unwrap() == serde_json::json!(true),
+                2_000,
+            )
+            .await;
         if headers_first {
-            assert_eq!(rt.evaluate("(() => { \
+            assert_eq!(
+                rt.evaluate(
+                    "(() => { \
                 const copy = headerResponse.clone(); const stream = copy.body; \
                 stream.cancel(); stream.cancel(); \
-                return [headerResponse.bodyUsed, copy.bodyUsed]; })()").unwrap(),
-                serde_json::json!([false, true]));
+                return [headerResponse.bodyUsed, copy.bodyUsed]; })()"
+                )
+                .unwrap(),
+                serde_json::json!([false, true])
+            );
         }
         release.send(()).unwrap();
-        let result = rt.call_function_on_for_cdp(
-            "async () => await headerResponse.text()", None, &[], true, true,
-        ).await.unwrap();
+        let result = rt
+            .call_function_on_for_cdp(
+                "async () => await headerResponse.text()",
+                None,
+                &[],
+                true,
+                true,
+            )
+            .await
+            .unwrap();
         let _ = server.await.unwrap();
         assert_eq!(result.value, Some(serde_json::json!("tail")));
         assert!(headers_first);
@@ -25675,20 +28377,32 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn fetch_clone_body_bytes_are_independent() {
         let (mut rt, release, server) = held_fetch_body_runtime().await;
-        let headers_first = rt.resolve_promises_until(
-            |rt| rt.evaluate("headerResponse !== null").unwrap() == serde_json::json!(true),
-            2_000,
-        ).await;
+        let headers_first = rt
+            .resolve_promises_until(
+                |rt| rt.evaluate("headerResponse !== null").unwrap() == serde_json::json!(true),
+                2_000,
+            )
+            .await;
         if headers_first {
-            rt.execute_script("clone-held-body", "globalThis.clonedResponse = headerResponse.clone();").unwrap();
+            rt.execute_script(
+                "clone-held-body",
+                "globalThis.clonedResponse = headerResponse.clone();",
+            )
+            .unwrap();
         }
         release.send(()).unwrap();
-        let result = rt.call_function_on_for_cdp(
-            "async () => { const reader = headerResponse.body.getReader(); \
+        let result = rt
+            .call_function_on_for_cdp(
+                "async () => { const reader = headerResponse.body.getReader(); \
                 const { value } = await reader.read(); value[0] = 88; \
                 return [new TextDecoder().decode(value), await clonedResponse.text()]; }",
-            None, &[], true, true,
-        ).await.unwrap();
+                None,
+                &[],
+                true,
+                true,
+            )
+            .await
+            .unwrap();
         server.await.unwrap().unwrap();
         assert_eq!(result.value, Some(serde_json::json!(["Xail", "tail"])));
         assert!(headers_first);
@@ -25698,26 +28412,37 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn cancelling_all_fetch_clones_releases_the_pending_body() {
         let (mut rt, release, server) = held_fetch_body_runtime().await;
-        let headers_first = rt.resolve_promises_until(
-            |rt| rt.evaluate("headerResponse !== null").unwrap() == serde_json::json!(true),
-            2_000,
-        ).await;
+        let headers_first = rt
+            .resolve_promises_until(
+                |rt| rt.evaluate("headerResponse !== null").unwrap() == serde_json::json!(true),
+                2_000,
+            )
+            .await;
         if headers_first {
-            let result = rt.call_function_on_for_cdp(
-                "async () => { const copy = headerResponse.clone(); \
+            let result = rt
+                .call_function_on_for_cdp(
+                    "async () => { const copy = headerResponse.clone(); \
                     await copy.body.cancel(); await headerResponse.body.cancel(); \
                     return [headerResponse.bodyUsed, copy.bodyUsed]; }",
-                None, &[], true, true,
-            ).await.unwrap();
+                    None,
+                    &[],
+                    true,
+                    true,
+                )
+                .await
+                .unwrap();
             assert_eq!(result.value, Some(serde_json::json!([true, true])));
         }
-        let cancelled = rt.resolve_promises_until(
-            |rt| !rt.has_pending_network_requests(), 2_000,
-        ).await;
+        let cancelled = rt
+            .resolve_promises_until(|rt| !rt.has_pending_network_requests(), 2_000)
+            .await;
         release.send(()).unwrap();
         let _ = server.await.unwrap();
         assert!(headers_first);
-        assert!(cancelled, "cancelling every clone must release the held network body");
+        assert!(
+            cancelled,
+            "cancelling every clone must release the held network body"
+        );
     }
 
     fn cors_preflight_runtime() -> (ObscuraJsRuntime, String, std::sync::mpsc::Receiver<String>) {
@@ -25763,14 +28488,15 @@ mod tests {
         (rt, target, requests_rx)
     }
 
-
     async fn assert_network_cors_response_type(stealth: bool) {
         let (mut rt, target, _requests) = cors_preflight_runtime();
         #[cfg(feature = "stealth")]
         if stealth {
             rt.set_stealth_client(std::sync::Arc::new(
                 obscura_net::StealthHttpClient::with_proxy(
-                    std::sync::Arc::new(obscura_net::CookieJar::new()), None, true,
+                    std::sync::Arc::new(obscura_net::CookieJar::new()),
+                    None,
+                    true,
                 ),
             ));
         }
@@ -25779,8 +28505,11 @@ mod tests {
             const copy = response.clone();
             return [response.type, copy.type, response.status, await response.text(), await copy.text()];
         }}"#), None, &[], true, true).await.unwrap();
-        assert_eq!(result.value, Some(serde_json::json!(["cors", "cors", 200, "ok", "ok"])),
-            "stealth={stealth}");
+        assert_eq!(
+            result.value,
+            Some(serde_json::json!(["cors", "cors", 200, "ok", "ok"])),
+            "stealth={stealth}"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -25800,35 +28529,55 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         rt.set_intercept_tx(tx);
         rt.set_intercept_enabled(true);
-        let fetch = rt.call_function_on_for_cdp(r#"async () => {
+        let fetch = rt.call_function_on_for_cdp(
+            r#"async () => {
             const results = [];
             for (const url of ['http://example.com/resource', 'https://cross.example/resource']) {
                 const response = await fetch(url);
                 results.push([response.type, response.clone().type, await response.text()]);
             }
             return results;
-        }"#, None, &[], true, true);
+        }"#,
+            None,
+            &[],
+            true,
+            true,
+        );
         let fulfill = async {
             for _ in 0..2 {
                 let request = rx.recv().await.expect("intercepted fetch");
-                request.resolver.send(crate::ops::InterceptResolution::Fulfill {
-                    status: 200,
-                    headers: [("access-control-allow-origin".to_string(), "*".to_string())].into(),
-                    body: "fulfilled".into(), body_base64: String::new(),
-                }).unwrap();
+                request
+                    .resolver
+                    .send(crate::ops::InterceptResolution::Fulfill {
+                        status: 200,
+                        headers: [("access-control-allow-origin".to_string(), "*".to_string())]
+                            .into(),
+                        body: "fulfilled".into(),
+                        body_base64: String::new(),
+                    })
+                    .unwrap();
             }
         };
-        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(3),
-            async { tokio::join!(fetch, fulfill) }).await.expect("fulfilled responses");
-        assert_eq!(result.unwrap().value, Some(serde_json::json!([
-            ["basic", "basic", "fulfilled"], ["cors", "cors", "fulfilled"]
-        ])));
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(fetch, fulfill)
+        })
+        .await
+        .expect("fulfilled responses");
+        assert_eq!(
+            result.unwrap().value,
+            Some(serde_json::json!([
+                ["basic", "basic", "fulfilled"],
+                ["cors", "cors", "fulfilled"]
+            ]))
+        );
     }
 
     #[test]
     fn request_headers_ignore_forbidden_names_and_remain_guarded() {
         let mut rt = setup_runtime("<body></body>");
-        assert_eq!(rt.evaluate(r#"(() => {
+        assert_eq!(
+            rt.evaluate(
+                r#"(() => {
             const headers = new Headers({Host: 'standalone'});
             const request = new Request('/resource', {headers: {
                 HoSt: 'initial', 'Content-Length': '42', Cookie: 'secret=1',
@@ -25846,9 +28595,22 @@ mod tests {
                 request.headers.get('sec-example'), request.headers.get('proxy-example'),
                 request.headers.get('x-http-method'), request.headers.get('x-http-method-override'),
                 request.headers.get('x-test'), clone.headers.get('cookie')];
-        })()"#).unwrap(), serde_json::json!([
-            "standalone", null, null, null, null, null, null, "DELETE", "kept", null
-        ]));
+        })()"#
+            )
+            .unwrap(),
+            serde_json::json!([
+                "standalone",
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                "DELETE",
+                "kept",
+                null
+            ])
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -25868,11 +28630,22 @@ mod tests {
                 return response.text();
             }}"#), None, &[], true, true).await.unwrap();
             assert_eq!(result.value, Some(serde_json::json!("ok")), "{api}");
-            let preflight = requests.recv_timeout(std::time::Duration::from_secs(1)).unwrap().to_ascii_lowercase();
-            assert!(preflight.contains("access-control-request-headers: content-type\r\n"), "{api}: {preflight}");
-            let request = requests.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
+            let preflight = requests
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .unwrap()
+                .to_ascii_lowercase();
+            assert!(
+                preflight.contains("access-control-request-headers: content-type\r\n"),
+                "{api}: {preflight}"
+            );
+            let request = requests
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .unwrap();
             assert!(request.starts_with("GET /resource "), "{api}: {request}");
-            assert!(!request.contains("attacker.invalid"), "{api}: forbidden Host reached the wire");
+            assert!(
+                !request.contains("attacker.invalid"),
+                "{api}: forbidden Host reached the wire"
+            );
         }
     }
 
@@ -25886,36 +28659,75 @@ mod tests {
             #[cfg(feature = "stealth")]
             if stealth {
                 let client = obscura_net::StealthHttpClient::with_proxy(
-                    client.cookie_jar.clone(), None, true,
-                ).with_user_agent((configured > 0).then(|| "ConfiguredBrowser/1.0".to_string()));
+                    client.cookie_jar.clone(),
+                    None,
+                    true,
+                )
+                .with_user_agent((configured > 0).then(|| "ConfiguredBrowser/1.0".to_string()));
                 if configured == 2 {
-                    client.extra_headers.write().await.insert("User-Agent".into(), "HeaderBrowser/2.0".into());
+                    client
+                        .extra_headers
+                        .write()
+                        .await
+                        .insert("User-Agent".into(), "HeaderBrowser/2.0".into());
                 }
                 rt.set_stealth_client(std::sync::Arc::new(client));
             }
-            let result = rt.call_function_on_for_cdp(&format!(r#"async () => {{
+            let result = rt
+                .call_function_on_for_cdp(
+                    &format!(
+                        r#"async () => {{
                 const response = await fetch({target:?}, {{
                     headers: {{'Content-Type': 'application/json'}}
                 }});
                 return response.text();
-            }}"#), None, &[], true, true).await.unwrap();
+            }}"#
+                    ),
+                    None,
+                    &[],
+                    true,
+                    true,
+                )
+                .await
+                .unwrap();
             assert_eq!(result.value, Some(serde_json::json!("ok")));
-            let preflight = requests.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
-            let request = requests.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
-            let agents = |wire: &str| wire.lines().filter_map(|line| line.split_once(':'))
-                .filter(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
-                .map(|(_, value)| value.trim().to_string()).collect::<Vec<_>>();
+            let preflight = requests
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .unwrap();
+            let request = requests
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .unwrap();
+            let agents = |wire: &str| {
+                wire.lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .filter(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+                    .map(|(_, value)| value.trim().to_string())
+                    .collect::<Vec<_>>()
+            };
             let actual_agent = agents(&request);
             assert_eq!(actual_agent.len(), 1, "stealth={stealth}: {request}");
             if configured > 0 {
-                assert_eq!(actual_agent, [if configured == 2 { "HeaderBrowser/2.0" } else { "ConfiguredBrowser/1.0" }]);
+                assert_eq!(
+                    actual_agent,
+                    [if configured == 2 {
+                        "HeaderBrowser/2.0"
+                    } else {
+                        "ConfiguredBrowser/1.0"
+                    }]
+                );
             } else {
                 assert!(actual_agent[0].contains("Chrome/"), "{request}");
             }
-            assert_eq!(agents(&preflight), actual_agent, "stealth={stealth}: {preflight}");
+            assert_eq!(
+                agents(&preflight),
+                actual_agent,
+                "stealth={stealth}: {preflight}"
+            );
             let preflight = preflight.to_ascii_lowercase();
             assert!(preflight.contains("access-control-request-headers: content-type\r\n"));
-            assert!(!preflight.contains("\r\ncookie:") && !preflight.contains("\r\nauthorization:"));
+            assert!(
+                !preflight.contains("\r\ncookie:") && !preflight.contains("\r\nauthorization:")
+            );
         }
     }
 
@@ -26416,24 +29228,41 @@ mod tests {
         rt.set_intercept_tx(tx);
         rt.set_intercept_enabled(true);
         let fetch = rt.call_function_on_for_cdp(
-            "async () => (await fetch('/hop/0')).text()", None, &[], true, true,
+            "async () => (await fetch('/hop/0')).text()",
+            None,
+            &[],
+            true,
+            true,
         );
         let resolve = async {
             let request = rx.recv().await.expect("intercepted fetch");
-            request.resolver.send(crate::ops::InterceptResolution::Continue {
-                url: None, method: None, headers: None, body: None,
-            }).unwrap();
+            request
+                .resolver
+                .send(crate::ops::InterceptResolution::Continue {
+                    url: None,
+                    method: None,
+                    headers: None,
+                    body: None,
+                })
+                .unwrap();
             request.request_id
         };
-        let (result, request_id) = tokio::time::timeout(
-            std::time::Duration::from_secs(3),
-            async { tokio::join!(fetch, resolve) },
-        ).await.expect("fetch completion");
+        let (result, request_id) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(fetch, resolve)
+        })
+        .await
+        .expect("fetch completion");
         assert_eq!(result.unwrap().value.unwrap(), serde_json::json!("arrived"));
         let events = rt.take_js_network_events();
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0].request_id, request_id, "response must complete the intercepted request");
-        assert_eq!(rt.get_network_response_body(&request_id).unwrap().body, "arrived");
+        assert_eq!(
+            events[0].request_id, request_id,
+            "response must complete the intercepted request"
+        );
+        assert_eq!(
+            rt.get_network_response_body(&request_id).unwrap().body,
+            "arrived"
+        );
     }
 
     async fn assert_script_fetch_xhr_destinations(fulfilled: bool, stealth: bool) {
@@ -26493,7 +29322,11 @@ mod tests {
                     xhr.onload = () => resolve(xhr.responseText); xhr.onerror = reject; xhr.send();
                 });
                 return [globalThis.destinationLoaded, fetched, xhrBody];
-            }"#, None, &[], true, true,
+            }"#,
+            None,
+            &[],
+            true,
+            true,
         );
         let resolve = async {
             let mut types = Vec::new();
@@ -26501,31 +29334,55 @@ mod tests {
                 for _ in 0..3 {
                     let request = rx.recv().await.unwrap();
                     types.push(request.resource_type);
-                    request.resolver.send(crate::ops::InterceptResolution::Fulfill {
-                        status: 200, headers: std::collections::HashMap::new(),
-                        body: BODY.to_string(), body_base64: String::new(),
-                    }).unwrap();
+                    request
+                        .resolver
+                        .send(crate::ops::InterceptResolution::Fulfill {
+                            status: 200,
+                            headers: std::collections::HashMap::new(),
+                            body: BODY.to_string(),
+                            body_base64: String::new(),
+                        })
+                        .unwrap();
                 }
             }
             types
         };
-        let (result, intercepted) = tokio::time::timeout(
-            std::time::Duration::from_secs(5), async { tokio::join!(load, resolve) },
-        ).await.expect("dynamic resources complete");
-        assert_eq!(result.unwrap().value.unwrap(), serde_json::json!([1, BODY, BODY]));
+        let (result, intercepted) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(load, resolve)
+            })
+            .await
+            .expect("dynamic resources complete");
+        assert_eq!(
+            result.unwrap().value.unwrap(),
+            serde_json::json!([1, BODY, BODY])
+        );
         let events = rt.take_js_network_events();
-        assert_eq!(events.iter().map(|event| event.resource_type.as_str()).collect::<Vec<_>>(),
-            vec!["Script", "Fetch", "XHR"]);
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| event.resource_type.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Script", "Fetch", "XHR"]
+        );
         for event in &events {
-            assert_eq!(rt.get_network_response_body(&event.request_id).unwrap().body, BODY);
+            assert_eq!(
+                rt.get_network_response_body(&event.request_id)
+                    .unwrap()
+                    .body,
+                BODY
+            );
         }
         if fulfilled {
             assert_eq!(intercepted, vec!["Script", "Fetch", "XHR"]);
             assert!(requests.lock().unwrap().is_empty());
             assert!(responses.lock().unwrap().is_empty());
         } else {
-            let expected = vec![obscura_net::ResourceType::Script, obscura_net::ResourceType::Fetch,
-                obscura_net::ResourceType::Xhr];
+            let expected = vec![
+                obscura_net::ResourceType::Script,
+                obscura_net::ResourceType::Fetch,
+                obscura_net::ResourceType::Xhr,
+            ];
             assert_eq!(*requests.lock().unwrap(), expected);
             assert_eq!(*responses.lock().unwrap(), expected);
         }
@@ -26613,12 +29470,10 @@ mod tests {
             .unwrap();
 
         let value = result.value.unwrap();
-        assert!(
-            value["url"]
-                .as_str()
-                .unwrap_or_default()
-                .ends_with("/hop/0")
-        );
+        assert!(value["url"]
+            .as_str()
+            .unwrap_or_default()
+            .ends_with("/hop/0"));
         assert_eq!(value["redirected"], true);
     }
 
@@ -26642,14 +29497,12 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(
-            result
-                .value
-                .unwrap()
-                .as_str()
-                .unwrap_or_default()
-                .ends_with("/hop/0")
-        );
+        assert!(result
+            .value
+            .unwrap()
+            .as_str()
+            .unwrap_or_default()
+            .ends_with("/hop/0"));
     }
 
     async fn assert_post_redirect_method(status: u16, expected_method: &str) {
@@ -26689,12 +29542,10 @@ mod tests {
             .await
             .unwrap();
         let value = result.value.unwrap();
-        assert!(
-            value["url"]
-                .as_str()
-                .unwrap_or_default()
-                .ends_with("/final")
-        );
+        assert!(value["url"]
+            .as_str()
+            .unwrap_or_default()
+            .ends_with("/final"));
         assert_eq!(value["redirected"], true);
         assert_eq!(
             *request_callbacks.lock().unwrap(),
@@ -26844,12 +29695,10 @@ mod tests {
             .unwrap();
         let value = result.value.unwrap();
         assert_eq!(value["type"], "basic");
-        assert!(
-            value["url"]
-                .as_str()
-                .unwrap_or_default()
-                .ends_with("/hop/0")
-        );
+        assert!(value["url"]
+            .as_str()
+            .unwrap_or_default()
+            .ends_with("/hop/0"));
         assert_eq!(value["redirected"], true);
     }
 
@@ -26987,14 +29836,17 @@ mod tests {
             return {rows, symbolRejected, symbolValue, forgedRejected, frozenIgnored, proxyIgnored,
                 rawForwarded, classSymbolRejected, classValue: div.className};
         })()"#).unwrap();
-        assert_eq!(result, serde_json::json!({
-            "rows": [["allow-scripts allow-forms","allow-scripts allow-forms",true],
-                ["","",true],["null","null",true],["undefined","undefined",true],
-                ["allow-scripts","allow-scripts",true]],
-            "symbolRejected":true,"symbolValue":"allow-scripts","forgedRejected":true,
-            "frozenIgnored":true,"proxyIgnored":true,"rawForwarded":true,
-            "classSymbolRejected":true,"classValue":"original",
-        }));
+        assert_eq!(
+            result,
+            serde_json::json!({
+                "rows": [["allow-scripts allow-forms","allow-scripts allow-forms",true],
+                    ["","",true],["null","null",true],["undefined","undefined",true],
+                    ["allow-scripts","allow-scripts",true]],
+                "symbolRejected":true,"symbolValue":"allow-scripts","forgedRejected":true,
+                "frozenIgnored":true,"proxyIgnored":true,"rawForwarded":true,
+                "classSymbolRejected":true,"classValue":"original",
+            })
+        );
     }
 
     #[test]
@@ -27015,9 +29867,12 @@ mod tests {
             const canceled = !globalThis.__obscura_dispatchDomEvent(button, event);
             return {focuses, clicks, childBubbles, parentBubbles, trusted, canceled};
         })()"#).unwrap();
-        assert_eq!(result, serde_json::json!({
-            "focuses":1,"clicks":1,"childBubbles":1,"parentBubbles":0,"trusted":true,"canceled":true,
-        }));
+        assert_eq!(
+            result,
+            serde_json::json!({
+                "focuses":1,"clicks":1,"childBubbles":1,"parentBubbles":0,"trusted":true,"canceled":true,
+            })
+        );
     }
 
     #[test]
@@ -27038,10 +29893,13 @@ mod tests {
             const childRedispatched = event.isTrusted;
             return {rootTrusted, rootRedispatched, childTrusted, childRedispatched};
         })()"#).unwrap();
-        assert_eq!(result, serde_json::json!({
-            "rootTrusted": true, "rootRedispatched": false,
-            "childTrusted": true, "childRedispatched": false,
-        }));
+        assert_eq!(
+            result,
+            serde_json::json!({
+                "rootTrusted": true, "rootRedispatched": false,
+                "childTrusted": true, "childRedispatched": false,
+            })
+        );
     }
 
     #[test]
@@ -27072,9 +29930,16 @@ mod tests {
             frozen.abort();
             return rows;
         })()"#).unwrap();
-        assert_eq!(result, serde_json::json!([
-            ["abort",true,true],["abort",true],[true,true],[false],[true],
-        ]));
+        assert_eq!(
+            result,
+            serde_json::json!([
+                ["abort", true, true],
+                ["abort", true],
+                [true, true],
+                [false],
+                [true],
+            ])
+        );
     }
 
     #[test]
@@ -27102,8 +29967,21 @@ mod tests {
                 return [before, after];
             });
         })()"#).unwrap();
-        assert_eq!(result, serde_json::json!([[true,false],[true,false],[true,false],[true,false],[true,false],
-            [true,false],[true,false],[true,false],[true,false],[true,false]]));
+        assert_eq!(
+            result,
+            serde_json::json!([
+                [true, false],
+                [true, false],
+                [true, false],
+                [true, false],
+                [true, false],
+                [true, false],
+                [true, false],
+                [true, false],
+                [true, false],
+                [true, false]
+            ])
+        );
     }
 
     // Engine built without the `websocket` feature: the constructor must
@@ -27130,20 +30008,41 @@ mod tests {
             .unwrap();
         assert!(!result.thrown);
         let log = result.value.expect("log array returned");
-        assert_eq!(log, serde_json::json!([["state_after_construct", 0], ["error"], ["close", 1006, false]]));
+        assert_eq!(
+            log,
+            serde_json::json!([
+                ["state_after_construct", 0],
+                ["error"],
+                ["close", 1006, false]
+            ])
+        );
     }
 
     #[test]
     fn frame_event_trust_does_not_call_parent_weak_set_overrides() {
         let mut rt = setup_runtime("<html><body></body></html>");
         rt.evaluate("(() => { globalThis.trustLeaks = 0; WeakSet.prototype.add = function() { trustLeaks++; throw new Error('parent override'); }; })()").unwrap();
-        let frame = crate::frame::FrameRealm::new(&mut rt, 1, 0,
-            "https://other.example/frame", "<html><body><input id='field'></body></html>").unwrap();
-        assert_eq!(frame.evaluate(&mut rt, r#"(() => {
+        let frame = crate::frame::FrameRealm::new(
+            &mut rt,
+            1,
+            0,
+            "https://other.example/frame",
+            "<html><body><input id='field'></body></html>",
+        )
+        .unwrap();
+        assert_eq!(
+            frame
+                .evaluate(
+                    &mut rt,
+                    r#"(() => {
             const field = document.getElementById('field');
             let event; field.addEventListener('focus', e => event = e); field.focus();
             return event.isTrusted;
-        })()"#).unwrap(), serde_json::json!(true));
+        })()"#
+                )
+                .unwrap(),
+            serde_json::json!(true)
+        );
         assert_eq!(rt.evaluate("trustLeaks").unwrap(), serde_json::json!(0.0));
     }
 
@@ -27164,7 +30063,11 @@ mod tests {
                 } else if path.starts_with("/ok.css") {
                     ("200 OK", "text/css", "body { color: rgb(1, 2, 3) }")
                 } else {
-                    ("200 OK", "text/javascript", "globalThis.resourceExecutions = (globalThis.resourceExecutions || 0) + 1;")
+                    (
+                        "200 OK",
+                        "text/javascript",
+                        "globalThis.resourceExecutions = (globalThis.resourceExecutions || 0) + 1;",
+                    )
                 };
                 let response = format!(
                     "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
@@ -27178,7 +30081,9 @@ mod tests {
         rt.set_url(&format!("http://{address}/page"));
         rt.set_http_client(std::sync::Arc::new(
             obscura_net::ObscuraHttpClient::with_full_options(
-                std::sync::Arc::new(obscura_net::CookieJar::new()), None, true,
+                std::sync::Arc::new(obscura_net::CookieJar::new()),
+                None,
+                true,
             ),
         ));
         rt.run_page_init();
@@ -27245,10 +30150,14 @@ mod tests {
         assert_eq!(rows.len(), 12);
         for row in rows {
             let event_type = if row["fail"] == true { "error" } else { "load" };
-            assert_eq!(row["event"], serde_json::json!({
-                "type": event_type, "trusted": true, "bubbles": false,
-                "cancelable": false, "target": true, "currentTarget": true, "nestedRejected": true,
-            }), "{row}");
+            assert_eq!(
+                row["event"],
+                serde_json::json!({
+                    "type": event_type, "trusted": true, "bubbles": false,
+                    "cancelable": false, "target": true, "currentTarget": true, "nestedRejected": true,
+                }),
+                "{row}"
+            );
             assert_eq!(row["afterAuthor"], false, "{row}");
             assert_eq!(row["dispatchCalls"], 0, "{row}");
             assert_eq!(row["captured"], 1, "{row}");
@@ -27397,7 +30306,13 @@ mod tests {
                 let mut request = [0u8; 2048];
                 let length = stream.read(&mut request).unwrap();
                 let request = String::from_utf8_lossy(&request[..length]);
-                let path = request.lines().next().unwrap().split_ascii_whitespace().nth(1).unwrap();
+                let path = request
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .split_ascii_whitespace()
+                    .nth(1)
+                    .unwrap();
                 let (status, headers, body) = match path {
                     "/redirect.js" => ("302 Found", "Location: /assets/main.js\r\n", ""),
                     "/assets/main.js" => ("200 OK", "", "globalThis.externalImport = import('./lazy.js').then(m => m.value, () => 'rejected');"),
@@ -27412,9 +30327,13 @@ mod tests {
         let mut rt = ObscuraJsRuntime::with_base_url(&url);
         rt.set_dom(parse_html("<html><head></head><body></body></html>"));
         rt.set_url(&url);
-        rt.set_http_client(std::sync::Arc::new(obscura_net::ObscuraHttpClient::with_full_options(
-            std::sync::Arc::new(obscura_net::CookieJar::new()), None, true,
-        )));
+        rt.set_http_client(std::sync::Arc::new(
+            obscura_net::ObscuraHttpClient::with_full_options(
+                std::sync::Arc::new(obscura_net::CookieJar::new()),
+                None,
+                true,
+            ),
+        ));
         rt.run_page_init();
         let result = rt.call_function_on_for_cdp(r#"async () => {
             const inline = document.createElement('script');
@@ -27425,7 +30344,7 @@ mod tests {
             await new Promise(resolve => { external.onload = resolve; external.onerror = resolve; document.head.appendChild(external); });
             return [inlineValue, await globalThis.externalImport];
         }"#, None, &[], true, true).await.unwrap();
-        assert_eq!(result.value.unwrap(), serde_json::json!([42,42]));
+        assert_eq!(result.value.unwrap(), serde_json::json!([42, 42]));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -27437,7 +30356,8 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             let mut buffer = [0u8; 1024];
             let _ = stream.read(&mut buffer);
-            let body = "let __crossOriginScriptValue = 42; globalThis.__crossOriginScriptLoaded = true";
+            let body =
+                "let __crossOriginScriptValue = 42; globalThis.__crossOriginScriptLoaded = true";
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len(),
@@ -27517,14 +30437,26 @@ mod tests {
         rt.run_event_loop_bounded(100).await.unwrap();
         let frame = rt.take_pending_frames().remove(0);
         let realm = crate::frame::FrameRealm::new(
-            &mut rt, frame.frame_id, frame.parent_frame_id, &frame.url, &frame.html,
-        ).unwrap();
+            &mut rt,
+            frame.frame_id,
+            frame.parent_frame_id,
+            &frame.url,
+            &frame.html,
+        )
+        .unwrap();
         realm.dispatch_load_events(&mut rt).unwrap();
-        rt.execute_script("frame-load", &format!(
-            "globalThis.__obscura_frameElements[{}].dispatchEvent(new Event('load'));", frame.frame_id,
-        )).unwrap();
-        let result = rt.await_cdp_evaluation(evaluation, true, 1_000, "Runtime.callFunctionOn")
-            .await.unwrap();
+        rt.execute_script(
+            "frame-load",
+            &format!(
+                "globalThis.__obscura_frameElements[{}].dispatchEvent(new Event('load'));",
+                frame.frame_id,
+            ),
+        )
+        .unwrap();
+        let result = rt
+            .await_cdp_evaluation(evaluation, true, 1_000, "Runtime.callFunctionOn")
+            .await
+            .unwrap();
 
         assert_eq!(
             result.value.unwrap(),
@@ -27705,21 +30637,32 @@ mod tests {
     #[cfg(feature = "render")]
     #[test]
     fn offsets_distinguish_static_and_positioned_body() {
-        let mut rt = setup_runtime(r#"<html><body style="margin:11px 13px">
+        let mut rt = setup_runtime(
+            r#"<html><body style="margin:11px 13px">
             <div id="child" style="position:absolute;width:5px;height:6px"></div>
-            </body></html>"#);
+            </body></html>"#,
+        );
         let offsets = "[child.offsetLeft, child.offsetTop, document.body.offsetLeft, document.body.offsetTop]";
-        assert_eq!(rt.evaluate(offsets).unwrap(), serde_json::json!([13, 11, 0, 0]));
-        rt.evaluate("document.body.style.position = 'relative'").unwrap();
-        assert_eq!(rt.evaluate(offsets).unwrap(), serde_json::json!([0, 0, 0, 0]));
+        assert_eq!(
+            rt.evaluate(offsets).unwrap(),
+            serde_json::json!([13, 11, 0, 0])
+        );
+        rt.evaluate("document.body.style.position = 'relative'")
+            .unwrap();
+        assert_eq!(
+            rt.evaluate(offsets).unwrap(),
+            serde_json::json!([0, 0, 0, 0])
+        );
     }
 
     #[cfg(feature = "render")]
     #[test]
     fn sticky_body_child_offset_follows_scroll_constraint() {
-        let mut rt = setup_runtime(r#"<html><body style="margin:8px;height:2000px">
+        let mut rt = setup_runtime(
+            r#"<html><body style="margin:8px;height:2000px">
             <div id="child" style="position:sticky;top:0;margin-top:30px;height:20px"></div>
-            </body></html>"#);
+            </body></html>"#,
+        );
         rt.evaluate("window.scrollTo(0, 150)").unwrap();
         let result = rt.evaluate("[child.offsetTop, scrollY]").unwrap();
         assert_eq!(result, serde_json::json!([150, 150]));
@@ -27728,9 +30671,11 @@ mod tests {
     #[cfg(feature = "render")]
     #[test]
     fn viewport_fixed_offsets_ignore_scroll_and_transform() {
-        let mut rt = setup_runtime(r#"<body style="height:3000px;width:3000px">
+        let mut rt = setup_runtime(
+            r#"<body style="height:3000px;width:3000px">
             <div id="child" style="position:fixed;left:11px;top:29px;transform:translate(13px,17px)"></div>
-            </body>"#);
+            </body>"#,
+        );
         rt.evaluate("window.scrollTo(150, 150)").unwrap();
         let values = rt.evaluate("[scrollX, scrollY, child.offsetParent, child.offsetLeft, child.offsetTop, child.getBoundingClientRect().top]").unwrap();
         assert_eq!(values, serde_json::json!([150, 150, null, 11, 29, 46]));
@@ -27739,55 +30684,80 @@ mod tests {
     #[cfg(feature = "render")]
     #[test]
     fn positioned_offsets_use_layout_edges_across_transforms_and_scrolling() {
-        let mut rt = setup_runtime(r#"<div id="box" style="position:relative;height:50px;overflow:scroll;border:4px solid">
+        let mut rt = setup_runtime(
+            r#"<div id="box" style="position:relative;height:50px;overflow:scroll;border:4px solid">
           <div style="height:150px"></div><div id="child" style="height:80px;transform:translateY(19px)"></div>
-        </div>"#);
+        </div>"#,
+        );
         rt.evaluate("box.scrollTop = 70").unwrap();
-        assert_eq!(rt.evaluate("[box.scrollTop, child.offsetParent === box, child.offsetTop]").unwrap(),
-            serde_json::json!([70, true, 150]));
+        assert_eq!(
+            rt.evaluate("[box.scrollTop, child.offsetParent === box, child.offsetTop]")
+                .unwrap(),
+            serde_json::json!([70, true, 150])
+        );
     }
 
     #[cfg(feature = "render")]
     #[test]
     fn positioned_inline_offsets_use_the_first_border_box() {
-        let mut rt = setup_runtime(r#"<div style="width:90px;font:16px monospace">XX
-          <span id="box" style="position:relative;border:6px solid">XX<br><i id="child">text</i> YY</span></div>"#);
-        let result = rt.evaluate(r#"(() => {
+        let mut rt = setup_runtime(
+            r#"<div style="width:90px;font:16px monospace">XX
+          <span id="box" style="position:relative;border:6px solid">XX<br><i id="child">text</i> YY</span></div>"#,
+        );
+        let result = rt
+            .evaluate(
+                r#"(() => {
             const pieces = box.getClientRects();
             const rect = child.getClientRects()[0];
             return [pieces.length > 1, child.offsetParent === box,
                 child.offsetLeft === Math.round(rect.left - pieces[0].left),
                 child.offsetTop === Math.round(rect.top - pieces[0].top)];
-        })()"#).unwrap();
+        })()"#,
+            )
+            .unwrap();
         assert_eq!(result, serde_json::json!([true, true, true, true]));
     }
 
     #[cfg(feature = "render")]
     #[test]
     fn fixed_offsets_follow_the_nearest_containing_block() {
-        let mut rt = setup_runtime(r#"<body style="height:3000px">
+        let mut rt = setup_runtime(
+            r#"<body style="height:3000px">
             <div id="outer" style="transform:translate(19px,23px);margin:24px;border:5px solid">
               <div id="inner" style="position:relative">
                 <div id="target" style="position:fixed;left:11px;top:29px;transform:translate(13px,17px)"></div>
               </div>
-            </div></body>"#);
-        let read = "[target.offsetParent && target.offsetParent.id, target.offsetLeft, target.offsetTop]";
+            </div></body>"#,
+        );
+        let read =
+            "[target.offsetParent && target.offsetParent.id, target.offsetLeft, target.offsetTop]";
         rt.evaluate("window.scrollTo(0, 150)").unwrap();
-        assert_eq!(rt.evaluate(read).unwrap(), serde_json::json!(["outer", 11, 29]));
+        assert_eq!(
+            rt.evaluate(read).unwrap(),
+            serde_json::json!(["outer", 11, 29])
+        );
         rt.evaluate("inner.style.contain = 'layout'").unwrap();
-        assert_eq!(rt.evaluate(read).unwrap(), serde_json::json!(["inner", 11, 29]));
+        assert_eq!(
+            rt.evaluate(read).unwrap(),
+            serde_json::json!(["inner", 11, 29])
+        );
         rt.evaluate("inner.style.contain = 'none'").unwrap();
         rt.evaluate("outer.style.transform = 'none'").unwrap();
-        assert_eq!(rt.evaluate(read).unwrap(), serde_json::json!([null, 11, 29]));
+        assert_eq!(
+            rt.evaluate(read).unwrap(),
+            serde_json::json!([null, 11, 29])
+        );
     }
 
     #[cfg(feature = "render")]
     #[test]
     fn slotted_fixed_offsets_skip_hidden_offset_parents() {
-        let mut rt = setup_runtime(r#"<body style="margin:8px;border:3px solid">
+        let mut rt = setup_runtime(
+            r#"<body style="margin:8px;border:3px solid">
             <div id="host" style="position:relative;border:11px solid">
                 <div id="child" style="position:fixed;left:10px"></div>
-            </div></body>"#);
+            </div></body>"#,
+        );
         let result = rt.evaluate(r#"(() => {
             const root = host.attachShadow({mode:'closed'});
             root.innerHTML = '<div style="position:relative;border:7px solid;padding:1px"><div style="transform:translate(0);margin:20px;border:2px solid"><slot></slot></div></div>';
@@ -27827,14 +30797,21 @@ mod tests {
     #[test]
     fn style_set_property_converts_value_once_before_comparing_and_storing() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        let result = rt.evaluate(r#"(() => {
+        let result = rt
+            .evaluate(
+                r#"(() => {
             let conversions = 0;
             document.body.style.setProperty('top', {
                 toString() { return `${++conversions * 10}px`; }
             });
             return {conversions:String(conversions), value:document.body.style.top};
-        })()"#).unwrap();
-        assert_eq!(result, serde_json::json!({"conversions":"1", "value":"10px"}));
+        })()"#,
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!({"conversions":"1", "value":"10px"})
+        );
     }
 
     // An unchanged style.setProperty rewrote the style attribute and queued a
@@ -27944,7 +30921,9 @@ mod tests {
     #[test]
     fn document_implementation_is_a_dom_implementation_interface() {
         let mut rt = setup_runtime("<!DOCTYPE html><html><body></body></html>");
-        let result = rt.evaluate(r#"(function() {
+        let result = rt
+            .evaluate(
+                r#"(function() {
             const impl = document.implementation;
             let illegal = false;
             try { new DOMImplementation(); } catch (e) { illegal = e instanceof TypeError; }
@@ -27956,23 +30935,39 @@ mod tests {
                 doc.implementation instanceof DOMImplementation,
                 doc.implementation !== impl,
                 impl.createDocumentType("html", "", "").ownerDocument === document];
-        })()"#).unwrap();
-        assert_eq!(result, serde_json::json!([
-            "function", true, true, true, "[object DOMImplementation]",
-            false, true, true, true
-        ]));
+        })()"#,
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!([
+                "function",
+                true,
+                true,
+                true,
+                "[object DOMImplementation]",
+                false,
+                true,
+                true,
+                true
+            ])
+        );
     }
 
     #[test]
     fn document_adopted_stylesheets_is_configurable() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        let result = rt.evaluate(r#"(function() {
+        let result = rt
+            .evaluate(
+                r#"(function() {
             const desc = Object.getOwnPropertyDescriptor(Document.prototype, "adoptedStyleSheets");
             Object.defineProperty(Document.prototype, "adoptedStyleSheets", {
                 get: desc.get, set: desc.set, configurable: true,
             });
             return [desc.configurable, Array.isArray(document.adoptedStyleSheets)];
-        })()"#).unwrap();
+        })()"#,
+            )
+            .unwrap();
         assert_eq!(result, serde_json::json!([true, true]));
     }
 
@@ -28118,9 +31113,13 @@ mod tests {
     #[cfg(feature = "render")]
     #[test]
     fn closed_dialog_ua_visibility_tracks_open_mutations_in_retained_styles() {
-        let mut rt = setup_runtime(r#"<!doctype html><style>dialog{width:80px;height:30px}</style>
-            <dialog id=target><div>hidden content</div></dialog>"#);
-        assert_eq!(rt.evaluate(r#"(() => {
+        let mut rt = setup_runtime(
+            r#"<!doctype html><style>dialog{width:80px;height:30px}</style>
+            <dialog id=target><div>hidden content</div></dialog>"#,
+        );
+        assert_eq!(
+            rt.evaluate(
+                r#"(() => {
             const dialog = document.getElementById('target');
             const style = getComputedStyle(dialog);
             const read = () => [style.display, dialog.getBoundingClientRect().height];
@@ -28131,9 +31130,18 @@ mod tests {
             dialog.removeAttribute('open'); result.push(read());
             dialog.style.display = 'block'; result.push(read());
             return result;
-        })()"#).unwrap(), serde_json::json!([
-            ["none",0],["block",30],["none",0],["block",30],["none",0],["block",30]
-        ]));
+        })()"#
+            )
+            .unwrap(),
+            serde_json::json!([
+                ["none", 0],
+                ["block", 30],
+                ["none", 0],
+                ["block", 30],
+                ["none", 0],
+                ["block", 30]
+            ])
+        );
     }
 
     #[test]
@@ -28247,9 +31255,23 @@ mod tests {
             }
         })()"#).unwrap();
         let store = serde_json::json!([
-            "one", "two", "alpha,beta", "two", true, 2, "beta", true, null, null, 0, true,
+            "one",
+            "two",
+            "alpha,beta",
+            "two",
+            true,
+            2,
+            "beta",
+            true,
+            null,
+            null,
+            0,
+            true,
         ]);
-        assert_eq!(result, serde_json::json!({"runs":vec![vec![store; 2]; 7], "reads":0}));
+        assert_eq!(
+            result,
+            serde_json::json!({"runs":vec![vec![store; 2]; 7], "reads":0})
+        );
     }
 
     #[test]
@@ -28276,29 +31298,66 @@ mod tests {
     #[test]
     fn web_storage_constructor_replacement_keeps_child_origin_buckets() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        let frame = crate::frame::FrameRealm::new(&mut rt, 1, 0,
-            "http://example.com/child", "<html><body>child</body></html>").unwrap();
-        assert_eq!(frame.evaluate(&mut rt, r#"(() => {
+        let frame = crate::frame::FrameRealm::new(
+            &mut rt,
+            1,
+            0,
+            "http://example.com/child",
+            "<html><body>child</body></html>",
+        )
+        .unwrap();
+        assert_eq!(
+            frame
+                .evaluate(
+                    &mut rt,
+                    r#"(() => {
             globalThis.Storage = null;
             localStorage.shared = 'child';
             sessionStorage.shared = 'same-tab';
             return [localStorage.getItem('shared'), sessionStorage.shared,
                 localStorage.constructor.name, Object.keys(localStorage)];
-        })()"#).unwrap(), serde_json::json!(["child", "same-tab", "Storage", ["shared"]]));
-        assert_eq!(rt.evaluate(r#"(() => {
+        })()"#
+                )
+                .unwrap(),
+            serde_json::json!(["child", "same-tab", "Storage", ["shared"]])
+        );
+        assert_eq!(
+            rt.evaluate(
+                r#"(() => {
             globalThis.Storage = {};
             return [localStorage.shared, sessionStorage.shared];
-        })()"#).unwrap(), serde_json::json!(["child", "same-tab"]));
-        let foreign = crate::frame::FrameRealm::new(&mut rt, 2, 0,
-            "http://foreign.test/child", "<html><body>foreign</body></html>").unwrap();
-        assert_eq!(foreign.evaluate(&mut rt, r#"(() => {
+        })()"#
+            )
+            .unwrap(),
+            serde_json::json!(["child", "same-tab"])
+        );
+        let foreign = crate::frame::FrameRealm::new(
+            &mut rt,
+            2,
+            0,
+            "http://foreign.test/child",
+            "<html><body>foreign</body></html>",
+        )
+        .unwrap();
+        assert_eq!(
+            foreign
+                .evaluate(
+                    &mut rt,
+                    r#"(() => {
             globalThis.Storage = undefined;
             const before = [localStorage.getItem('shared'), sessionStorage.getItem('shared')];
             localStorage.shared = 'foreign';
             return before;
-        })()"#).unwrap(), serde_json::json!([null, null]));
-        assert_eq!(rt.evaluate("[localStorage.shared, sessionStorage.shared]").unwrap(),
-            serde_json::json!(["child", "same-tab"]));
+        })()"#
+                )
+                .unwrap(),
+            serde_json::json!([null, null])
+        );
+        assert_eq!(
+            rt.evaluate("[localStorage.shared, sessionStorage.shared]")
+                .unwrap(),
+            serde_json::json!(["child", "same-tab"])
+        );
     }
 
     #[test]
@@ -28306,63 +31365,107 @@ mod tests {
         let mut rt = setup_runtime("<html><body></body></html>");
         rt.evaluate("(() => { globalThis.savedStores = [localStorage, sessionStorage]; globalThis.Storage = {}; return true; })()").unwrap();
         rt.set_url("data:text/html,opaque");
-        assert_eq!(rt.evaluate(r#"[
+        assert_eq!(
+            rt.evaluate(
+                r#"[
             ...['localStorage', 'sessionStorage'].map(name => () => globalThis[name]),
             ...savedStores.map(store => () => store.getItem('token')),
-        ].map(read => { try { read(); return 'allowed'; } catch (error) { return error.name; } })"#).unwrap(),
-            serde_json::json!(["SecurityError", "SecurityError", "SecurityError", "SecurityError"]));
+        ].map(read => { try { read(); return 'allowed'; } catch (error) { return error.name; } })"#
+            )
+            .unwrap(),
+            serde_json::json!([
+                "SecurityError",
+                "SecurityError",
+                "SecurityError",
+                "SecurityError"
+            ])
+        );
     }
 
     #[test]
     fn web_storage_preserves_undefined_values_and_rejects_symbol_arguments() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        assert_eq!(rt.evaluate(r#"[localStorage, sessionStorage].map(store => {
+        assert_eq!(
+            rt.evaluate(
+                r#"[localStorage, sessionStorage].map(store => {
             store.setItem('undefined', undefined);
             const errors = [() => store.setItem(Symbol('key'), 'value'),
                 () => store.setItem('symbol', Symbol('value')),
                 () => store.getItem(Symbol('key')), () => store.removeItem(Symbol('key'))]
                 .map(call => { try { call(); return null; } catch (error) { return error.name; } });
             return [store.getItem('undefined'), ...errors];
-        })"#).unwrap(), serde_json::json!([
-            ["undefined", "TypeError", "TypeError", "TypeError", "TypeError"],
-            ["undefined", "TypeError", "TypeError", "TypeError", "TypeError"]
-        ]));
+        })"#
+            )
+            .unwrap(),
+            serde_json::json!([
+                [
+                    "undefined",
+                    "TypeError",
+                    "TypeError",
+                    "TypeError",
+                    "TypeError"
+                ],
+                [
+                    "undefined",
+                    "TypeError",
+                    "TypeError",
+                    "TypeError",
+                    "TypeError"
+                ]
+            ])
+        );
     }
 
     #[test]
     fn web_storage_preserves_unpaired_utf16_and_transport_prefixes() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        assert_eq!(rt.evaluate(r#"[localStorage, sessionStorage].map(store => {
+        assert_eq!(
+            rt.evaluate(
+                r#"[localStorage, sessionStorage].map(store => {
             store.setItem('\ud800', '\udfff');
             store.setItem('\0"ordinary"', '\0"literal"');
             return [store.key(0).charCodeAt(0), store.getItem('\ud800').charCodeAt(0),
                 Object.keys(store).map(key => key.charCodeAt(0)), store.getItem('\0"ordinary"')];
-        })"#).unwrap(), serde_json::json!([
-            [55296, 57343, [55296, 0], "\0\"literal\""],
-            [55296, 57343, [55296, 0], "\0\"literal\""]
-        ]));
+        })"#
+            )
+            .unwrap(),
+            serde_json::json!([
+                [55296, 57343, [55296, 0], "\0\"literal\""],
+                [55296, 57343, [55296, 0], "\0\"literal\""]
+            ])
+        );
     }
 
     #[test]
     fn web_storage_initial_frame_inherits_the_parent_origin() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        assert_eq!(rt.evaluate(r#"(() => {
+        assert_eq!(
+            rt.evaluate(
+                r#"(() => {
             localStorage.setItem('local', 'shared');
             sessionStorage.setItem('session', 'same-tab');
             const frame = document.createElement('iframe');
             document.body.appendChild(frame);
             return [frame.contentWindow.localStorage.getItem('local'),
                 frame.contentWindow.sessionStorage.getItem('session')];
-        })()"#).unwrap(), serde_json::json!(["shared", "same-tab"]));
+        })()"#
+            )
+            .unwrap(),
+            serde_json::json!(["shared", "same-tab"])
+        );
     }
 
     #[test]
     fn web_storage_file_documents_share_the_file_origin() {
         let mut rt = setup_runtime("<html><body></body></html>");
         rt.set_url("file:///tmp/first.html");
-        rt.evaluate("localStorage.setItem('token', 'file-value')").unwrap();
+        rt.evaluate("localStorage.setItem('token', 'file-value')")
+            .unwrap();
         rt.set_url("file:///tmp/second.html");
-        assert_eq!(rt.evaluate("localStorage.getItem('token')").unwrap(), serde_json::json!("file-value"));
+        assert_eq!(
+            rt.evaluate("localStorage.getItem('token')").unwrap(),
+            serde_json::json!("file-value")
+        );
     }
 
     #[test]
@@ -28374,32 +31477,46 @@ mod tests {
             catch (error) { return error.name; }
         })"#;
         rt.set_url("https://a.test/page");
-        rt.evaluate("[localStorage, sessionStorage].forEach(store => store.setItem('token', 'a'))").unwrap();
+        rt.evaluate("[localStorage, sessionStorage].forEach(store => store.setItem('token', 'a'))")
+            .unwrap();
         assert_eq!(rt.evaluate(read).unwrap(), serde_json::json!(["a", "a"]));
         rt.set_url("https://b.test/page");
         assert_eq!(rt.evaluate(read).unwrap(), serde_json::json!([null, null]));
-        rt.evaluate("[localStorage, sessionStorage].forEach(store => store.setItem('token', 'b'))").unwrap();
+        rt.evaluate("[localStorage, sessionStorage].forEach(store => store.setItem('token', 'b'))")
+            .unwrap();
         rt.set_url("https://a.test/other#fragment");
         assert_eq!(rt.evaluate(read).unwrap(), serde_json::json!(["a", "a"]));
         rt.set_url("data:text/html,opaque");
-        assert_eq!(rt.evaluate(denied).unwrap(), serde_json::json!(["SecurityError", "SecurityError"]));
+        assert_eq!(
+            rt.evaluate(denied).unwrap(),
+            serde_json::json!(["SecurityError", "SecurityError"])
+        );
         rt.set_url("about:blank");
         rt.state.borrow_mut().inherited_origin = Some("https://a.test".into());
         assert_eq!(rt.evaluate(read).unwrap(), serde_json::json!(["a", "a"]));
         rt.state.borrow_mut().inherited_origin = Some("https://b.test".into());
         assert_eq!(rt.evaluate(read).unwrap(), serde_json::json!(["b", "b"]));
         rt.state.borrow_mut().inherited_origin = None;
-        assert_eq!(rt.evaluate(denied).unwrap(), serde_json::json!(["SecurityError", "SecurityError"]));
+        assert_eq!(
+            rt.evaluate(denied).unwrap(),
+            serde_json::json!(["SecurityError", "SecurityError"])
+        );
     }
 
     #[test]
     fn web_storage_getters_reject_opaque_origins() {
         let mut rt = setup_runtime("<html><body></body></html>");
         rt.set_url("data:text/html,opaque");
-        assert_eq!(rt.evaluate(r#"['localStorage', 'sessionStorage'].map(name => {
+        assert_eq!(
+            rt.evaluate(
+                r#"['localStorage', 'sessionStorage'].map(name => {
             try { return globalThis[name].getItem('token'); }
             catch (error) { return error.name; }
-        })"#).unwrap(), serde_json::json!(["SecurityError", "SecurityError"]));
+        })"#
+            )
+            .unwrap(),
+            serde_json::json!(["SecurityError", "SecurityError"])
+        );
     }
 
     #[test]
@@ -28450,7 +31567,8 @@ mod tests {
     #[test]
     fn test_html_to_markdown_deep_dom() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        rt.evaluate(r#"(() => {
+        rt.evaluate(
+            r#"(() => {
             let child = document.createTextNode('deep leaf');
             for (let i = 0; i < 12000; i++) {
                 const parent = document.createElement('span');
@@ -28458,14 +31576,20 @@ mod tests {
                 child = parent;
             }
             document.body.appendChild(child);
-        })()"#).unwrap();
-        assert_eq!(rt.evaluate(crate::HTML_TO_MARKDOWN_JS).unwrap(), serde_json::json!("deep leaf"));
+        })()"#,
+        )
+        .unwrap();
+        assert_eq!(
+            rt.evaluate(crate::HTML_TO_MARKDOWN_JS).unwrap(),
+            serde_json::json!("deep leaf")
+        );
     }
 
     #[test]
     fn test_html_to_markdown_deep_tables() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        rt.evaluate(r#"(() => {
+        rt.evaluate(
+            r#"(() => {
             let child = document.createTextNode('leaf');
             for (let i = 0; i < 180; i++) {
                 const table = document.createElement('table');
@@ -28477,9 +31601,14 @@ mod tests {
                 child = table;
             }
             document.body.appendChild(child);
-        })()"#).unwrap();
+        })()"#,
+        )
+        .unwrap();
         let expected = format!("{}leaf{}", "| ".repeat(180), " |".repeat(180));
-        assert_eq!(rt.evaluate(crate::HTML_TO_MARKDOWN_JS).unwrap(), serde_json::json!(expected));
+        assert_eq!(
+            rt.evaluate(crate::HTML_TO_MARKDOWN_JS).unwrap(),
+            serde_json::json!(expected)
+        );
     }
 
     #[test]
@@ -28497,15 +31626,19 @@ mod tests {
                 }}
                 document.body.appendChild(child);
             }})()"#)).unwrap();
-            assert_eq!(rt.evaluate(crate::HTML_TO_MARKDOWN_JS).unwrap(),
-                serde_json::json!("# Title\n\nHello **world**\n\n| A | B |"), "depth {depth}");
+            assert_eq!(
+                rt.evaluate(crate::HTML_TO_MARKDOWN_JS).unwrap(),
+                serde_json::json!("# Title\n\nHello **world**\n\n| A | B |"),
+                "depth {depth}"
+            );
         }
     }
 
     #[test]
     fn test_html_to_markdown_row_ignores_non_element_children() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        rt.evaluate(r#"(() => {
+        rt.evaluate(
+            r#"(() => {
             const table = document.createElement('table');
             const row = document.createElement('tr');
             row.appendChild(document.createTextNode('ignored'));
@@ -28518,14 +31651,21 @@ mod tests {
             row.appendChild(span);
             table.appendChild(row);
             document.body.appendChild(table);
-        })()"#).unwrap();
-        assert_eq!(rt.evaluate(crate::HTML_TO_MARKDOWN_JS).unwrap(), serde_json::json!("| A | B |"));
+        })()"#,
+        )
+        .unwrap();
+        assert_eq!(
+            rt.evaluate(crate::HTML_TO_MARKDOWN_JS).unwrap(),
+            serde_json::json!("| A | B |")
+        );
     }
 
     #[test]
     fn test_html_to_markdown_visits_nested_table_elements_once() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        let expected_reads = rt.evaluate(r#"(() => {
+        let expected_reads = rt
+            .evaluate(
+                r#"(() => {
             let child = document.createTextNode('leaf');
             for (let i = 0; i < 12; i++) {
                 const table = document.createElement('table');
@@ -28548,7 +31688,9 @@ mod tests {
                 }
             });
             return expected;
-        })()"#).unwrap();
+        })()"#,
+            )
+            .unwrap();
         let md = rt.evaluate(crate::HTML_TO_MARKDOWN_JS).unwrap();
         assert!(md.as_str().unwrap().contains("leaf"));
         assert_eq!(rt.evaluate("markdownChildReads").unwrap(), expected_reads);
@@ -28559,8 +31701,10 @@ mod tests {
         let mut rt = setup_runtime(
             "<html><body><table><tr><th>A</th><th>B</th></tr><tr><td>one <strong>bold</strong></td><td><a href='/two'>two</a></td></tr></table><p>tail</p></body></html>",
         );
-        assert_eq!(rt.evaluate(crate::HTML_TO_MARKDOWN_JS).unwrap(),
-            serde_json::json!("| A | B |\n| one **bold** | [two](/two) |\n\ntail"));
+        assert_eq!(
+            rt.evaluate(crate::HTML_TO_MARKDOWN_JS).unwrap(),
+            serde_json::json!("| A | B |\n| one **bold** | [two](/two) |\n\ntail")
+        );
     }
 
     #[test]
@@ -28922,7 +32066,9 @@ mod tests {
         });
         let url = format!("http://{address}/entry.js");
         let client = obscura_net::ObscuraHttpClient::with_full_options(
-            std::sync::Arc::new(obscura_net::CookieJar::new()), None, true,
+            std::sync::Arc::new(obscura_net::CookieJar::new()),
+            None,
+            true,
         );
         let mut rt = ObscuraJsRuntime::with_base_url(&format!("http://{address}/"));
         rt.set_http_client(std::sync::Arc::new(client));
@@ -28931,7 +32077,11 @@ mod tests {
         server.join().unwrap();
 
         let events = rt.take_js_network_events();
-        assert_eq!(events.len(), 1, "failed module request must remain observable");
+        assert_eq!(
+            events.len(),
+            1,
+            "failed module request must remain observable"
+        );
         let event = &events[0];
         assert_eq!(event.url, url);
         assert_eq!(event.resource_type, "Script");
@@ -28953,7 +32103,9 @@ mod tests {
         });
         let url = format!("http://{address}/entry.js");
         let client = obscura_net::ObscuraHttpClient::with_full_options(
-            std::sync::Arc::new(obscura_net::CookieJar::new()), None, true,
+            std::sync::Arc::new(obscura_net::CookieJar::new()),
+            None,
+            true,
         );
         let mut rt = ObscuraJsRuntime::with_base_url(&format!("http://{address}/"));
         rt.set_http_client(std::sync::Arc::new(client));
@@ -28961,10 +32113,16 @@ mod tests {
         server.abort();
         assert!(error.contains("timed out"), "{error}");
         let events = rt.take_js_network_events();
-        assert_eq!(events.len(), 1, "timed-out graph must not disappear from Network");
+        assert_eq!(
+            events.len(),
+            1,
+            "timed-out graph must not disappear from Network"
+        );
         assert_eq!(events[0].url, url);
         assert_eq!(events[0].error_text.as_deref(), Some("net::ERR_FAILED"));
-        assert!(rt.get_network_response_body(&events[0].request_id).is_none());
+        assert!(rt
+            .get_network_response_body(&events[0].request_id)
+            .is_none());
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -29095,11 +32253,9 @@ mod tests {
                     .unwrap()
             })
             .collect::<Vec<_>>();
-        assert!(
-            requests
+        assert!(requests
             .iter()
-                .any(|request| request.starts_with("GET /entry.js "))
-        );
+            .any(|request| request.starts_with("GET /entry.js ")));
         let child = requests
             .iter()
             .find(|request| request.starts_with("GET /child.js "))
@@ -29267,8 +32423,12 @@ mod tests {
                         .to_string();
                     let _ = requests_tx.send(path.clone());
                     let body = match path.as_str() {
-                        "/a.js" => "import { shared } from './shared.js'; export const a = shared + 'a';",
-                        "/b.js" => "import { shared } from './shared.js'; export const b = shared + 'b';",
+                        "/a.js" => {
+                            "import { shared } from './shared.js'; export const a = shared + 'a';"
+                        }
+                        "/b.js" => {
+                            "import { shared } from './shared.js'; export const b = shared + 'b';"
+                        }
                         _ => {
                             // Keep the shared dependency in flight while the
                             // other graphs reach it.
@@ -29289,7 +32449,9 @@ mod tests {
         });
         let base = format!("http://{address}");
         let client = std::sync::Arc::new(obscura_net::ObscuraHttpClient::with_full_options(
-            std::sync::Arc::new(obscura_net::CookieJar::new()), None, true,
+            std::sync::Arc::new(obscura_net::CookieJar::new()),
+            None,
+            true,
         ));
         let mut rt = ObscuraJsRuntime::with_base_url(&format!("{base}/index.html"));
         rt.set_http_client(client);
@@ -29489,25 +32651,40 @@ mod tests {
                  (globalThis.__guardedMicrotasks || 0) + 1; }}); {padding}",
         );
         for _ in 0..3 {
-            rt.execute_script_guarded("guarded-fast-script", &source).unwrap();
+            rt.execute_script_guarded("guarded-fast-script", &source)
+                .unwrap();
         }
-        assert_eq!(rt.evaluate("[__guardedCount, __guardedMicrotasks]").unwrap(),
-                   serde_json::json!([3, 3]));
-        let error = rt.execute_script_guarded(
-            "guarded-throw",
-            &format!("throw new Error('guarded-script-error'); {padding}"),
-        ).unwrap_err();
+        assert_eq!(
+            rt.evaluate("[__guardedCount, __guardedMicrotasks]")
+                .unwrap(),
+            serde_json::json!([3, 3])
+        );
+        let error = rt
+            .execute_script_guarded(
+                "guarded-throw",
+                &format!("throw new Error('guarded-script-error'); {padding}"),
+            )
+            .unwrap_err();
         assert!(error.contains("guarded-script-error"), "{error}");
-        assert_eq!(rt.evaluate("__guardedCount + 1").unwrap().as_f64(), Some(4.0));
+        assert_eq!(
+            rt.evaluate("__guardedCount + 1").unwrap().as_f64(),
+            Some(4.0)
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn zero_script_timeout_preserves_classic_execution() {
         let mut rt = ObscuraJsRuntime::new();
         rt.execute_script_with_timeout(
-            "zero-timeout", "globalThis.__zeroTimeoutRan = true;", std::time::Duration::ZERO,
-        ).unwrap();
-        assert_eq!(rt.evaluate("__zeroTimeoutRan").unwrap(), serde_json::json!(true));
+            "zero-timeout",
+            "globalThis.__zeroTimeoutRan = true;",
+            std::time::Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(
+            rt.evaluate("__zeroTimeoutRan").unwrap(),
+            serde_json::json!(true)
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -29725,17 +32902,22 @@ mod tests {
     #[cfg(feature = "render")]
     #[test]
     fn element_check_visibility_uses_flat_tree_box_presence() {
-        let mut rt = setup_runtime(r#"<details><summary id="summary">show</summary>
+        let mut rt = setup_runtime(
+            r#"<details><summary id="summary">show</summary>
             <span id="closed">closed</span></details><div id="host"><span id="unslotted">light</span></div>
             <div id="zero" style="width:0;height:0"></div><span id="empty"></span>
-            <table><tr id="row" style="display:none"><td>hidden</td></tr></table>"#);
+            <table><tr id="row" style="display:none"><td>hidden</td></tr></table>"#,
+        );
         let result = rt.evaluate(r#"(() => {
             const root = document.getElementById('host').attachShadow({mode:'open'});
             root.innerHTML = '<span id="shadow">shadow</span>';
             return ['summary','closed','unslotted','zero','empty','row'].map(id =>
                 document.getElementById(id).checkVisibility()).concat(root.getElementById('shadow').checkVisibility());
         })()"#).unwrap();
-        assert_eq!(result, serde_json::json!([true,false,false,true,true,false,true]));
+        assert_eq!(
+            result,
+            serde_json::json!([true, false, false, true, true, false, true])
+        );
     }
 
     #[cfg(feature = "render")]
@@ -29812,9 +32994,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             result,
-            serde_json::json!([
-                "function", "function", "function", "function", true, 1, true
-            ])
+            serde_json::json!(["function", "function", "function", "function", true, 1, true])
         );
     }
 
@@ -29853,7 +33033,9 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn readable_stream_error_discards_queued_chunks_after_close_requested() {
         let mut rt = setup_runtime("<div></div>");
-        let result = rt.call_function_on_for_cdp(r#"async () => {
+        let result = rt
+            .call_function_on_for_cdp(
+                r#"async () => {
             const reason = { cancelled: true };
             const results = [];
             for (const requestClose of [false, true]) {
@@ -29868,14 +33050,26 @@ mod tests {
                 results.push(await closed);
             }
             return results;
-        }"#, None, &[], true, true).await.unwrap();
-        assert_eq!(result.value, Some(serde_json::json!([true, true, true, true])));
+        }"#,
+                None,
+                &[],
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            result.value,
+            Some(serde_json::json!([true, true, true, true]))
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn readable_stream_closes_only_after_queued_chunks_are_drained() {
         let mut rt = setup_runtime("<div></div>");
-        let result = rt.call_function_on_for_cdp(r#"async () => {
+        let result = rt
+            .call_function_on_for_cdp(
+                r#"async () => {
             let controller;
             const stream = new ReadableStream({start(c) { controller = c; }});
             controller.enqueue('first'); controller.enqueue('last'); controller.close();
@@ -29892,10 +33086,20 @@ mod tests {
             controller.error('too late');
             const end = await reader.read();
             return {states, chunks:[first.value, last.value], done:end.done};
-        }"#, None, &[], true, true).await.unwrap();
-        assert_eq!(result.value, Some(serde_json::json!({
-            "states": [false, false, true], "chunks": ["first", "last"], "done": true,
-        })));
+        }"#,
+                None,
+                &[],
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            result.value,
+            Some(serde_json::json!({
+                "states": [false, false, true], "chunks": ["first", "last"], "done": true,
+            }))
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -30137,9 +33341,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             result,
-            serde_json::json!([
-                true, true, true, 1, 1, 3, "Hello", -2, 80, 1, true, "metadata"
-            ])
+            serde_json::json!([true, true, true, 1, 1, 3, "Hello", -2, 80, 1, true, "metadata"])
         );
     }
 
@@ -30250,7 +33452,8 @@ mod tests {
     #[test]
     fn inserted_classic_scripts_share_document_global_lexical_bindings() {
         let mut rt = setup_runtime("<html><head></head><body></body></html>");
-        rt.execute_script("http://example.com/parser.js", "let parserValue = 40;").unwrap();
+        rt.execute_script("http://example.com/parser.js", "let parserValue = 40;")
+            .unwrap();
         assert_eq!(rt.evaluate(r#"(() => {
             const insert = (id, code) => {
                 const script = document.createElement('script');
@@ -30285,11 +33488,14 @@ mod tests {
     fn inserted_classic_script_watchdog_leaves_the_runtime_usable() {
         let mut rt = setup_runtime("<html><head></head><body></body></html>");
         let deadline = rt.arm_watchdog(std::time::Duration::from_millis(100));
-        let _ = rt.execute_script("inserted-script-timeout", r#"(() => {
+        let _ = rt.execute_script(
+            "inserted-script-timeout",
+            r#"(() => {
             const script = document.createElement('script');
             script.textContent = 'while (true) {}'; document.head.appendChild(script);
             globalThis.afterInfiniteScript = true;
-        })()"#);
+        })()"#,
+        );
         assert!(rt.disarm_watchdog(deadline));
         assert_eq!(rt.evaluate(r#"(() => {
             const script = document.createElement('script');
@@ -30301,11 +33507,20 @@ mod tests {
     #[test]
     fn inserted_classic_script_lexical_bindings_stay_in_their_frame() {
         let mut rt = setup_runtime("<html><head></head><body></body></html>");
-        rt.execute_script("http://example.com/parser.js", "let frameValue = 'parent';").unwrap();
-        for (id, url, value) in [(1, "http://example.com/child", "same"),
-            (2, "http://foreign.test/child", "foreign")] {
-            let frame = crate::frame::FrameRealm::new(&mut rt, id, 0, url,
-                "<html><head></head><body></body></html>").unwrap();
+        rt.execute_script("http://example.com/parser.js", "let frameValue = 'parent';")
+            .unwrap();
+        for (id, url, value) in [
+            (1, "http://example.com/child", "same"),
+            (2, "http://foreign.test/child", "foreign"),
+        ] {
+            let frame = crate::frame::FrameRealm::new(
+                &mut rt,
+                id,
+                0,
+                url,
+                "<html><head></head><body></body></html>",
+            )
+            .unwrap();
             frame.execute_script(&mut rt, &format!(r#"(() => {{
                 const first = document.createElement('script');
                 first.textContent = "let frameValue = '{value}'; class FrameClass {{}}";
@@ -30314,11 +33529,18 @@ mod tests {
                 second.textContent = "globalThis.frameResult = [frameValue, typeof FrameClass, document.URL];";
                 document.head.appendChild(second);
             }})()"#)).unwrap();
-            assert_eq!(frame.evaluate(&mut rt, "globalThis.frameResult || null").unwrap(),
-                serde_json::json!([value, "function", url]));
+            assert_eq!(
+                frame
+                    .evaluate(&mut rt, "globalThis.frameResult || null")
+                    .unwrap(),
+                serde_json::json!([value, "function", url])
+            );
         }
-        assert_eq!(rt.evaluate("[frameValue, typeof FrameClass, typeof frameResult]").unwrap(),
-            serde_json::json!(["parent", "undefined", "undefined"]));
+        assert_eq!(
+            rt.evaluate("[frameValue, typeof FrameClass, typeof frameResult]")
+                .unwrap(),
+            serde_json::json!(["parent", "undefined", "undefined"])
+        );
     }
 
     #[test]
@@ -30566,11 +33788,14 @@ mod tests {
             document.close();
             return {order, added, sameTable: document.getElementById('table') === table};
         "#).unwrap();
-        assert_eq!(result, serde_json::json!({
-            "order": ["outside", "B", "tail", "TABLE", "P"],
-            "added": ["outside", "B", "tail", "P"],
-            "sameTable": true,
-        }));
+        assert_eq!(
+            result,
+            serde_json::json!({
+                "order": ["outside", "B", "tail", "TABLE", "P"],
+                "added": ["outside", "B", "tail", "P"],
+                "sameTable": true,
+            })
+        );
     }
 
     #[test]
@@ -30590,16 +33815,20 @@ mod tests {
             document.close();
             return {first, second, sameText, sameTable: document.getElementById('table') === table};
         "#).unwrap();
-        assert_eq!(result, serde_json::json!({
-            "first": "outside", "second": "outsidemore", "sameText": true, "sameTable": true,
-        }));
+        assert_eq!(
+            result,
+            serde_json::json!({
+                "first": "outside", "second": "outsidemore", "sameText": true, "sameTable": true,
+            })
+        );
     }
 
     #[test]
     fn document_write_foster_parenting_uses_the_live_anchor_parent() {
         for moved in [false, true] {
             let mut rt = setup_runtime("<html><body></body></html>");
-            rt.evaluate(&format!("globalThis.moveWrittenTable = {moved}")).unwrap();
+            rt.evaluate(&format!("globalThis.moveWrittenTable = {moved}"))
+                .unwrap();
             let result = rt.evaluate(r#"
                 var scriptTestSetup = true;
                 document.open();
@@ -30625,10 +33854,17 @@ mod tests {
                 document.close();
                 return {order, added, error, sameTable: moveWrittenTable ? parent.lastChild === table : table.parentNode === null};
             "#).unwrap();
-            let order = if moved { vec!["outside", "TABLE"] } else { vec!["outside"] };
-            assert_eq!(result, serde_json::json!({
-                "order": order, "added": ["outside"], "error": null, "sameTable": true,
-            }));
+            let order = if moved {
+                vec!["outside", "TABLE"]
+            } else {
+                vec!["outside"]
+            };
+            assert_eq!(
+                result,
+                serde_json::json!({
+                    "order": order, "added": ["outside"], "error": null, "sameTable": true,
+                })
+            );
         }
     }
 
@@ -30643,7 +33879,10 @@ mod tests {
             globalThis.__currentScriptNid = 0;
             return Array.from(document.body.childNodes, node => node.nodeType === 3 ? node.data : node.nodeName);
         "#).unwrap();
-        assert_eq!(result, serde_json::json!(["SCRIPT", "outside", "TABLE", "P"]));
+        assert_eq!(
+            result,
+            serde_json::json!(["SCRIPT", "outside", "TABLE", "P"])
+        );
     }
 
     // WebIDL puts interface operations on the interface prototype with
@@ -30739,7 +33978,9 @@ mod tests {
 
     #[test]
     fn mutation_observer_attribute_filter_is_per_target_and_preserves_child_lists() {
-        let mut rt = setup_runtime("<html><body><div id='root'><span id='child'></span></div></body></html>");
+        let mut rt = setup_runtime(
+            "<html><body><div id='root'><span id='child'></span></div></body></html>",
+        );
         let result = rt.evaluate(r#"(() => {
             const root = document.getElementById('root');
             const child = document.getElementById('child');
@@ -30761,16 +34002,20 @@ mod tests {
             for (const observer of [filtered, empty, all]) observer.disconnect();
             return result;
         })()"#).unwrap();
-        assert_eq!(result, serde_json::json!({
-            "filtered": ["data-state", "data-state", "title", "childList"],
-            "empty": ["childList"],
-            "all": ["style", "data-state", "data-state", "title", "class"]
-        }));
+        assert_eq!(
+            result,
+            serde_json::json!({
+                "filtered": ["data-state", "data-state", "title", "childList"],
+                "empty": ["childList"],
+                "all": ["style", "data-state", "data-state", "title", "class"]
+            })
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn mutation_observer_attribute_filter_does_not_feed_back_style_writes() {
-        let mut rt = setup_runtime("<html><body><div id='tabs'><span id='tab'></span></div></body></html>");
+        let mut rt =
+            setup_runtime("<html><body><div id='tabs'><span id='tab'></span></div></body></html>");
         rt.evaluate(r#"(() => {
             const tabs = document.getElementById('tabs');
             globalThis.indicatorUpdates = 0;
@@ -30918,17 +34163,24 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn window_rejection_handlers_are_delivered_once() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        rt.execute_script("rejection-handlers", r#"
+        rt.execute_script(
+            "rejection-handlers",
+            r#"
             globalThis.__rejectionEvents = [];
             onunhandledrejection = () => __rejectionEvents.push('unhandled');
             onrejectionhandled = () => __rejectionEvents.push('handled');
             globalThis.__rejected = Promise.reject('probe');
-        "#).unwrap();
+        "#,
+        )
+        .unwrap();
         rt.run_event_loop_bounded(100).await.unwrap();
-        rt.execute_script("handle-rejection", "__rejected.catch(() => {});").unwrap();
+        rt.execute_script("handle-rejection", "__rejected.catch(() => {});")
+            .unwrap();
         rt.run_event_loop_bounded(100).await.unwrap();
-        assert_eq!(rt.evaluate("__rejectionEvents").unwrap(),
-            serde_json::json!(["unhandled", "handled"]));
+        assert_eq!(
+            rt.evaluate("__rejectionEvents").unwrap(),
+            serde_json::json!(["unhandled", "handled"])
+        );
     }
 
     /// #699: an unhandled rejection from a failed dynamic import is page-local
@@ -31030,11 +34282,8 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target = format!("http://{}/data", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
-            while let Ok(Ok((mut stream, _))) = tokio::time::timeout(
-                std::time::Duration::from_millis(500),
-                listener.accept(),
-            )
-            .await
+            while let Ok(Ok((mut stream, _))) =
+                tokio::time::timeout(std::time::Duration::from_millis(500), listener.accept()).await
             {
                 let mut buffer = [0u8; 4096];
                 stream.read(&mut buffer).await.unwrap();

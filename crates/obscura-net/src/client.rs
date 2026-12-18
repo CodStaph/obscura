@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
@@ -9,7 +9,7 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, USER_AGENT};
 use reqwest::redirect::Policy;
 use reqwest::{Client, Method};
-use tokio::sync::{RwLock, watch};
+use tokio::sync::{watch, RwLock};
 use url::Url;
 
 use crate::cookies::{same_site, CookieJar, SameSiteContext};
@@ -97,7 +97,9 @@ fn parse_proxy_url(proxy: &str) -> Result<Url, ObscuraNetError> {
     }
     .map_err(|_| ObscuraNetError::InvalidProxy("expected a proxy host and optional port"))?;
     if !is_supported_proxy_scheme(url.scheme()) {
-        return Err(ObscuraNetError::InvalidProxy("expected an HTTP, HTTPS, or SOCKS proxy"));
+        return Err(ObscuraNetError::InvalidProxy(
+            "expected an HTTP, HTTPS, or SOCKS proxy",
+        ));
     }
     if url.host().is_none() {
         return Err(ObscuraNetError::InvalidProxy("missing proxy host"));
@@ -112,7 +114,9 @@ fn parse_proxy_url(proxy: &str) -> Result<Url, ObscuraNetError> {
         .build();
     let destination = "http://example.invalid/".parse().expect("valid HTTP URI");
     if matcher.intercept(&destination).is_none() {
-        return Err(ObscuraNetError::InvalidProxy("rejected by the HTTP proxy matcher"));
+        return Err(ObscuraNetError::InvalidProxy(
+            "rejected by the HTTP proxy matcher",
+        ));
     }
     Ok(url)
 }
@@ -196,7 +200,11 @@ impl Response {
 /// `Set-Cookie` is the exception (RFC 6265 forbids folding it): it is captured
 /// individually by the cookie jar via `get_all`, so the map keeps it only as a
 /// presence signal and last-wins there is fine.
-pub(crate) fn merge_response_header(map: &mut HashMap<String, String>, name: String, value: String) {
+pub(crate) fn merge_response_header(
+    map: &mut HashMap<String, String>,
+    name: String,
+    value: String,
+) {
     if name == "set-cookie" {
         map.insert(name, value);
         return;
@@ -226,6 +234,9 @@ pub enum ResourceType {
     Font,
     Xhr,
     Fetch,
+    /// Service Worker scripts: fetched with no-cors semantics (no Origin
+    /// header), MIME-gated to JavaScript.
+    ServiceWorkerScript,
     Other,
 }
 
@@ -300,6 +311,7 @@ impl ResourceRequest {
             ResourceType::Script
             | ResourceType::Stylesheet
             | ResourceType::Image
+            | ResourceType::ServiceWorkerScript
             | ResourceType::Other => RequestMode::NoCors,
         };
         let credentials = match resource_type {
@@ -307,6 +319,7 @@ impl ResourceRequest {
             | ResourceType::Script
             | ResourceType::Stylesheet
             | ResourceType::Image
+            | ResourceType::ServiceWorkerScript
             | ResourceType::Other => RequestCredentials::Include,
             ResourceType::Font | ResourceType::Xhr | ResourceType::Fetch => {
                 RequestCredentials::SameOrigin
@@ -320,7 +333,9 @@ impl ResourceRequest {
             credentials,
             max_response_bytes: match resource_type {
                 ResourceType::Stylesheet | ResourceType::Font => 16 * 1024 * 1024,
-                ResourceType::Script | ResourceType::Other => 32 * 1024 * 1024,
+                ResourceType::Script | ResourceType::ServiceWorkerScript | ResourceType::Other => {
+                    32 * 1024 * 1024
+                }
                 ResourceType::Document
                 | ResourceType::Image
                 | ResourceType::Xhr
@@ -363,6 +378,8 @@ impl ResourceRequest {
             ResourceType::Image => "image",
             ResourceType::Font => "font",
             ResourceType::Xhr | ResourceType::Fetch | ResourceType::Other => "empty",
+            // Service Worker scripts carry no destination.
+            ResourceType::ServiceWorkerScript => "empty",
         }
     }
 
@@ -376,6 +393,7 @@ impl ResourceRequest {
             | ResourceType::Font
             | ResourceType::Xhr
             | ResourceType::Fetch
+            | ResourceType::ServiceWorkerScript
             | ResourceType::Other => "*/*",
         }
     }
@@ -440,11 +458,7 @@ pub(crate) fn serialized_request_origin(
         .unwrap_or_else(|| "null".to_string())
 }
 
-pub(crate) fn redirect_taints_origin(
-    request: &ResourceRequest,
-    current: &Url,
-    next: &Url,
-) -> bool {
+pub(crate) fn redirect_taints_origin(request: &ResourceRequest, current: &Url, next: &Url) -> bool {
     current.origin() != next.origin()
         && request
             .initiator
@@ -491,9 +505,7 @@ pub(crate) fn validate_cors_response(
             target, allow_origin, serialized_origin
         )));
     }
-    if request.credentials == RequestCredentials::Include
-        && allow_credentials != Some("true")
-    {
+    if request.credentials == RequestCredentials::Include && allow_credentials != Some("true") {
         return Err(ObscuraNetError::Cors(format!(
             "credentialed response from {} requires Access-Control-Allow-Credentials: true",
             target
@@ -509,7 +521,11 @@ pub(crate) fn response_too_large(url: &Url, limit: usize) -> ObscuraNetError {
     }
 }
 
-pub(crate) fn request_fetch_site(request: &ResourceRequest, target: &Url, redirect_tainted: bool) -> &'static str {
+pub(crate) fn request_fetch_site(
+    request: &ResourceRequest,
+    target: &Url,
+    redirect_tainted: bool,
+) -> &'static str {
     let Some(initiator) = request.initiator.as_ref() else {
         return "none";
     };
@@ -524,7 +540,10 @@ pub(crate) fn request_fetch_site(request: &ResourceRequest, target: &Url, redire
 }
 
 pub(crate) fn request_origin_header<'a>(
-    request: &ResourceRequest, target: &Url, serialized_origin: &'a str, method_is_safe: bool,
+    request: &ResourceRequest,
+    target: &Url,
+    serialized_origin: &'a str,
+    method_is_safe: bool,
 ) -> Option<&'a str> {
     if cors_required(request, target) {
         return Some(serialized_origin);
@@ -532,7 +551,11 @@ pub(crate) fn request_origin_header<'a>(
     if request.mode != RequestMode::Navigate || method_is_safe || request.initiator.is_none() {
         return None;
     }
-    if request.initiator.as_ref().is_some_and(|source| source.scheme() == "https" && target.scheme() == "http") {
+    if request
+        .initiator
+        .as_ref()
+        .is_some_and(|source| source.scheme() == "https" && target.scheme() == "http")
+    {
         Some("null")
     } else {
         Some(serialized_origin)
@@ -707,13 +730,18 @@ impl ResolvedHosts {
     /// same host overwrites, so the value tracks the address the pool would
     /// dial now.
     pub fn record(&self, host: &str, ip: IpAddr) {
-        self.hosts.lock().expect("resolved hosts poisoned")
+        self.hosts
+            .lock()
+            .expect("resolved hosts poisoned")
             .insert(host.to_ascii_lowercase(), ip);
     }
 
     pub fn lookup(&self, host: &str) -> Option<IpAddr> {
-        self.hosts.lock().expect("resolved hosts poisoned")
-            .get(&host.to_ascii_lowercase()).copied()
+        self.hosts
+            .lock()
+            .expect("resolved hosts poisoned")
+            .get(&host.to_ascii_lowercase())
+            .copied()
     }
 }
 
@@ -735,7 +763,10 @@ pub struct SsrfGuardResolver {
 
 impl SsrfGuardResolver {
     pub fn new(allow_private: bool, resolved: Arc<ResolvedHosts>) -> Self {
-        Self { allow_private, resolved }
+        Self {
+            allow_private,
+            resolved,
+        }
     }
 }
 
@@ -755,7 +786,8 @@ impl Resolve for SsrfGuardResolver {
                         "SSRF blocked: '{}' resolves to forbidden address {}",
                         host,
                         bad.ip()
-                    )).into());
+                    ))
+                    .into());
                 }
             }
             // Record the address the pool dials so CDP can report the peer
@@ -839,7 +871,9 @@ pub(crate) fn url_host_ip(host: &str) -> Option<IpAddr> {
 pub(crate) fn resolve_proxy_peer(proxy: &Url) -> Option<IpAddr> {
     let host = proxy.host_str()?;
     let port = proxy.port().unwrap_or(80);
-    (host, port).to_socket_addrs().ok()?
+    (host, port)
+        .to_socket_addrs()
+        .ok()?
         .next()
         .map(|socket_addr| socket_addr.ip())
 }
@@ -913,9 +947,10 @@ fn response_header_value<'a>(
             url, name
         )));
     }
-    first.to_str().map(Some).map_err(|_| {
-        ObscuraNetError::Cors(format!("{} returned an invalid {} header", url, name))
-    })
+    first
+        .to_str()
+        .map(Some)
+        .map_err(|_| ObscuraNetError::Cors(format!("{} returned an invalid {} header", url, name)))
 }
 
 fn validate_reqwest_cors_response(
@@ -927,16 +962,9 @@ fn validate_reqwest_cors_response(
     if !cors_required(request, target) {
         return Ok(());
     }
-    let allow_origin = response_header_value(
-        headers,
-        "access-control-allow-origin",
-        target,
-    )?;
-    let allow_credentials = response_header_value(
-        headers,
-        "access-control-allow-credentials",
-        target,
-    )?;
+    let allow_origin = response_header_value(headers, "access-control-allow-origin", target)?;
+    let allow_credentials =
+        response_header_value(headers, "access-control-allow-credentials", target)?;
     validate_cors_response(
         request,
         target,
@@ -974,7 +1002,9 @@ pub async fn read_reqwest_body_limited(
     limit: usize,
 ) -> Result<Vec<u8>, ObscuraNetError> {
     let mut body = Vec::new();
-    read_reqwest_body_into(response, url, limit, &mut body).await.map_err(|failure| failure.error)?;
+    read_reqwest_body_into(response, url, limit, &mut body)
+        .await
+        .map_err(|failure| failure.error)?;
     Ok(body)
 }
 
@@ -984,7 +1014,12 @@ pub(crate) struct BodyReadFailure {
 }
 
 impl BodyReadFailure {
-    pub(crate) fn failed(error: ObscuraNetError) -> Self { Self { error, timeout: false } }
+    pub(crate) fn failed(error: ObscuraNetError) -> Self {
+        Self {
+            error,
+            timeout: false,
+        }
+    }
 }
 
 async fn read_reqwest_body_into(
@@ -993,18 +1028,17 @@ async fn read_reqwest_body_into(
     limit: usize,
     body: &mut Vec<u8>,
 ) -> Result<(), BodyReadFailure> {
-    reject_oversized_content_length(response.headers(), url, limit).map_err(BodyReadFailure::failed)?;
+    reject_oversized_content_length(response.headers(), url, limit)
+        .map_err(BodyReadFailure::failed)?;
     let capacity = response
         .content_length()
         .and_then(|length| usize::try_from(length).ok())
         .unwrap_or(0)
         .min(limit);
     body.reserve_exact(capacity);
-    while let Some(chunk) = response.chunk().await.map_err(|error| {
-        BodyReadFailure {
-            timeout: error.is_timeout(),
-            error: ObscuraNetError::Network(format!("Failed to read body: {}", error_chain(&error))),
-        }
+    while let Some(chunk) = response.chunk().await.map_err(|error| BodyReadFailure {
+        timeout: error.is_timeout(),
+        error: ObscuraNetError::Network(format!("Failed to read body: {}", error_chain(&error))),
     })? {
         if chunk.len() > limit.saturating_sub(body.len()) {
             return Err(BodyReadFailure::failed(response_too_large(url, limit)));
@@ -1076,7 +1110,9 @@ struct ResourceLoaderState {
     shared_fetches: HashMap<ResourceCacheKey, SharedFetchSender>,
 }
 
-fn lock_resource_loader(loader: &Mutex<ResourceLoaderState>) -> MutexGuard<'_, ResourceLoaderState> {
+fn lock_resource_loader(
+    loader: &Mutex<ResourceLoaderState>,
+) -> MutexGuard<'_, ResourceLoaderState> {
     loop {
         match loader.lock() {
             Ok(state) => return state,
@@ -1113,7 +1149,9 @@ struct SharedFetchLeader<'a> {
 
 impl SharedFetchLeader<'_> {
     fn finish(mut self, outcome: SharedFetchOutcome) {
-        lock_resource_loader(self.loader).shared_fetches.remove(&self.key);
+        lock_resource_loader(self.loader)
+            .shared_fetches
+            .remove(&self.key);
         let _ = self.sender.send(Some(outcome));
         self.finished = true;
     }
@@ -1124,7 +1162,9 @@ impl Drop for SharedFetchLeader<'_> {
         if self.finished {
             return;
         }
-        lock_resource_loader(self.loader).shared_fetches.remove(&self.key);
+        lock_resource_loader(self.loader)
+            .shared_fetches
+            .remove(&self.key);
         let _ = self.sender.send(Some(SharedFetchOutcome::RetryUncoalesced));
     }
 }
@@ -1208,7 +1248,11 @@ fn response_cache_lifetime_with_clock(
             }
             if name.eq_ignore_ascii_case("max-age") {
                 let value = value?;
-                let value = if value.starts_with('"') { value.strip_prefix('"')?.strip_suffix('"')? } else { value };
+                let value = if value.starts_with('"') {
+                    value.strip_prefix('"')?.strip_suffix('"')?
+                } else {
+                    value
+                };
                 if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
                     return None;
                 }
@@ -1234,7 +1278,11 @@ const HEURISTIC_FRESHNESS_CAP: Duration = Duration::from_secs(24 * 60 * 60);
 /// freshness lifetime. Browsers use 10% of the time since Last-Modified, so
 /// servers that send only Last-Modified for static files (common on older
 /// stacks) do not get every script re-downloaded on each navigation.
-fn heuristic_cache_lifetime(response: &Response, now: u64, response_delay: Duration) -> Option<Duration> {
+fn heuristic_cache_lifetime(
+    response: &Response,
+    now: u64,
+    response_delay: Duration,
+) -> Option<Duration> {
     // Heuristically cacheable 2xx codes (RFC 9110 15.1).
     if !matches!(response.status, 200 | 203 | 204 | 206) {
         return None;
@@ -1250,7 +1298,8 @@ fn heuristic_cache_lifetime(response: &Response, now: u64, response_delay: Durat
         Some(value) => crate::cookies::parse_http_date(value).ok()?,
         None => now,
     };
-    let lifetime = Duration::from_secs(date.checked_sub(last_modified)? / 10).min(HEURISTIC_FRESHNESS_CAP);
+    let lifetime =
+        Duration::from_secs(date.checked_sub(last_modified)? / 10).min(HEURISTIC_FRESHNESS_CAP);
     // Freshness is measured from origin generation/validation, not cache insertion.
     let age = match response.header("age") {
         Some(value) => value.parse::<u64>().ok()?,
@@ -1275,7 +1324,14 @@ pub(crate) fn chrome_client_hints(ua: &str) -> (String, String) {
         .unwrap_or(145);
     const GREASE_CHARS: [char; 11] = [' ', '(', ':', '-', '.', '/', ')', ';', '=', '?', '_'];
     const GREASE_VER: [&str; 3] = ["8", "99", "24"];
-    const PERMS: [[usize; 3]; 6] = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+    const PERMS: [[usize; 3]; 6] = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
     let grease_brand = format!(
         "Not{}A{}Brand",
         GREASE_CHARS[major % 11],
@@ -1341,7 +1397,11 @@ impl ObscuraHttpClient {
     /// resolver recorded for the URL's host. None for `file://` and other
     /// non-network schemes.
     pub fn remote_ip_for(&self, url: &Url) -> Option<IpAddr> {
-        if let Some(proxy) = self.proxy_url.as_deref().and_then(|proxy| Url::parse(proxy).ok()) {
+        if let Some(proxy) = self
+            .proxy_url
+            .as_deref()
+            .and_then(|proxy| Url::parse(proxy).ok())
+        {
             return *self.proxy_peer.get_or_init(|| resolve_proxy_peer(&proxy));
         }
         if let Some(ip) = url.host_str().and_then(url_host_ip) {
@@ -1359,34 +1419,39 @@ impl ObscuraHttpClient {
     }
 
     async fn get_client(&self) -> Result<&Client, ObscuraNetError> {
-        self.client.get_or_try_init(|| async {
-            let proxy = self.proxy_url.as_deref().map(reqwest_proxy).transpose()?;
-            let mut builder = Client::builder()
-                .redirect(Policy::none())
-                .timeout(self.timeout)
-                .danger_accept_invalid_certs(false)
-                // Read a folded header line (obs-fold) as browsers do instead of
-                // failing the response.
-                .http1_allow_obsolete_multiline_headers_in_responses(true)
-                // SSRF guard: reject hostnames that resolve to a private/loopback IP.
-                .dns_resolver(Arc::new(SsrfGuardResolver::new(self.allow_private_network, Arc::clone(&self.resolved))));
+        self.client
+            .get_or_try_init(|| async {
+                let proxy = self.proxy_url.as_deref().map(reqwest_proxy).transpose()?;
+                let mut builder = Client::builder()
+                    .redirect(Policy::none())
+                    .timeout(self.timeout)
+                    .danger_accept_invalid_certs(false)
+                    // Read a folded header line (obs-fold) as browsers do instead of
+                    // failing the response.
+                    .http1_allow_obsolete_multiline_headers_in_responses(true)
+                    // SSRF guard: reject hostnames that resolve to a private/loopback IP.
+                    .dns_resolver(Arc::new(SsrfGuardResolver::new(
+                        self.allow_private_network,
+                        Arc::clone(&self.resolved),
+                    )));
 
-            if std::env::var_os("SSL_CERT_FILE").is_some()
-                || std::env::var_os("SSL_CERT_DIR").is_some()
-            {
-                for certificate in configured_root_certificates() {
-                    builder = builder.add_root_certificate(certificate.clone());
+                if std::env::var_os("SSL_CERT_FILE").is_some()
+                    || std::env::var_os("SSL_CERT_DIR").is_some()
+                {
+                    for certificate in configured_root_certificates() {
+                        builder = builder.add_root_certificate(certificate.clone());
+                    }
                 }
-            }
 
-            if let Some(proxy) = proxy {
-                builder = builder.proxy(proxy);
-            }
+                if let Some(proxy) = proxy {
+                    builder = builder.proxy(proxy);
+                }
 
-            builder
-                .build()
-                .map_err(|err| ObscuraNetError::Network(format!("failed to build HTTP client: {err}")))
-        }).await
+                builder.build().map_err(|err| {
+                    ObscuraNetError::Network(format!("failed to build HTTP client: {err}"))
+                })
+            })
+            .await
     }
 
     /// Clone the request client owned by this browser context.
@@ -1419,11 +1484,13 @@ impl ObscuraHttpClient {
         url: &Url,
         callbacks: Option<&CallbackRegistry>,
     ) -> Result<Response, ObscuraNetError> {
-        self.fetch_with_method(Method::GET, url, None, callbacks).await
+        self.fetch_with_method(Method::GET, url, None, callbacks)
+            .await
     }
 
     pub async fn post_form(&self, url: &Url, body: &str) -> Result<Response, ObscuraNetError> {
-        self.fetch_with_method(Method::POST, url, Some(body.as_bytes().to_vec()), None).await
+        self.fetch_with_method(Method::POST, url, Some(body.as_bytes().to_vec()), None)
+            .await
     }
 
     /// `post_form` variant of `fetch_with_callbacks`.
@@ -1470,13 +1537,18 @@ impl ObscuraHttpClient {
 
     /// Continue an intercepted subresource with request-local overrides.
     pub async fn fetch_resource_request_with_callbacks(
-        &self, url: &Url, request: ResourceRequest, method: &str,
-        body: Option<Vec<u8>>, headers: Option<HashMap<String, String>>,
+        &self,
+        url: &Url,
+        request: ResourceRequest,
+        method: &str,
+        body: Option<Vec<u8>>,
+        headers: Option<HashMap<String, String>>,
         callbacks: Option<&CallbackRegistry>,
     ) -> Result<Response, ObscuraNetError> {
         let method = Method::from_bytes(method.as_bytes())
             .map_err(|error| ObscuraNetError::Network(error.to_string()))?;
-        self.fetch_request_uncached(method, url, body, callbacks, request, headers).await
+        self.fetch_request_uncached(method, url, body, callbacks, request, headers)
+            .await
     }
 
     async fn resource_cache_key(
@@ -1640,7 +1712,9 @@ impl ObscuraHttpClient {
                             .and_then(|lifetime| Instant::now().checked_add(lifetime));
                         if let Some(expiry) = expiry {
                             lock_resource_loader(&self.resource_loader).cache.insert(
-                                cache_key, response.clone(), expiry,
+                                cache_key,
+                                response.clone(),
+                                expiry,
                             );
                             SharedFetchOutcome::Cacheable(response.clone())
                         } else {
@@ -1686,33 +1760,49 @@ impl ObscuraHttpClient {
         callbacks: Option<&CallbackRegistry>,
         request: ResourceRequest,
     ) -> Result<Response, ObscuraNetError> {
-        self.fetch_request_uncached(initial_method, url, initial_body, callbacks, request, None).await
+        self.fetch_request_uncached(initial_method, url, initial_body, callbacks, request, None)
+            .await
     }
 
     /// A navigation continued by an interceptor uses request-local overrides.
     pub async fn fetch_navigation_request(
-        &self, url: &Url, method: &str, body: Option<Vec<u8>>,
-        headers: Option<HashMap<String, String>>, callbacks: Option<&CallbackRegistry>,
+        &self,
+        url: &Url,
+        method: &str,
+        body: Option<Vec<u8>>,
+        headers: Option<HashMap<String, String>>,
+        callbacks: Option<&CallbackRegistry>,
     ) -> Result<Response, ObscuraNetError> {
-        self.fetch_navigation_request_from_document(url, method, body, headers, None, callbacks).await
+        self.fetch_navigation_request_from_document(url, method, body, headers, None, callbacks)
+            .await
     }
 
     /// Fetch a navigation with an optional owning document, retaining it across redirects.
     pub async fn fetch_navigation_request_from_document(
-        &self, url: &Url, method: &str, body: Option<Vec<u8>>,
-        headers: Option<HashMap<String, String>>, initiator: Option<&Url>,
+        &self,
+        url: &Url,
+        method: &str,
+        body: Option<Vec<u8>>,
+        headers: Option<HashMap<String, String>>,
+        initiator: Option<&Url>,
         callbacks: Option<&CallbackRegistry>,
     ) -> Result<Response, ObscuraNetError> {
         let method = Method::from_bytes(method.as_bytes())
             .map_err(|error| ObscuraNetError::Network(error.to_string()))?;
-        let request = initiator.map(ResourceRequest::navigation_from_document)
+        let request = initiator
+            .map(ResourceRequest::navigation_from_document)
             .unwrap_or_else(ResourceRequest::navigation);
-        self.fetch_request_uncached(method, url, body, callbacks, request, headers).await
+        self.fetch_request_uncached(method, url, body, callbacks, request, headers)
+            .await
     }
 
     async fn fetch_request_uncached(
-        &self, initial_method: Method, url: &Url, initial_body: Option<Vec<u8>>,
-        callbacks: Option<&CallbackRegistry>, request: ResourceRequest,
+        &self,
+        initial_method: Method,
+        url: &Url,
+        initial_body: Option<Vec<u8>>,
+        callbacks: Option<&CallbackRegistry>,
+        request: ResourceRequest,
         mut request_headers: Option<HashMap<String, String>>,
     ) -> Result<Response, ObscuraNetError> {
         validate_url(url, self.allow_private_network)?;
@@ -1749,7 +1839,10 @@ impl ObscuraHttpClient {
         // total and thus followed only 19 (WPT redirect-count: 20 must pass).
         let max_redirects = 20;
         let mut redirect_tainted = false;
-        let mut referrer = request.referrer.clone().or_else(|| request.initiator.clone());
+        let mut referrer = request
+            .referrer
+            .clone()
+            .or_else(|| request.initiator.clone());
         let mut request_callback_fired = false;
 
         for _redirect_count in 0..=max_redirects {
@@ -1757,7 +1850,10 @@ impl ObscuraHttpClient {
             let request_info = RequestInfo {
                 url: current_url.clone(),
                 method: method.to_string(),
-                headers: match request_headers.as_ref() { Some(headers) => headers.clone(), None => self.extra_headers.read().await.clone() },
+                headers: match request_headers.as_ref() {
+                    Some(headers) => headers.clone(),
+                    None => self.extra_headers.read().await.clone(),
+                },
                 resource_type: request.resource_type.clone(),
             };
 
@@ -1795,14 +1891,20 @@ impl ObscuraHttpClient {
                 HeaderValue::from_str(&sec_ch_ua)
                     .unwrap_or_else(|_| HeaderValue::from_static("\"Not:A-Brand\";v=\"99\", \"Google Chrome\";v=\"145\", \"Chromium\";v=\"145\"")),
             );
-            headers.insert(HeaderName::from_static("sec-ch-ua-mobile"), HeaderValue::from_static("?0"));
+            headers.insert(
+                HeaderName::from_static("sec-ch-ua-mobile"),
+                HeaderValue::from_static("?0"),
+            );
             headers.insert(
                 HeaderName::from_static("sec-ch-ua-platform"),
                 HeaderValue::from_str(&sec_ch_ua_platform)
                     .unwrap_or_else(|_| HeaderValue::from_static("\"Windows\"")),
             );
             if request.mode == RequestMode::Navigate {
-                headers.insert(HeaderName::from_static("upgrade-insecure-requests"), HeaderValue::from_static("1"));
+                headers.insert(
+                    HeaderName::from_static("upgrade-insecure-requests"),
+                    HeaderValue::from_static("1"),
+                );
             }
             headers.insert(USER_AGENT, HeaderValue::from_str(&ua).unwrap_or_else(|_| {
                 HeaderValue::from_static("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36")
@@ -1813,14 +1915,21 @@ impl ObscuraHttpClient {
             );
             headers.insert(
                 HeaderName::from_static("sec-fetch-site"),
-                HeaderValue::from_static(request_fetch_site(&request, &current_url, redirect_tainted)),
+                HeaderValue::from_static(request_fetch_site(
+                    &request,
+                    &current_url,
+                    redirect_tainted,
+                )),
             );
             headers.insert(
                 HeaderName::from_static("sec-fetch-mode"),
                 HeaderValue::from_static(request.mode.header_value()),
             );
             if request.mode == RequestMode::Navigate {
-                headers.insert(HeaderName::from_static("sec-fetch-user"), HeaderValue::from_static("?1"));
+                headers.insert(
+                    HeaderName::from_static("sec-fetch-user"),
+                    HeaderValue::from_static("?1"),
+                );
             }
             headers.insert(
                 HeaderName::from_static("sec-fetch-dest"),
@@ -1876,7 +1985,8 @@ impl ObscuraHttpClient {
                         }
                         tracing::debug!(
                             "Cookie header invalid chars, filtered {} -> {} bytes",
-                            cookie_header.len(), filtered.len(),
+                            cookie_header.len(),
+                            filtered.len(),
                         );
                     }
                 }
@@ -1894,17 +2004,27 @@ impl ObscuraHttpClient {
             }
             // Origin is a forbidden browser request header. Keep it derived
             // from the initiator even when callers supplied extra headers.
-            if let Some(origin) = request_origin_header(&request, &current_url, &request_origin, matches!(method, Method::GET | Method::HEAD)) {
-                let value = HeaderValue::from_str(origin)
-                    .map_err(|error| ObscuraNetError::Network(format!("Invalid request origin: {error}")))?;
+            if let Some(origin) = request_origin_header(
+                &request,
+                &current_url,
+                &request_origin,
+                matches!(method, Method::GET | Method::HEAD),
+            ) {
+                let value = HeaderValue::from_str(origin).map_err(|error| {
+                    ObscuraNetError::Network(format!("Invalid request origin: {error}"))
+                })?;
                 headers.insert(reqwest::header::ORIGIN, value);
             } else {
                 headers.remove(reqwest::header::ORIGIN);
             }
 
             drop(extra_headers);
-            let default_form_type = method == Method::POST && !headers.contains_key(reqwest::header::CONTENT_TYPE);
-            let mut req_builder = self.get_client().await?.request(method.clone(), current_url.as_str())
+            let default_form_type =
+                method == Method::POST && !headers.contains_key(reqwest::header::CONTENT_TYPE);
+            let mut req_builder = self
+                .get_client()
+                .await?
+                .request(method.clone(), current_url.as_str())
                 .headers(headers);
 
             if let Some(ref b) = body {
@@ -1970,10 +2090,14 @@ impl ObscuraHttpClient {
                     })?;
                     validate_url(&next_url, self.allow_private_network)?;
                     validate_request_mode(&request, &next_url)?;
-                    referrer = referer.as_deref().map(Url::parse).transpose()
-                        .map_err(|error| ObscuraNetError::Network(format!("Invalid redirect referrer: {error}")))?;
-                    redirect_tainted |=
-                        redirect_taints_origin(&request, &current_url, &next_url);
+                    referrer = referer
+                        .as_deref()
+                        .map(Url::parse)
+                        .transpose()
+                        .map_err(|error| {
+                            ObscuraNetError::Network(format!("Invalid redirect referrer: {error}"))
+                        })?;
+                    redirect_tainted |= redirect_taints_origin(&request, &current_url, &next_url);
                     if next_url.origin() != current_url.origin() {
                         if let Some(headers) = request_headers.as_mut() {
                             headers.retain(|name, _| !name.eq_ignore_ascii_case("authorization"));
@@ -1981,14 +2105,26 @@ impl ObscuraHttpClient {
                     }
                     redirects.push(current_url.clone());
                     current_url = next_url;
-                    if ((status == reqwest::StatusCode::MOVED_PERMANENTLY || status == reqwest::StatusCode::FOUND) && method == Method::POST)
-                        || (status == reqwest::StatusCode::SEE_OTHER && method != Method::GET && method != Method::HEAD)
+                    if ((status == reqwest::StatusCode::MOVED_PERMANENTLY
+                        || status == reqwest::StatusCode::FOUND)
+                        && method == Method::POST)
+                        || (status == reqwest::StatusCode::SEE_OTHER
+                            && method != Method::GET
+                            && method != Method::HEAD)
                     {
                         method = Method::GET;
                         body = None;
                         if let Some(headers) = request_headers.as_mut() {
-                            headers.retain(|name, _| !matches!(name.to_ascii_lowercase().as_str(),
-                                "content-type" | "content-encoding" | "content-language" | "content-location" | "content-length"));
+                            headers.retain(|name, _| {
+                                !matches!(
+                                    name.to_ascii_lowercase().as_str(),
+                                    "content-type"
+                                        | "content-encoding"
+                                        | "content-language"
+                                        | "content-location"
+                                        | "content-length"
+                                )
+                            });
                         }
                     }
                     continue;
@@ -2002,10 +2138,20 @@ impl ObscuraHttpClient {
                 body: Vec::new(),
                 redirected_from: redirects,
             };
-            let mut captured = document_request.response(response, method.as_str(), referer.as_deref().unwrap_or(""));
+            let mut captured = document_request.response(
+                response,
+                method.as_str(),
+                referer.as_deref().unwrap_or(""),
+            );
             let read = {
                 let response = captured.get_mut();
-                read_reqwest_body_into(resp, &response.url, request.max_response_bytes, &mut response.body).await
+                read_reqwest_body_into(
+                    resp,
+                    &response.url,
+                    request.max_response_bytes,
+                    &mut response.body,
+                )
+                .await
             };
             if let Err(failure) = read {
                 captured.failed(failure.timeout);
@@ -2071,11 +2217,17 @@ pub(crate) fn error_chain(error: &dyn std::error::Error) -> String {
 }
 
 // Keep a resolver's policy refusal typed through transport error wrappers.
-pub(crate) fn request_error(url: &Url, error: &(dyn std::error::Error + 'static)) -> ObscuraNetError {
+pub(crate) fn request_error(
+    url: &Url,
+    error: &(dyn std::error::Error + 'static),
+) -> ObscuraNetError {
     let text = format!("{}: {}", url, error_chain(error));
     let mut cause = Some(error);
     while let Some(error) = cause {
-        if matches!(error.downcast_ref::<ObscuraNetError>(), Some(ObscuraNetError::Blocked(_))) {
+        if matches!(
+            error.downcast_ref::<ObscuraNetError>(),
+            Some(ObscuraNetError::Blocked(_))
+        ) {
             return ObscuraNetError::Blocked(text);
         }
         cause = error.source();
@@ -2110,12 +2262,16 @@ mod document_progress_tests;
 
 #[cfg(test)]
 mod resource_cache_tests {
-    use super::{ResourceCache, ResourceCacheKey, ResourceType, RequestMode,
-        RequestCredentials, Response, RESOURCE_CACHE_MAX_ENTRIES};
     use super::{lock_resource_loader, ResourceLoaderState, SharedFetchLeader, SharedFetchOutcome};
-    use super::{response_cache_lifetime, response_cache_lifetime_with_clock, HEURISTIC_FRESHNESS_CAP};
+    use super::{
+        response_cache_lifetime, response_cache_lifetime_with_clock, HEURISTIC_FRESHNESS_CAP,
+    };
+    use super::{
+        RequestCredentials, RequestMode, ResourceCache, ResourceCacheKey, ResourceType, Response,
+        RESOURCE_CACHE_MAX_ENTRIES,
+    };
     use std::collections::HashMap;
-    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
     use tokio::sync::watch;
@@ -2197,32 +2353,50 @@ mod resource_cache_tests {
         {
             let mut state = loader.lock().unwrap();
             state.cache.insert(cached.clone(), response, expiry);
-            state.shared_fetches.insert(aborted.clone(), aborted_sender.clone());
-            state.shared_fetches.insert(survivor.clone(), survivor_sender.clone());
+            state
+                .shared_fetches
+                .insert(aborted.clone(), aborted_sender.clone());
+            state
+                .shared_fetches
+                .insert(survivor.clone(), survivor_sender.clone());
         }
 
         let unwound = catch_unwind(AssertUnwindSafe(|| {
             let _leader = SharedFetchLeader {
-                loader: &loader, key: aborted.clone(), sender: aborted_sender, finished: false,
+                loader: &loader,
+                key: aborted.clone(),
+                sender: aborted_sender,
+                finished: false,
             };
             let mut state = loader.lock().unwrap();
             state.cache.insertion_order.clear();
             panic!("injected cache mutation failure");
         }));
         assert!(unwound.is_err());
-        assert!(matches!(&*aborted_receiver.borrow(), Some(SharedFetchOutcome::RetryUncoalesced)));
+        assert!(matches!(
+            &*aborted_receiver.borrow(),
+            Some(SharedFetchOutcome::RetryUncoalesced)
+        ));
         {
             let mut state = loader.lock().unwrap();
             assert!(state.cache.get(&cached).is_none());
             assert!(!state.shared_fetches.contains_key(&aborted));
             assert!(state.shared_fetches.contains_key(&survivor));
-            state.cache.insert(survivor.clone(), survivor_response.clone(), expiry);
+            state
+                .cache
+                .insert(survivor.clone(), survivor_response.clone(), expiry);
         }
         let leader = SharedFetchLeader {
-            loader: &loader, key: survivor.clone(), sender: survivor_sender, finished: false,
+            loader: &loader,
+            key: survivor.clone(),
+            sender: survivor_sender,
+            finished: false,
         };
         leader.finish(SharedFetchOutcome::Cacheable(survivor_response));
-        assert!(matches!(&*survivor_receiver.borrow(), Some(SharedFetchOutcome::Cacheable(_))));
+        assert!(matches!(
+            &*survivor_receiver.borrow(),
+            Some(SharedFetchOutcome::Cacheable(_))
+        ));
         let mut state = lock_resource_loader(&loader);
         assert!(state.shared_fetches.is_empty());
         assert_eq!(state.cache.get(&survivor).unwrap().body, [1]);
@@ -2252,20 +2426,35 @@ mod resource_cache_tests {
     #[test]
     fn last_modified_without_explicit_expiry_gets_a_tenth_of_its_age() {
         // 3 days 21 h 1 min 46 s (334906 s) since Last-Modified: a tenth is 33490 s.
-        let response = heuristic_test_response(200, &[
-            ("date", "Fri, 06 Nov 2026 08:59:06 GMT"),
-            ("last-modified", "Mon, 02 Nov 2026 11:57:20 GMT"),
-        ]);
-        assert_eq!(cache_lifetime_at_fixture_time(&response), Some(Duration::from_secs(33490)));
+        let response = heuristic_test_response(
+            200,
+            &[
+                ("date", "Fri, 06 Nov 2026 08:59:06 GMT"),
+                ("last-modified", "Mon, 02 Nov 2026 11:57:20 GMT"),
+            ],
+        );
+        assert_eq!(
+            cache_lifetime_at_fixture_time(&response),
+            Some(Duration::from_secs(33490))
+        );
     }
 
     #[test]
     fn heuristic_lifetime_is_capped_and_respects_explicit_directives() {
-        let old = [("date", "Fri, 06 Nov 2026 08:59:06 GMT"), ("last-modified", "Mon, 01 Jan 2018 00:00:00 GMT")];
-        assert_eq!(cache_lifetime_at_fixture_time(&heuristic_test_response(200, &old)), Some(HEURISTIC_FRESHNESS_CAP));
+        let old = [
+            ("date", "Fri, 06 Nov 2026 08:59:06 GMT"),
+            ("last-modified", "Mon, 01 Jan 2018 00:00:00 GMT"),
+        ];
+        assert_eq!(
+            cache_lifetime_at_fixture_time(&heuristic_test_response(200, &old)),
+            Some(HEURISTIC_FRESHNESS_CAP)
+        );
         // A directive without max-age (public, private) still allows the heuristic.
         let with_public = [old[0], old[1], ("cache-control", "public")];
-        assert_eq!(cache_lifetime_at_fixture_time(&heuristic_test_response(200, &with_public)), Some(HEURISTIC_FRESHNESS_CAP));
+        assert_eq!(
+            cache_lifetime_at_fixture_time(&heuristic_test_response(200, &with_public)),
+            Some(HEURISTIC_FRESHNESS_CAP)
+        );
         for blocked in [
             vec![old[0], old[1], ("cache-control", "no-cache")],
             vec![old[0], old[1], ("cache-control", "no-store")],
@@ -2277,13 +2466,26 @@ mod resource_cache_tests {
             vec![old[0], ("last-modified", "not a date")],
             vec![old[0]],
         ] {
-            assert_eq!(cache_lifetime_at_fixture_time(&heuristic_test_response(200, &blocked)), None, "{blocked:?}");
+            assert_eq!(
+                cache_lifetime_at_fixture_time(&heuristic_test_response(200, &blocked)),
+                None,
+                "{blocked:?}"
+            );
         }
-        assert_eq!(cache_lifetime_at_fixture_time(&heuristic_test_response(201, &old)), None);
-        assert_eq!(cache_lifetime_at_fixture_time(&heuristic_test_response(404, &old)), None);
+        assert_eq!(
+            cache_lifetime_at_fixture_time(&heuristic_test_response(201, &old)),
+            None
+        );
+        assert_eq!(
+            cache_lifetime_at_fixture_time(&heuristic_test_response(404, &old)),
+            None
+        );
         // Explicit max-age still wins over the heuristic.
         let explicit = [old[0], old[1], ("cache-control", "max-age=60")];
-        assert_eq!(cache_lifetime_at_fixture_time(&heuristic_test_response(200, &explicit)), Some(Duration::from_secs(60)));
+        assert_eq!(
+            cache_lifetime_at_fixture_time(&heuristic_test_response(200, &explicit)),
+            Some(Duration::from_secs(60))
+        );
     }
 
     #[test]
@@ -2301,11 +2503,18 @@ mod resource_cache_tests {
             "no-cache=\"X-Version\"",
             "No-Cache = \"X-Version, X-Other\"",
         ] {
-            let response = heuristic_test_response(200, &[
-                ("last-modified", "Mon, 01 Jan 2018 00:00:00 GMT"),
-                ("cache-control", directive),
-            ]);
-            assert_eq!(response_cache_lifetime(&response, Duration::ZERO), None, "{directive}");
+            let response = heuristic_test_response(
+                200,
+                &[
+                    ("last-modified", "Mon, 01 Jan 2018 00:00:00 GMT"),
+                    ("cache-control", directive),
+                ],
+            );
+            assert_eq!(
+                response_cache_lifetime(&response, Duration::ZERO),
+                None,
+                "{directive}"
+            );
         }
     }
 
@@ -2323,10 +2532,7 @@ mod resource_cache_tests {
                 ("date", "Tuesday, 02-Jan-18 00:00:00 GMT"),
                 ("last-modified", old),
             ],
-            vec![
-                ("date", "Tue Jan  2 00:00:00 2018"),
-                ("last-modified", old),
-            ],
+            vec![("date", "Tue Jan  2 00:00:00 2018"), ("last-modified", old)],
         ] {
             assert_eq!(
                 response_cache_lifetime(&heuristic_test_response(200, &headers), Duration::ZERO),
@@ -2338,11 +2544,14 @@ mod resource_cache_tests {
 
     #[test]
     fn remaining_heuristic_freshness_accounts_for_age_and_transport_delay() {
-        let response = heuristic_test_response(200, &[
-            ("date", "Fri, 06 Nov 2026 08:59:06 GMT"),
-            ("last-modified", "Mon, 02 Nov 2026 11:57:20 GMT"),
-            ("age", "1000"),
-        ]);
+        let response = heuristic_test_response(
+            200,
+            &[
+                ("date", "Fri, 06 Nov 2026 08:59:06 GMT"),
+                ("last-modified", "Mon, 02 Nov 2026 11:57:20 GMT"),
+                ("age", "1000"),
+            ],
+        );
         let now = crate::cookies::parse_http_date("Fri, 06 Nov 2026 08:59:06 GMT").unwrap();
         let delay = Duration::from_millis(200);
         assert_eq!(
@@ -2358,7 +2567,6 @@ mod resource_cache_tests {
             None,
         );
     }
-
 }
 
 #[cfg(test)]
@@ -2366,15 +2574,15 @@ mod ssrf_tests {
     use super::{
         is_forbidden_ip, merge_response_header, request_fetch_site, request_referrer, validate_url,
         CallbackRegistry, ObscuraHttpClient, ObscuraNetError, RequestCredentials, RequestMode,
-        ResourceRequest, ResourceType, Response, ResolvedHosts, SsrfGuardResolver,
+        ResolvedHosts, ResourceRequest, ResourceType, Response, SsrfGuardResolver,
     };
     use crate::cookies::CookieJar;
     use reqwest::dns::{Name, Resolve};
     use std::collections::HashMap;
     use std::net::IpAddr;
     use std::str::FromStr;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
     use std::time::Duration;
     use url::Url;
 
@@ -2514,8 +2722,8 @@ mod ssrf_tests {
     fn public_ipv6_is_allowed() {
         for s in [
             "2606:4700:4700::1111", // Cloudflare DNS
-            "3ffe::1",               // below 3fff::/20
-            "3fff:1000::1",          // above 3fff:fff::/20
+            "3ffe::1",              // below 3fff::/20
+            "3fff:1000::1",         // above 3fff:fff::/20
         ] {
             assert!(!is_forbidden_ip(ip(s)), "{s} should be allowed");
         }
@@ -2524,13 +2732,13 @@ mod ssrf_tests {
     #[test]
     fn ipv6_translation_cannot_hide_forbidden_ipv4() {
         for s in [
-            "2002:7f00:1::",       // 6to4 loopback
-            "2002:a9fe:a9fe::",    // 6to4 link-local metadata
-            "2002:6464:64c8::",    // 6to4 CGNAT metadata
-            "64:ff9b::7f00:1",     // NAT64 loopback
-            "64:ff9b::a9fe:a9fe",  // NAT64 link-local metadata
-            "64:ff9b::6464:64c8",  // NAT64 CGNAT metadata
-            "64:ff9b:1::1",        // local-use translation prefix
+            "2002:7f00:1::",      // 6to4 loopback
+            "2002:a9fe:a9fe::",   // 6to4 link-local metadata
+            "2002:6464:64c8::",   // 6to4 CGNAT metadata
+            "64:ff9b::7f00:1",    // NAT64 loopback
+            "64:ff9b::a9fe:a9fe", // NAT64 link-local metadata
+            "64:ff9b::6464:64c8", // NAT64 CGNAT metadata
+            "64:ff9b:1::1",       // local-use translation prefix
         ] {
             assert!(is_forbidden_ip(ip(s)), "{s} should be forbidden");
         }
@@ -2558,11 +2766,11 @@ mod ssrf_tests {
     #[test]
     fn native_non_global_ipv6_ranges_are_forbidden() {
         for s in [
-            "100::1",       // discard-only
-            "2001:db8::1",  // documentation
-            "3fff::1",      // documentation
-            "ff02::1",      // link-local multicast
-            "ff0e::1",      // global-scope multicast
+            "100::1",      // discard-only
+            "2001:db8::1", // documentation
+            "3fff::1",     // documentation
+            "ff02::1",     // link-local multicast
+            "ff0e::1",     // global-scope multicast
         ] {
             assert!(is_forbidden_ip(ip(s)), "{s} should be forbidden");
         }
@@ -2571,8 +2779,13 @@ mod ssrf_tests {
     #[test]
     fn private_network_denials_have_a_blocked_error_kind() {
         for text in ["http://127.0.0.1/", "http://localhost/", "http://[::1]/"] {
-            assert!(matches!(validate_url(&Url::parse(text).unwrap(), false),
-                Err(ObscuraNetError::Blocked(_))), "{text}");
+            assert!(
+                matches!(
+                    validate_url(&Url::parse(text).unwrap(), false),
+                    Err(ObscuraNetError::Blocked(_))
+                ),
+                "{text}"
+            );
         }
     }
 
@@ -2594,10 +2807,25 @@ mod ssrf_tests {
         }
         for blocked in [true, false] {
             let client = ObscuraHttpClient::new();
-            client.client.set(reqwest::Client::builder().no_proxy()
-                .dns_resolver(Arc::new(Resolver(blocked))).build().unwrap()).unwrap();
-            let error = client.fetch(&Url::parse("http://policy.example.test/").unwrap()).await.unwrap_err();
-            assert_eq!(matches!(error, ObscuraNetError::Blocked(_)), blocked, "{error}");
+            client
+                .client
+                .set(
+                    reqwest::Client::builder()
+                        .no_proxy()
+                        .dns_resolver(Arc::new(Resolver(blocked)))
+                        .build()
+                        .unwrap(),
+                )
+                .unwrap();
+            let error = client
+                .fetch(&Url::parse("http://policy.example.test/").unwrap())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                matches!(error, ObscuraNetError::Blocked(_)),
+                blocked,
+                "{error}"
+            );
         }
     }
 
@@ -2607,16 +2835,10 @@ mod ssrf_tests {
         assert!(validate_url(&Url::parse("http://0.0.0.0:8080/").unwrap(), false).is_err());
         assert!(validate_url(&Url::parse("http://127.0.0.1/").unwrap(), false).is_err());
         assert!(validate_url(&Url::parse("http://example.com/").unwrap(), false).is_ok());
-        assert!(
-            validate_url(&Url::parse("http://[64:ff9b::7f00:1]/").unwrap(), false).is_err()
-        );
-        assert!(
-            validate_url(&Url::parse("http://[2002:a9fe:a9fe::]/").unwrap(), false).is_err()
-        );
+        assert!(validate_url(&Url::parse("http://[64:ff9b::7f00:1]/").unwrap(), false).is_err());
+        assert!(validate_url(&Url::parse("http://[2002:a9fe:a9fe::]/").unwrap(), false).is_err());
         assert!(validate_url(&Url::parse("http://192.0.0.9/").unwrap(), false).is_ok());
-        assert!(
-            validate_url(&Url::parse("http://[64:ff9b::808:808]/").unwrap(), false).is_ok()
-        );
+        assert!(validate_url(&Url::parse("http://[64:ff9b::808:808]/").unwrap(), false).is_ok());
         // The allow flag bypasses the guard (local-dev escape hatch).
         assert!(validate_url(&Url::parse("http://127.0.0.1/").unwrap(), true).is_ok());
     }
@@ -2640,15 +2862,9 @@ mod ssrf_tests {
         assert_eq!(font.destination(), "font");
         assert_eq!(font.accept(), "*/*");
 
-        assert!(image.sends_credentials_to(
-            &Url::parse("https://cdn.example/image.png").unwrap()
-        ));
-        assert!(font.sends_credentials_to(
-            &Url::parse("https://app.example/font.woff2").unwrap()
-        ));
-        assert!(!font.sends_credentials_to(
-            &Url::parse("https://cdn.example/font.woff2").unwrap()
-        ));
+        assert!(image.sends_credentials_to(&Url::parse("https://cdn.example/image.png").unwrap()));
+        assert!(font.sends_credentials_to(&Url::parse("https://app.example/font.woff2").unwrap()));
+        assert!(!font.sends_credentials_to(&Url::parse("https://cdn.example/font.woff2").unwrap()));
 
         let module = ResourceRequest::module_script(&document, &document);
         assert_eq!(module.resource_type, ResourceType::Script);
@@ -2656,12 +2872,8 @@ mod ssrf_tests {
         assert_eq!(module.credentials, RequestCredentials::SameOrigin);
         assert_eq!(module.destination(), "script");
         assert_eq!(module.accept(), "*/*");
-        assert!(module.sends_credentials_to(
-            &Url::parse("https://app.example/chunk.js").unwrap()
-        ));
-        assert!(!module.sends_credentials_to(
-            &Url::parse("https://cdn.example/chunk.js").unwrap()
-        ));
+        assert!(module.sends_credentials_to(&Url::parse("https://app.example/chunk.js").unwrap()));
+        assert!(!module.sends_credentials_to(&Url::parse("https://cdn.example/chunk.js").unwrap()));
     }
 
     #[test]
@@ -2672,8 +2884,14 @@ mod ssrf_tests {
         let cross_origin = Url::parse("https://cdn.example/image.png").unwrap();
         let downgrade = Url::parse("http://cdn.example/image.png").unwrap();
 
-        assert_eq!(request_fetch_site(&request, &same_origin, false), "same-origin");
-        assert_eq!(request_fetch_site(&request, &cross_origin, false), "cross-site");
+        assert_eq!(
+            request_fetch_site(&request, &same_origin, false),
+            "same-origin"
+        );
+        assert_eq!(
+            request_fetch_site(&request, &cross_origin, false),
+            "cross-site"
+        );
         assert_eq!(
             request_referrer(Some(&source), &same_origin).as_deref(),
             Some("https://app.example/path?q=1")
@@ -2710,9 +2928,16 @@ mod ssrf_tests {
                     request.extend_from_slice(&buffer[..read]);
                     if let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
                         let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
-                        let length = head.lines().find_map(|line| line.strip_prefix("content-length:")
-                            .map(|value| value.trim().parse::<usize>().unwrap())).unwrap_or(0);
-                        if request.len() >= end + 4 + length { break; }
+                        let length = head
+                            .lines()
+                            .find_map(|line| {
+                                line.strip_prefix("content-length:")
+                                    .map(|value| value.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap_or(0);
+                        if request.len() >= end + 4 + length {
+                            break;
+                        }
                     }
                 }
                 let _ = request_tx.send(String::from_utf8_lossy(&request).into_owned());
@@ -2741,7 +2966,8 @@ mod ssrf_tests {
     async fn assert_image_negotiates_supported_format(stealth: bool) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let target = Url::parse(&format!("http://{}/image", listener.local_addr().unwrap())).unwrap();
+        let target =
+            Url::parse(&format!("http://{}/image", listener.local_addr().unwrap())).unwrap();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut request = Vec::new();
@@ -2752,33 +2978,51 @@ mod ssrf_tests {
                 request.extend_from_slice(&buffer[..read]);
             }
             let request = String::from_utf8(request).unwrap().to_ascii_lowercase();
-            let accept = request.lines().find_map(|line| line.strip_prefix("accept:")).unwrap();
-            let ranges: Vec<_> = accept.split(',').map(|part| part.split(';').next().unwrap().trim()).collect();
+            let accept = request
+                .lines()
+                .find_map(|line| line.strip_prefix("accept:"))
+                .unwrap();
+            let ranges: Vec<_> = accept
+                .split(',')
+                .map(|part| part.split(';').next().unwrap().trim())
+                .collect();
             // This server prefers AVIF when allowed, with PNG as its supported fallback.
-            let mime = if ranges.iter().any(|range| ["image/avif", "image/*", "*/*"].contains(range)) {
+            let mime = if ranges
+                .iter()
+                .any(|range| ["image/avif", "image/*", "*/*"].contains(range))
+            {
                 "image/avif"
             } else if ranges.contains(&"image/png") {
                 "image/png"
             } else {
                 "application/octet-stream"
             };
-            stream.write_all(ok_response(&format!("Content-Type: {mime}\r\n"), "image").as_bytes()).await.unwrap();
+            stream
+                .write_all(ok_response(&format!("Content-Type: {mime}\r\n"), "image").as_bytes())
+                .await
+                .unwrap();
         });
         let request = ResourceRequest::subresource(ResourceType::Image, &target);
         let jar = Arc::new(CookieJar::new());
         #[cfg(feature = "stealth")]
         let response = if stealth {
             crate::StealthHttpClient::with_proxy(jar, None, true)
-                .fetch_resource_with_callbacks(&target, request, None).await.unwrap()
+                .fetch_resource_with_callbacks(&target, request, None)
+                .await
+                .unwrap()
         } else {
             ObscuraHttpClient::with_full_options(jar, None, true)
-                .fetch_resource_with_callbacks(&target, request, None).await.unwrap()
+                .fetch_resource_with_callbacks(&target, request, None)
+                .await
+                .unwrap()
         };
         #[cfg(not(feature = "stealth"))]
         let response = {
             assert!(!stealth);
             ObscuraHttpClient::with_full_options(jar, None, true)
-                .fetch_resource_with_callbacks(&target, request, None).await.unwrap()
+                .fetch_resource_with_callbacks(&target, request, None)
+                .await
+                .unwrap()
         };
         server.await.unwrap();
         assert_eq!(response.content_type(), Some("image/png"));
@@ -2796,37 +3040,57 @@ mod ssrf_tests {
     }
 
     async fn form_navigation_probe(
-        stealth: bool, target: &Url, source: Option<&Url>, method: &str,
-        body: Option<Vec<u8>>, jar: Arc<CookieJar>,
+        stealth: bool,
+        target: &Url,
+        source: Option<&Url>,
+        method: &str,
+        body: Option<Vec<u8>>,
+        jar: Arc<CookieJar>,
     ) -> Response {
         let headers = Some([("Origin".into(), "http://forged.example".into())].into());
         #[cfg(feature = "stealth")]
         if stealth {
             return crate::StealthHttpClient::with_proxy(jar, None, true)
                 .fetch_navigation_request_from_document(target, method, body, headers, source, None)
-                .await.unwrap();
+                .await
+                .unwrap();
         }
         assert!(!stealth);
         ObscuraHttpClient::with_full_options(jar, None, true)
             .fetch_navigation_request_from_document(target, method, body, headers, source, None)
-            .await.unwrap()
+            .await
+            .unwrap()
     }
 
     async fn assert_form_navigation_metadata_and_redirects(stealth: bool) {
-        let (target, mut received) = http_fixture(vec![ok_response("", "posted"), ok_response("", "direct")]).await;
+        let (target, mut received) =
+            http_fixture(vec![ok_response("", "posted"), ok_response("", "direct")]).await;
         let source = target.join("/source?keep=1#fragment").unwrap();
         let jar = Arc::new(CookieJar::new());
         jar.set_cookie("confirm=fixture; Path=/; SameSite=Strict", &source);
-        form_navigation_probe(stealth, &target, Some(&source), "POST",
-            Some(b"confirm=a%2Bb&same=first&same=second".to_vec()), jar.clone()).await;
+        form_navigation_probe(
+            stealth,
+            &target,
+            Some(&source),
+            "POST",
+            Some(b"confirm=a%2Bb&same=first&same=second".to_vec()),
+            jar.clone(),
+        )
+        .await;
         let request = received.recv().await.unwrap();
         let (headers, body) = request.split_once("\r\n\r\n").unwrap();
         let headers = headers.to_ascii_lowercase();
         assert!(headers.starts_with("post /resource http/1.1"));
         assert!(headers.contains("sec-fetch-site: same-origin\r\n"));
         assert!(headers.contains("sec-fetch-mode: navigate\r\n"));
-        assert!(headers.contains(&format!("origin: {}\r\n", source.origin().ascii_serialization())));
-        assert!(headers.contains(&format!("referer: {}/source?keep=1\r\n", source.origin().ascii_serialization())));
+        assert!(headers.contains(&format!(
+            "origin: {}\r\n",
+            source.origin().ascii_serialization()
+        )));
+        assert!(headers.contains(&format!(
+            "referer: {}/source?keep=1\r\n",
+            source.origin().ascii_serialization()
+        )));
         assert!(headers.contains("cookie: confirm=fixture\r\n"));
         assert!(headers.contains("content-type: application/x-www-form-urlencoded\r\n"));
         assert_eq!(body, "confirm=a%2Bb&same=first&same=second");
@@ -2836,14 +3100,25 @@ mod ssrf_tests {
         assert!(!direct.contains("\r\norigin:"));
         assert!(!direct.contains("\r\nreferer:"));
 
-        let (target, mut received) = http_fixture(vec![redirect_to_self(), ok_response("", "arrived")]).await;
+        let (target, mut received) =
+            http_fixture(vec![redirect_to_self(), ok_response("", "arrived")]).await;
         let source = target.join("/form").unwrap();
-        form_navigation_probe(stealth, &target, Some(&source), "POST",
-            Some(b"field=unchanged".to_vec()), Arc::new(CookieJar::new())).await;
+        form_navigation_probe(
+            stealth,
+            &target,
+            Some(&source),
+            "POST",
+            Some(b"field=unchanged".to_vec()),
+            Arc::new(CookieJar::new()),
+        )
+        .await;
         let post = received.recv().await.unwrap().to_ascii_lowercase();
         assert!(post.starts_with("post "));
         assert!(post.contains("sec-fetch-site: same-origin\r\n"));
-        assert!(post.contains(&format!("origin: {}\r\n", source.origin().ascii_serialization())));
+        assert!(post.contains(&format!(
+            "origin: {}\r\n",
+            source.origin().ascii_serialization()
+        )));
         let get = received.recv().await.unwrap().to_ascii_lowercase();
         assert!(get.starts_with("get "));
         assert!(get.contains("sec-fetch-site: same-origin\r\n"));
@@ -2860,7 +3135,15 @@ mod ssrf_tests {
         let jar = Arc::new(CookieJar::new());
         jar.set_cookie("strict=private; Path=/; SameSite=Strict", &target);
         jar.set_cookie("lax=private; Path=/; SameSite=Lax", &target);
-        form_navigation_probe(stealth, &target, Some(&source), "POST", Some(b"field=unchanged".to_vec()), jar).await;
+        form_navigation_probe(
+            stealth,
+            &target,
+            Some(&source),
+            "POST",
+            Some(b"field=unchanged".to_vec()),
+            jar,
+        )
+        .await;
         for _ in 0..2 {
             let request = received.recv().await.unwrap().to_ascii_lowercase();
             assert!(request.starts_with("post "));
@@ -2873,21 +3156,38 @@ mod ssrf_tests {
     }
 
     async fn assert_form_navigation_cross_origin_return_taints_metadata(stealth: bool) {
-        let (final_target, mut final_received) = http_fixture(vec![ok_response("", "arrived")]).await;
+        let (final_target, mut final_received) =
+            http_fixture(vec![ok_response("", "arrived")]).await;
         let redirect = format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: {final_target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         let (other_origin, mut other_received) = http_fixture(vec![redirect]).await;
         let source = final_target.join("/form?private=1#fragment").unwrap();
-        form_navigation_probe(stealth, &other_origin, Some(&source), "POST",
-            Some(b"field=unchanged".to_vec()), Arc::new(CookieJar::new())).await;
+        form_navigation_probe(
+            stealth,
+            &other_origin,
+            Some(&source),
+            "POST",
+            Some(b"field=unchanged".to_vec()),
+            Arc::new(CookieJar::new()),
+        )
+        .await;
         let first = other_received.recv().await.unwrap().to_ascii_lowercase();
-        assert!(first.contains(&format!("origin: {}\r\n", source.origin().ascii_serialization())));
+        assert!(first.contains(&format!(
+            "origin: {}\r\n",
+            source.origin().ascii_serialization()
+        )));
         assert!(first.contains("sec-fetch-site: cross-site\r\n"));
-        assert!(first.contains(&format!("referer: {}/\r\n", source.origin().ascii_serialization())));
+        assert!(first.contains(&format!(
+            "referer: {}/\r\n",
+            source.origin().ascii_serialization()
+        )));
         let returned = final_received.recv().await.unwrap().to_ascii_lowercase();
         assert!(returned.starts_with("post "));
         assert!(returned.contains("origin: null\r\n"));
         assert!(returned.contains("sec-fetch-site: cross-site\r\n"));
-        assert!(returned.contains(&format!("referer: {}/\r\n", source.origin().ascii_serialization())));
+        assert!(returned.contains(&format!(
+            "referer: {}/\r\n",
+            source.origin().ascii_serialization()
+        )));
         assert!(!returned.contains("private=1"));
         assert!(returned.ends_with("\r\n\r\nfield=unchanged"));
     }
@@ -2964,7 +3264,10 @@ mod ssrf_tests {
             .fetch(&target)
             .await
             .expect_err("the 21st redirect must be too many");
-        assert!(matches!(err, ObscuraNetError::TooManyRedirects(_)), "got {err:?}");
+        assert!(
+            matches!(err, ObscuraNetError::TooManyRedirects(_)),
+            "got {err:?}"
+        );
     }
 
     #[tokio::test]
@@ -3120,11 +3423,7 @@ mod ssrf_tests {
     #[tokio::test]
     async fn accept_language_override_reaches_the_wire() {
         let (target, mut received) = http_fixture(vec![ok_response("", "ok")]).await;
-        let client = ObscuraHttpClient::with_full_options(
-            Arc::new(CookieJar::new()),
-            None,
-            true,
-        );
+        let client = ObscuraHttpClient::with_full_options(Arc::new(CookieJar::new()), None, true);
         client.set_accept_language("de-DE,de;q=0.9").await;
 
         client.fetch(&target).await.unwrap();
@@ -3143,11 +3442,7 @@ mod ssrf_tests {
         let advertised = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n";
         let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\nabcd\r\n4\r\nefgh\r\n0\r\n\r\n";
         let (target, _) = http_fixture(vec![advertised.to_string(), chunked.to_string()]).await;
-        let client = ObscuraHttpClient::with_full_options(
-            Arc::new(CookieJar::new()),
-            None,
-            true,
-        );
+        let client = ObscuraHttpClient::with_full_options(Arc::new(CookieJar::new()), None, true);
         let initiator = target.clone();
         let request = ResourceRequest::subresource(ResourceType::Image, &initiator)
             .with_max_response_bytes(6);
@@ -3329,11 +3624,8 @@ mod ssrf_tests {
     #[tokio::test]
     async fn transport_timeout_returns_active_requests_to_zero() {
         let (target, started) = hanging_fixture().await;
-        let mut client = ObscuraHttpClient::with_full_options(
-            Arc::new(CookieJar::new()),
-            None,
-            true,
-        );
+        let mut client =
+            ObscuraHttpClient::with_full_options(Arc::new(CookieJar::new()), None, true);
         client.timeout = std::time::Duration::from_millis(25);
         let fetch = client.fetch(&target);
         let (_, result) = tokio::join!(started, fetch);
@@ -3345,11 +3637,7 @@ mod ssrf_tests {
     async fn callbacks_fire_once_across_redirects() {
         let redirect = "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         let (target, _) = http_fixture(vec![redirect.to_string(), ok_response("", "done")]).await;
-        let client = ObscuraHttpClient::with_full_options(
-            Arc::new(CookieJar::new()),
-            None,
-            true,
-        );
+        let client = ObscuraHttpClient::with_full_options(Arc::new(CookieJar::new()), None, true);
         let callbacks = CallbackRegistry::new();
         let requests = Arc::new(AtomicUsize::new(0));
         let responses = Arc::new(AtomicUsize::new(0));
@@ -3456,11 +3744,8 @@ mod ssrf_tests {
 
     #[tokio::test]
     async fn cacheable_identical_module_scripts_share_one_in_flight_request() {
-        let (url, network_requests) = cacheable_resource_fixture(
-            200,
-            "Cache-Control: public, max-age=3600\r\n",
-        )
-        .await;
+        let (url, network_requests) =
+            cacheable_resource_fixture(200, "Cache-Control: public, max-age=3600\r\n").await;
         let initiator = url.join("/app.js").unwrap();
         let client = Arc::new(ObscuraHttpClient::with_full_options(
             Arc::new(CookieJar::new()),
@@ -3524,11 +3809,9 @@ mod ssrf_tests {
 
     #[tokio::test]
     async fn last_modified_only_subresource_is_reused_on_the_next_load() {
-        let (url, network_requests) = cacheable_resource_fixture(
-            200,
-            "Last-Modified: Mon, 01 Jan 2018 00:00:00 GMT\r\n",
-        )
-        .await;
+        let (url, network_requests) =
+            cacheable_resource_fixture(200, "Last-Modified: Mon, 01 Jan 2018 00:00:00 GMT\r\n")
+                .await;
         let initiator = url.join("/page.html").unwrap();
         let client = ObscuraHttpClient::with_full_options(Arc::new(CookieJar::new()), None, true);
         let request = ResourceRequest::subresource(ResourceType::Script, &initiator);
@@ -3646,7 +3929,10 @@ mod ssrf_tests {
         let hosts = ResolvedHosts::default();
         assert_eq!(hosts.lookup("example.com"), None);
         hosts.record("Example.COM", "93.184.216.34".parse().unwrap());
-        assert_eq!(hosts.lookup("example.com"), Some("93.184.216.34".parse().unwrap()));
+        assert_eq!(
+            hosts.lookup("example.com"),
+            Some("93.184.216.34".parse().unwrap())
+        );
     }
 
     #[tokio::test]
@@ -3655,7 +3941,10 @@ mod ssrf_tests {
         let client = ObscuraHttpClient::new();
         // IP literals need no lookup: the peer is the literal itself.
         let literal = Url::parse("http://127.0.0.1:1/").unwrap();
-        assert_eq!(client.remote_ip_for(&literal), Some("127.0.0.1".parse().unwrap()));
+        assert_eq!(
+            client.remote_ip_for(&literal),
+            Some("127.0.0.1".parse().unwrap())
+        );
         // A hostname goes through the SSRF resolver, which records the address
         // the pool dials even when the dial itself fails (nothing listens).
         let named = Url::parse("http://localhost:1/").unwrap();
@@ -3663,7 +3952,10 @@ mod ssrf_tests {
         let ip = client.remote_ip_for(&named).expect("recorded dial address");
         assert!(ip.is_loopback());
         // Non-network schemes carry no peer.
-        assert_eq!(client.remote_ip_for(&Url::parse("file:///tmp/x").unwrap()), None);
+        assert_eq!(
+            client.remote_ip_for(&Url::parse("file:///tmp/x").unwrap()),
+            None
+        );
     }
 
     #[tokio::test]
@@ -3692,17 +3984,14 @@ mod ssrf_tests {
         let ca_cert = ca_params.self_signed(&ca_key).unwrap();
 
         let leaf_key = rcgen::KeyPair::generate().unwrap();
-        let leaf_params =
-            rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+        let leaf_params = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
         let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_cert, &ca_key).unwrap();
 
         let certs = vec![tokio_rustls::rustls::pki_types::CertificateDer::from(
             leaf_cert.der().to_vec(),
         )];
         let key = tokio_rustls::rustls::pki_types::PrivateKeyDer::Pkcs8(
-            tokio_rustls::rustls::pki_types::PrivatePkcs8KeyDer::from(
-                leaf_key.serialize_der(),
-            ),
+            tokio_rustls::rustls::pki_types::PrivatePkcs8KeyDer::from(leaf_key.serialize_der()),
         );
         let config = tokio_rustls::rustls::ServerConfig::builder()
             .with_no_client_auth()
@@ -3748,10 +4037,12 @@ mod ssrf_tests {
         std::fs::write(ca_file.path(), ca_pem).unwrap();
         std::env::set_var("SSL_CERT_FILE", ca_file.path());
 
-        let client =
-            ObscuraHttpClient::with_full_options(Arc::new(CookieJar::new()), None, true);
+        let client = ObscuraHttpClient::with_full_options(Arc::new(CookieJar::new()), None, true);
         let url = Url::parse(&format!("https://127.0.0.1:{port}/")).unwrap();
-        let resp = client.fetch(&url).await.expect("private CA in SSL_CERT_FILE must be trusted");
+        let resp = client
+            .fetch(&url)
+            .await
+            .expect("private CA in SSL_CERT_FILE must be trusted");
         assert_eq!(resp.status, 200);
         assert_eq!(resp.text(), "private ca ok");
     }
@@ -3763,8 +4054,7 @@ mod ssrf_tests {
         std::fs::write(ca_dir.path().join("private-ca.pem"), ca_pem).unwrap();
         std::env::set_var("SSL_CERT_DIR", ca_dir.path());
 
-        let client =
-            ObscuraHttpClient::with_full_options(Arc::new(CookieJar::new()), None, true);
+        let client = ObscuraHttpClient::with_full_options(Arc::new(CookieJar::new()), None, true);
         let url = Url::parse(&format!("https://127.0.0.1:{port}/")).unwrap();
         let resp = client
             .fetch(&url)
@@ -3779,10 +4069,12 @@ mod ssrf_tests {
         // The same fixture that the SSL_CERT_FILE test trusts must fail here. The
         // listener is reachable (same setup), so an Err can only be TLS.
         let (port, _ca_pem) = https_fixture_with_private_ca().await;
-        let client =
-            ObscuraHttpClient::with_full_options(Arc::new(CookieJar::new()), None, true);
+        let client = ObscuraHttpClient::with_full_options(Arc::new(CookieJar::new()), None, true);
         let url = Url::parse(&format!("https://127.0.0.1:{port}/")).unwrap();
-        let error = client.fetch(&url).await.expect_err("unknown CA must be rejected");
+        let error = client
+            .fetch(&url)
+            .await
+            .expect_err("unknown CA must be rejected");
         // The message must carry the TLS cause, not only "error sending request".
         let message = error.to_string();
         assert!(message.contains("invalid peer certificate"), "{message}");
@@ -4016,8 +4308,6 @@ mod ssrf_tests {
         )
         .expect("1024-bit CA chain must verify under the rustls provider algorithm list");
     }
-
-
 }
 
 #[cfg(test)]
@@ -4127,7 +4417,10 @@ mod proxy_validation_tests {
             &format!("http://topsecret:{}@proxy.example:8080", "a".repeat(70_000)),
         ] {
             let err = validate_proxy_url(bad).expect_err("must reject invalid proxy");
-            assert!(matches!(err, ObscuraNetError::InvalidProxy(_)), "got {err:?}");
+            assert!(
+                matches!(err, ObscuraNetError::InvalidProxy(_)),
+                "got {err:?}"
+            );
             assert!(!err.to_string().contains("topsecret"), "{err}");
         }
     }
@@ -4140,14 +4433,25 @@ mod proxy_validation_tests {
             let jar = Arc::new(CookieJar::new());
             let client = ObscuraHttpClient::with_full_options(jar.clone(), Some(proxy), true);
             let requests = async {
-                assert!(matches!(client.request_client().await, Err(ObscuraNetError::InvalidProxy(_))));
-                assert!(matches!(client.fetch(&url).await, Err(ObscuraNetError::InvalidProxy(_))));
+                assert!(matches!(
+                    client.request_client().await,
+                    Err(ObscuraNetError::InvalidProxy(_))
+                ));
+                assert!(matches!(
+                    client.fetch(&url).await,
+                    Err(ObscuraNetError::InvalidProxy(_))
+                ));
 
                 #[cfg(feature = "stealth")]
                 {
                     let client = crate::StealthHttpClient::with_proxy(jar, Some(proxy), true);
-                    assert!(matches!(client.fetch(&url).await, Err(ObscuraNetError::InvalidProxy(_))));
-                    let result = client.send_single("GET", &url, &HashMap::new(), &[], false, false).await;
+                    assert!(matches!(
+                        client.fetch(&url).await,
+                        Err(ObscuraNetError::InvalidProxy(_))
+                    ));
+                    let result = client
+                        .send_single("GET", &url, &HashMap::new(), &[], false, false)
+                        .await;
                     assert!(matches!(result, Err(ObscuraNetError::InvalidProxy(_))));
                 }
             };

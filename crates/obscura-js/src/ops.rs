@@ -1,23 +1,23 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex as StdMutex};
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex as StdMutex};
 
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use deno_core::op2;
+use deno_core::v8;
 use deno_core::Extension;
 use deno_core::JsBuffer;
 use deno_core::OpState;
 use deno_core::{AsyncResult, CancelFuture, CancelHandle, Resource};
-use deno_core::op2;
-use deno_core::v8;
 use obscura_dom::tree::{AttachShadowError, ShadowRootMode};
 use obscura_dom::{DomTree, NodeData, NodeId};
 #[cfg(feature = "stealth")]
 use obscura_net::StealthHttpClient;
 use obscura_net::{
-    CallbackRegistry, CookieJar, ObscuraHttpClient, RequestInfo, ResourceType, Response,
-    SameSiteContext, same_site,
+    same_site, CallbackRegistry, CookieJar, ObscuraHttpClient, RequestInfo, ResourceType, Response,
+    SameSiteContext,
 };
 #[cfg(feature = "render")]
 use obscura_net::{RequestCredentials, RequestMode, ResourceRequest};
@@ -83,28 +83,56 @@ pub struct StoredNetworkResponseBody {
 /// Retain transport bytes once; text decoding is only a DevTools presentation.
 #[derive(Debug, Clone)]
 pub enum CachedNetworkResponseBody {
-    Raw { bytes: Vec<u8>, content_type: Option<String> },
+    Raw {
+        bytes: Vec<u8>,
+        content_type: Option<String>,
+    },
     // Already-decoded static resources keep their existing native store path.
-    Bytes { bytes: Vec<u8>, base64_encoded: bool },
+    Bytes {
+        bytes: Vec<u8>,
+        base64_encoded: bool,
+    },
     Encoded(StoredNetworkResponseBody),
 }
 
 impl CachedNetworkResponseBody {
     pub fn raw(bytes: &[u8], content_type: Option<&str>) -> Self {
-        Self::Raw { bytes: bytes.to_vec(), content_type: content_type.map(str::to_string) }
+        Self::Raw {
+            bytes: bytes.to_vec(),
+            content_type: content_type.map(str::to_string),
+        }
     }
 
     pub fn decoded(&self) -> StoredNetworkResponseBody {
         match self {
             Self::Encoded(body) => body.clone(),
-            Self::Bytes { bytes, base64_encoded } => StoredNetworkResponseBody {
-                body: if *base64_encoded { BASE64.encode(bytes) } else { String::from_utf8_lossy(bytes).into_owned() },
+            Self::Bytes {
+                bytes,
+                base64_encoded,
+            } => StoredNetworkResponseBody {
+                body: if *base64_encoded {
+                    BASE64.encode(bytes)
+                } else {
+                    String::from_utf8_lossy(bytes).into_owned()
+                },
                 base64_encoded: *base64_encoded,
             },
-            Self::Raw { bytes, content_type } => {
-                match obscura_net::encoding::decode_devtools_response_body(bytes, content_type.as_deref()) {
-                    Some(body) => StoredNetworkResponseBody { body, base64_encoded: false },
-                    None => StoredNetworkResponseBody { body: BASE64.encode(bytes), base64_encoded: true },
+            Self::Raw {
+                bytes,
+                content_type,
+            } => {
+                match obscura_net::encoding::decode_devtools_response_body(
+                    bytes,
+                    content_type.as_deref(),
+                ) {
+                    Some(body) => StoredNetworkResponseBody {
+                        body,
+                        base64_encoded: false,
+                    },
+                    None => StoredNetworkResponseBody {
+                        body: BASE64.encode(bytes),
+                        base64_encoded: true,
+                    },
                 }
             }
         }
@@ -112,21 +140,45 @@ impl CachedNetworkResponseBody {
 
     pub fn raw_bytes(&self) -> Option<(Vec<u8>, bool)> {
         match self {
-            Self::Raw { bytes, content_type } => {
+            Self::Raw {
+                bytes,
+                content_type,
+            } => {
                 let text_like = content_type.as_deref().map_or(true, |header| {
-                    let mime = header.split(';').next().unwrap_or(header).trim().to_ascii_lowercase();
-                    mime.is_empty() || mime.starts_with("text/")
-                        || matches!(mime.as_str(), "application/json" | "application/xml"
-                            | "application/xhtml+xml" | "application/javascript"
-                            | "application/ecmascript" | "image/svg+xml")
-                        || mime.ends_with("+json") || mime.ends_with("+xml")
+                    let mime = header
+                        .split(';')
+                        .next()
+                        .unwrap_or(header)
+                        .trim()
+                        .to_ascii_lowercase();
+                    mime.is_empty()
+                        || mime.starts_with("text/")
+                        || matches!(
+                            mime.as_str(),
+                            "application/json"
+                                | "application/xml"
+                                | "application/xhtml+xml"
+                                | "application/javascript"
+                                | "application/ecmascript"
+                                | "image/svg+xml"
+                        )
+                        || mime.ends_with("+json")
+                        || mime.ends_with("+xml")
                 });
                 Some((bytes.clone(), !text_like))
             }
-            Self::Bytes { bytes, base64_encoded } => Some((bytes.clone(), *base64_encoded)),
-            Self::Encoded(body) => Some((if body.base64_encoded {
-                BASE64.decode(body.body.as_bytes()).ok()?
-            } else { body.body.as_bytes().to_vec() }, body.base64_encoded)),
+            Self::Bytes {
+                bytes,
+                base64_encoded,
+            } => Some((bytes.clone(), *base64_encoded)),
+            Self::Encoded(body) => Some((
+                if body.base64_encoded {
+                    BASE64.decode(body.body.as_bytes()).ok()?
+                } else {
+                    body.body.as_bytes().to_vec()
+                },
+                body.base64_encoded,
+            )),
         }
     }
 
@@ -177,13 +229,23 @@ pub(crate) struct CanvasBackingSurface {
     pub pixels: CanvasPixels,
 }
 
-#[cfg(all(feature = "render", not(all(feature = "native-webgl", target_os = "linux"))))]
+#[cfg(all(
+    feature = "render",
+    not(all(feature = "native-webgl", target_os = "linux"))
+))]
 pub(crate) type CanvasPixels = JsBuffer;
 
 #[cfg(all(feature = "native-webgl", target_os = "linux"))]
 pub(crate) enum CanvasPixels {
     JavaScript(JsBuffer),
-    Native { bytes: Vec<u8>, session: Option<obscura_webgl::Session>, presentation: Option<(bool, bool, bool)>, resize_pending: bool, composited: std::cell::Cell<bool>, dirty: bool },
+    Native {
+        bytes: Vec<u8>,
+        session: Option<obscura_webgl::Session>,
+        presentation: Option<(bool, bool, bool)>,
+        resize_pending: bool,
+        composited: std::cell::Cell<bool>,
+        dirty: bool,
+    },
 }
 
 #[cfg(all(feature = "native-webgl", target_os = "linux"))]
@@ -200,9 +262,16 @@ impl AsRef<[u8]> for CanvasPixels {
 pub(crate) const MAX_CANVAS_SURFACE_BYTES: usize = 256 * 1024 * 1024;
 
 const NAVIGATION_TIMING_FIELDS: [&str; 10] = [
-    "navigationStart", "fetchStart", "responseEnd", "domLoading", "domInteractive",
-    "domContentLoadedEventStart", "domContentLoadedEventEnd", "domComplete",
-    "loadEventStart", "loadEventEnd",
+    "navigationStart",
+    "fetchStart",
+    "responseEnd",
+    "domLoading",
+    "domInteractive",
+    "domContentLoadedEventStart",
+    "domContentLoadedEventEnd",
+    "domComplete",
+    "loadEventStart",
+    "loadEventEnd",
 ];
 
 /// Observed document milestones, anchored once to the epoch and advanced by
@@ -218,20 +287,31 @@ impl Default for NavigationTiming {
     fn default() -> Self {
         let origin = std::time::Instant::now();
         let time_origin = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64() * 1_000.0;
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64()
+            * 1_000.0;
         let mut values = [0; 10];
         values[0] = time_origin as u64;
-        Self { time_origin, origin, values }
+        Self {
+            time_origin,
+            origin,
+            values,
+        }
     }
 }
 
 impl NavigationTiming {
     pub fn record(&mut self, name: &str) {
-        if let Some(index) = NAVIGATION_TIMING_FIELDS.iter().position(|field| *field == name) {
+        if let Some(index) = NAVIGATION_TIMING_FIELDS
+            .iter()
+            .position(|field| *field == name)
+        {
             // document.open/close and synthetic events must not replace the
             // first navigation's already-completed milestones.
             if self.values[index] == 0 {
-                self.values[index] = (self.time_origin + self.origin.elapsed().as_secs_f64() * 1_000.0) as u64;
+                self.values[index] =
+                    (self.time_origin + self.origin.elapsed().as_secs_f64() * 1_000.0) as u64;
             }
         }
     }
@@ -272,7 +352,9 @@ pub struct OriginStorage {
 
 impl OriginStorage {
     fn lock(&self) -> std::sync::MutexGuard<'_, OriginStorageInner> {
-        self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Independent store; each origin stays shared until its first mutation.
@@ -288,22 +370,44 @@ impl OriginStorage {
     }
 
     pub fn snapshot(&self, origin: &str) -> Vec<(String, String)> {
-        self.lock().origins.get(origin).map(|entries|
-            entries.items.iter().map(|entry| entry.as_ref().clone()).collect()).unwrap_or_default()
+        self.lock()
+            .origins
+            .get(origin)
+            .map(|entries| {
+                entries
+                    .items
+                    .iter()
+                    .map(|entry| entry.as_ref().clone())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     pub fn get(&self, origin: &str, key: &str) -> Option<String> {
-        self.lock().origins.get(origin)
-            .and_then(|entries| entries.indices.get(key).and_then(|index| entries.items.get(*index)))
+        self.lock()
+            .origins
+            .get(origin)
+            .and_then(|entries| {
+                entries
+                    .indices
+                    .get(key)
+                    .and_then(|index| entries.items.get(*index))
+            })
             .map(|entry| entry.1.clone())
     }
 
     pub fn len(&self, origin: &str) -> usize {
-        self.lock().origins.get(origin).map_or(0, |entries| entries.items.len())
+        self.lock()
+            .origins
+            .get(origin)
+            .map_or(0, |entries| entries.items.len())
     }
 
     pub fn key(&self, origin: &str, index: usize) -> Option<String> {
-        self.lock().origins.get(origin).and_then(|entries| entries.items.get(index))
+        self.lock()
+            .origins
+            .get(origin)
+            .and_then(|entries| entries.items.get(index))
             .map(|entry| entry.0.clone())
     }
 
@@ -311,17 +415,24 @@ impl OriginStorage {
     pub fn set(&self, origin: &str, key: String, value: String) -> bool {
         let mut inner = self.lock();
         if !inner.origins.contains_key(origin)
-            && inner.origins.len() >= LOCAL_STORAGE_ORIGIN_COUNT_LIMIT { return false; }
+            && inner.origins.len() >= LOCAL_STORAGE_ORIGIN_COUNT_LIMIT
+        {
+            return false;
+        }
         let entries = inner.origins.get(origin);
         let index = entries.and_then(|entries| entries.indices.get(&key).copied());
         let previous = entries.and_then(|entries| index.and_then(|index| entries.items.get(index)));
-        if previous.is_some_and(|previous| previous.1 == value) { return true; }
+        if previous.is_some_and(|previous| previous.1 == value) {
+            return true;
+        }
         let previous_bytes = previous.map_or(0, |entry| entry.0.len() + entry.1.len());
         let origin_bytes = entries.map_or(0, |entries| entries.bytes);
         let new_bytes = key.len() + value.len();
         let next_origin_bytes = origin_bytes.saturating_sub(previous_bytes) + new_bytes;
         let next_total_bytes = inner.bytes.saturating_sub(previous_bytes) + new_bytes;
-        if next_origin_bytes > LOCAL_STORAGE_ORIGIN_LIMIT || next_total_bytes > LOCAL_STORAGE_TOTAL_LIMIT {
+        if next_origin_bytes > LOCAL_STORAGE_ORIGIN_LIMIT
+            || next_total_bytes > LOCAL_STORAGE_TOTAL_LIMIT
+        {
             return false;
         }
         let entries = Arc::make_mut(inner.origins.entry(origin.to_string()).or_default());
@@ -346,22 +457,41 @@ impl OriginStorage {
             let removed = entries.items.remove(index);
             entries.bytes -= removed.0.len() + removed.1.len();
             for (index, entry) in entries.items.iter().enumerate().skip(index) {
-                if let Some(position) = entries.indices.get_mut(&entry.0) { *position = index; }
+                if let Some(position) = entries.indices.get_mut(&entry.0) {
+                    *position = index;
+                }
             }
             Some(removed)
         });
         if let Some(removed) = removed {
             inner.bytes -= removed.0.len() + removed.1.len();
-            if inner.origins.get(origin).is_some_and(|entries| entries.items.is_empty()) { inner.origins.remove(origin); }
+            if inner
+                .origins
+                .get(origin)
+                .is_some_and(|entries| entries.items.is_empty())
+            {
+                inner.origins.remove(origin);
+            }
             inner.changed.insert(origin.to_string());
         }
     }
 
     pub fn entries(&self) -> Vec<(String, Vec<(String, String)>)> {
         let inner = self.lock();
-        let mut out: Vec<_> = inner.origins.iter()
-            .map(|(origin, entries)| (origin.clone(),
-                entries.items.iter().map(|entry| entry.as_ref().clone()).collect())).collect();
+        let mut out: Vec<_> = inner
+            .origins
+            .iter()
+            .map(|(origin, entries)| {
+                (
+                    origin.clone(),
+                    entries
+                        .items
+                        .iter()
+                        .map(|entry| entry.as_ref().clone())
+                        .collect(),
+                )
+            })
+            .collect();
         out.sort_by(|a, b| a.0.cmp(&b.0));
         out
     }
@@ -372,19 +502,40 @@ impl OriginStorage {
         let mut bytes = 0usize;
         for (index, (name, value)) in items.iter().enumerate() {
             bytes = bytes.saturating_add(name.len()).saturating_add(value.len());
-            if bytes > LOCAL_STORAGE_ORIGIN_LIMIT { return false; }
-            if indices.insert(name.clone(), index).is_some() { return false; }
+            if bytes > LOCAL_STORAGE_ORIGIN_LIMIT {
+                return false;
+            }
+            if indices.insert(name.clone(), index).is_some() {
+                return false;
+            }
         }
         let mut inner = self.lock();
-        if !items.is_empty() && !inner.origins.contains_key(origin)
-            && inner.origins.len() >= LOCAL_STORAGE_ORIGIN_COUNT_LIMIT { return false; }
+        if !items.is_empty()
+            && !inner.origins.contains_key(origin)
+            && inner.origins.len() >= LOCAL_STORAGE_ORIGIN_COUNT_LIMIT
+        {
+            return false;
+        }
         let previous_bytes = inner.origins.get(origin).map_or(0, |old| old.bytes);
-        let next_bytes = inner.bytes.saturating_sub(previous_bytes).saturating_add(bytes);
-        if next_bytes > LOCAL_STORAGE_TOTAL_LIMIT { return false; }
-        if items.is_empty() { inner.origins.remove(origin); }
-        else {
+        let next_bytes = inner
+            .bytes
+            .saturating_sub(previous_bytes)
+            .saturating_add(bytes);
+        if next_bytes > LOCAL_STORAGE_TOTAL_LIMIT {
+            return false;
+        }
+        if items.is_empty() {
+            inner.origins.remove(origin);
+        } else {
             let items = items.into_iter().map(Arc::new).collect();
-            inner.origins.insert(origin.to_string(), Arc::new(OriginStorageEntries { items, indices, bytes }));
+            inner.origins.insert(
+                origin.to_string(),
+                Arc::new(OriginStorageEntries {
+                    items,
+                    indices,
+                    bytes,
+                }),
+            );
         }
         inner.bytes = next_bytes;
         inner.changed.remove(origin);
@@ -402,8 +553,11 @@ impl OriginStorage {
     pub fn merge_changes(&self, initial: &Self, current: &Self) -> bool {
         let changed = {
             let current = current.lock();
-            let mut changed: Vec<_> = current.changed.iter()
-                .map(|origin| (origin.clone(), current.origins.get(origin).cloned())).collect();
+            let mut changed: Vec<_> = current
+                .changed
+                .iter()
+                .map(|origin| (origin.clone(), current.origins.get(origin).cloned()))
+                .collect();
             changed.sort_by(|a, b| a.0.cmp(&b.0));
             changed
         };
@@ -412,18 +566,30 @@ impl OriginStorage {
             let initial = initial.lock().origins.get(&origin).cloned();
             if let Some(initial) = &initial {
                 for entry in &initial.items {
-                    if !current.as_ref().is_some_and(|entries| entries.indices.contains_key(&entry.0)) {
+                    if !current
+                        .as_ref()
+                        .is_some_and(|entries| entries.indices.contains_key(&entry.0))
+                    {
                         self.remove(&origin, &entry.0);
                     }
                 }
             }
             if let Some(current) = current {
                 for entry in &current.items {
-                    let previous = initial.as_ref().and_then(|entries|
-                        entries.indices.get(&entry.0).and_then(|index| entries.items.get(*index)));
-                    if previous.is_some_and(|previous|
-                        Arc::ptr_eq(previous, entry) || previous.1 == entry.1) { continue; }
-                    if !self.set(&origin, entry.0.clone(), entry.1.clone()) { accepted = false; }
+                    let previous = initial.as_ref().and_then(|entries| {
+                        entries
+                            .indices
+                            .get(&entry.0)
+                            .and_then(|index| entries.items.get(*index))
+                    });
+                    if previous.is_some_and(|previous| {
+                        Arc::ptr_eq(previous, entry) || previous.1 == entry.1
+                    }) {
+                        continue;
+                    }
+                    if !self.set(&origin, entry.0.clone(), entry.1.clone()) {
+                        accepted = false;
+                    }
                 }
             }
         }
@@ -436,15 +602,26 @@ impl OriginStorage {
         let mut origins: Vec<_> = inner.changed.iter().cloned().collect();
         origins.sort();
         for origin in origins {
-            let entries: Vec<_> = inner.origins.get(&origin).map(|entries|
-                entries.items.iter().map(|entry| entry.as_ref().clone()).collect()).unwrap_or_default();
+            let entries: Vec<_> = inner
+                .origins
+                .get(&origin)
+                .map(|entries| {
+                    entries
+                        .items
+                        .iter()
+                        .map(|entry| entry.as_ref().clone())
+                        .collect()
+                })
+                .unwrap_or_default();
             if write(&origin, &entries) {
                 inner.changed.remove(&origin);
             }
         }
     }
 
-    pub fn is_dirty(&self) -> bool { !self.lock().changed.is_empty() }
+    pub fn is_dirty(&self) -> bool {
+        !self.lock().changed.is_empty()
+    }
 
     pub fn clear(&self, origin: &str) {
         let mut inner = self.lock();
@@ -476,11 +653,17 @@ struct FormCachePublisher {
 
 impl FormCachePublisher {
     fn publish(&self, generation: u64) {
-        let words = self.backing_store.data().expect("fixed form cache backing storage").cast::<u32>().as_ptr();
+        let words = self
+            .backing_store
+            .data()
+            .expect("fixed form cache backing storage")
+            .cast::<u32>()
+            .as_ptr();
         // The pinned eight-byte V8 allocation was checked for u32 alignment.
         unsafe {
             AtomicU32::from_ptr(words).store(generation as u32, AtomicOrdering::Relaxed);
-            AtomicU32::from_ptr(words.add(1)).store((generation >> 32) as u32, AtomicOrdering::Relaxed);
+            AtomicU32::from_ptr(words.add(1))
+                .store((generation >> 32) as u32, AtomicOrdering::Relaxed);
         }
     }
 }
@@ -490,9 +673,13 @@ fn form_cache_observer(
     owner: std::sync::Weak<AtomicU64>,
 ) -> Arc<dyn Fn(u64) + Send + Sync> {
     Arc::new(move |generation| {
-        let publisher = publisher.lock().expect("form cache backing storage poisoned");
+        let publisher = publisher
+            .lock()
+            .expect("form cache backing storage poisoned");
         // A retired document can still be retained by native callers.
-        if !std::sync::Weak::ptr_eq(&owner, &publisher.generation) { return; }
+        if !std::sync::Weak::ptr_eq(&owner, &publisher.generation) {
+            return;
+        }
         publisher.publish(generation);
     })
 }
@@ -667,9 +854,13 @@ pub struct ObscuraState {
     /// navigation identity and request credentials separate so neither stale
     /// pages nor incompatible CORS profiles share a completion.
     #[cfg(feature = "render")]
-    pub render_image_in_flight:
-        HashMap<(u64, String, ImageRequestProfile, Option<u64>),
-            (tokio::sync::oneshot::Sender<()>, Vec<tokio::sync::oneshot::Sender<()>>)>,
+    pub render_image_in_flight: HashMap<
+        (u64, String, ImageRequestProfile, Option<u64>),
+        (
+            tokio::sync::oneshot::Sender<()>,
+            Vec<tokio::sync::oneshot::Sender<()>>,
+        ),
+    >,
     /// Page-transport loads for resources that cache-only layout or paint
     /// missed. The owning page fetches them and sends the outcome here; the
     /// runtime applies results at its own event-loop turns and at every
@@ -810,9 +1001,20 @@ impl ObscuraState {
         self.current_script = None;
         if let Some(cache) = self.form_cache_buffer.as_mut() {
             let generation = dom.form_cache_generation_handle();
-            generation.store(cache.generation.load(AtomicOrdering::Relaxed).wrapping_add(1), AtomicOrdering::Relaxed);
-            cache.publisher.lock().expect("form cache backing storage poisoned").generation = Arc::downgrade(&generation);
-            let observer = form_cache_observer(cache.publisher.clone(), Arc::downgrade(&generation));
+            generation.store(
+                cache
+                    .generation
+                    .load(AtomicOrdering::Relaxed)
+                    .wrapping_add(1),
+                AtomicOrdering::Relaxed,
+            );
+            cache
+                .publisher
+                .lock()
+                .expect("form cache backing storage poisoned")
+                .generation = Arc::downgrade(&generation);
+            let observer =
+                form_cache_observer(cache.publisher.clone(), Arc::downgrade(&generation));
             observer(generation.load(AtomicOrdering::Relaxed));
             dom.watch_form_cache_generation(Arc::downgrade(&observer));
             cache.observer = Some(observer);
@@ -827,9 +1029,15 @@ impl ObscuraState {
         #[cfg(all(feature = "native-webgl", target_os = "linux"))]
         self.discard_native_canvases();
         if let Some(cache) = self.form_cache_buffer.as_mut() {
-            let mut publisher = cache.publisher.lock().expect("form cache backing storage poisoned");
+            let mut publisher = cache
+                .publisher
+                .lock()
+                .expect("form cache backing storage poisoned");
             publisher.generation = std::sync::Weak::new();
-            let epoch = cache.generation.fetch_add(1, AtomicOrdering::Relaxed).wrapping_add(1);
+            let epoch = cache
+                .generation
+                .fetch_add(1, AtomicOrdering::Relaxed)
+                .wrapping_add(1);
             publisher.publish(epoch);
             cache.observer = None;
         }
@@ -841,7 +1049,10 @@ impl ObscuraState {
         #[cfg(feature = "render")]
         {
             let (reduce, dark) = parent.media_preferences.get();
-            self.render_media = self.render_media.with_reduced_motion(reduce).with_dark_color_scheme(dark);
+            self.render_media = self
+                .render_media
+                .with_reduced_motion(reduce)
+                .with_dark_color_scheme(dark);
         }
         self.cookie_jar = parent.cookie_jar.clone();
         // A frame shares its page's Web Storage Arcs. The ops key by the frame
@@ -879,7 +1090,10 @@ impl ObscuraState {
             inherited_origin: None,
             scripting_enabled: true,
             sandbox_opaque_origin: false,
-            storage_origin_cache: RefCell::new(StorageOriginCache { origin: "null".into(), ..Default::default() }),
+            storage_origin_cache: RefCell::new(StorageOriginCache {
+                origin: "null".into(),
+                ..Default::default()
+            }),
             encoding: "UTF-8".to_string(),
             content_type: String::new(),
             title: String::new(),
@@ -1149,8 +1363,10 @@ pub(crate) fn record_network_completion(
     let max_entries = response_body_entry_limit();
     let max_bytes = response_body_byte_limit();
     if max_entries > 0 && max_bytes > 0 && event.body_size <= max_bytes {
-        gs.network_response_bodies.insert(event.request_id.clone(), body(&event));
-        gs.network_response_body_order.push_back(event.request_id.clone());
+        gs.network_response_bodies
+            .insert(event.request_id.clone(), body(&event));
+        gs.network_response_body_order
+            .push_back(event.request_id.clone());
         while gs.network_response_body_order.len() > max_entries {
             if let Some(oldest) = gs.network_response_body_order.pop_front() {
                 gs.network_response_bodies.remove(&oldest);
@@ -1175,9 +1391,16 @@ mod retained_body_tests {
 
     fn event(id: &str, size: usize) -> JsNetworkEvent {
         JsNetworkEvent {
-            request_id: id.into(), intercepted: false, url: "https://example.test/body".into(),
-            method: "GET".into(), resource_type: "Fetch".into(), status: 200,
-            response_headers: HashMap::new(), body_size: size, timestamp: 0.0, error_text: None,
+            request_id: id.into(),
+            intercepted: false,
+            url: "https://example.test/body".into(),
+            method: "GET".into(),
+            resource_type: "Fetch".into(),
+            status: 200,
+            response_headers: HashMap::new(),
+            body_size: size,
+            timestamp: 0.0,
+            error_text: None,
         }
     }
 
@@ -1187,7 +1410,9 @@ mod retained_body_tests {
         for (entries, bytes, size) in [("0", "8", 1), ("8", "0", 1), ("8", "3", 4)] {
             std::env::set_var("OBSCURA_NETWORK_BODY_BUFFER_ENTRIES", entries);
             std::env::set_var("OBSCURA_NETWORK_BODY_BUFFER_BYTES", bytes);
-            record_network_completion(&mut state, event("uncached", size), |_| panic!("retention disabled"));
+            record_network_completion(&mut state, event("uncached", size), |_| {
+                panic!("retention disabled")
+            });
             assert!(state.network_response_bodies.is_empty());
         }
         assert_eq!(state.js_network_events.len(), 3);
@@ -1265,12 +1490,16 @@ impl Drop for PageInFlightGuard {
 struct FetchCancelResource(Rc<CancelHandle>);
 
 impl Resource for FetchCancelResource {
-    fn close(self: Rc<Self>) { self.0.cancel(); }
+    fn close(self: Rc<Self>) {
+        self.0.cancel();
+    }
 }
 
 #[op2(fast)]
 fn op_fetch_cancel_handle(state: &mut OpState) -> u32 {
-    state.resource_table.add(FetchCancelResource(CancelHandle::new_rc()))
+    state
+        .resource_table
+        .add(FetchCancelResource(CancelHandle::new_rc()))
 }
 
 // Private signal state survives realm crossings without public prototype
@@ -1282,11 +1511,19 @@ fn op_abort_signal_state<'s, 'i>(
     initial: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let undefined = v8::undefined(scope).into();
-    let Ok(object) = v8::Local::<v8::Object>::try_from(value) else { return undefined; };
-    let Some(name) = v8::String::new(scope, "obscura.AbortSignal") else { return undefined; };
+    let Ok(object) = v8::Local::<v8::Object>::try_from(value) else {
+        return undefined;
+    };
+    let Some(name) = v8::String::new(scope, "obscura.AbortSignal") else {
+        return undefined;
+    };
     let brand = v8::Private::for_api(scope, Some(name));
     if !initial.is_undefined() {
-        if object.set_private(scope, brand, initial).unwrap_or(false) { initial } else { undefined }
+        if object.set_private(scope, brand, initial).unwrap_or(false) {
+            initial
+        } else {
+            undefined
+        }
     } else {
         object.get_private(scope, brand).unwrap_or(undefined)
     }
@@ -1302,13 +1539,26 @@ pub(crate) struct FetchNetworkGuard {
 
 impl Drop for FetchNetworkGuard {
     fn drop(&mut self) {
-        let Some(mut event) = self.event.take() else { return; };
+        let Some(mut event) = self.event.take() else {
+            return;
+        };
         event.status = 0;
-        event.error_text = Some(if self.cancel.as_ref().is_some_and(|cancel| cancel.is_canceled()) {
-            "net::ERR_ABORTED"
-        } else { "net::ERR_FAILED" }.into());
-        event.timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default().as_secs_f64();
+        event.error_text = Some(
+            if self
+                .cancel
+                .as_ref()
+                .is_some_and(|cancel| cancel.is_canceled())
+            {
+                "net::ERR_ABORTED"
+            } else {
+                "net::ERR_FAILED"
+            }
+            .into(),
+        );
+        event.timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64();
         if let Some(state) = self.state.upgrade() {
             // Realm teardown can already own this borrow. Never unwind from
             // a resource destructor into V8 while the document is being freed.
@@ -1338,11 +1588,19 @@ async fn op_fetch_body(
     state: Rc<RefCell<OpState>>,
     rid: u32,
 ) -> Result<Vec<u8>, deno_error::JsErrorBox> {
-    let resource = state.borrow().resource_table.get::<FetchBodyResource>(rid)
+    let resource = state
+        .borrow()
+        .resource_table
+        .get::<FetchBodyResource>(rid)
         .map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))?;
-    let body = resource.body.borrow_mut().take()
+    let body = resource
+        .body
+        .borrow_mut()
+        .take()
         .ok_or_else(|| deno_error::JsErrorBox::type_error("Body is already consumed"))?;
-    let result = body.or_cancel(resource.cancel.clone()).await
+    let result = body
+        .or_cancel(resource.cancel.clone())
+        .await
         .map_err(|_| deno_error::JsErrorBox::generic("Response body was cancelled"));
     let closed = state.borrow_mut().resource_table.take_any(rid);
     if let Ok(resource) = closed {
@@ -1364,7 +1622,8 @@ async fn fetch_body_result(
         metadata["bodyBase64"] = serde_json::json!(BASE64.encode(&bytes));
     } else {
         let rid = state.borrow_mut().resource_table.add(FetchBodyResource {
-            body: RefCell::new(Some(body)), cancel: cancel.unwrap_or_else(CancelHandle::new_rc),
+            body: RefCell::new(Some(body)),
+            cancel: cancel.unwrap_or_else(CancelHandle::new_rc),
             opaque: metadata["opaque"].as_bool().unwrap_or(false),
         });
         metadata["bodyRid"] = serde_json::json!(rid);
@@ -1438,7 +1697,9 @@ impl RealmStates {
 
     #[cfg(all(feature = "native-webgl", target_os = "linux"))]
     pub(crate) fn native_canvas_usage_excluding(&self, root: &SharedState) -> (usize, usize) {
-        self.entries.iter().filter(|(_, _, state)| !Rc::ptr_eq(root, state))
+        self.entries
+            .iter()
+            .filter(|(_, _, state)| !Rc::ptr_eq(root, state))
             .fold((0, 0), |(count, bytes), (_, _, state)| {
                 let usage = state.borrow().native_canvas_usage();
                 (count + usage.0, bytes + usage.1)
@@ -1446,7 +1707,10 @@ impl RealmStates {
     }
 
     pub(crate) fn media_realms(&self) -> Vec<(v8::Global<v8::Context>, SharedState)> {
-        self.entries.iter().map(|(context, _, state)| (context.clone(), state.clone())).collect()
+        self.entries
+            .iter()
+            .map(|(context, _, state)| (context.clone(), state.clone()))
+            .collect()
     }
 
     pub(crate) fn live_count(&self) -> usize {
@@ -1454,7 +1718,9 @@ impl RealmStates {
     }
 
     pub(crate) fn context(&self, frame_id: u32) -> Option<v8::Global<v8::Context>> {
-        self.entries.iter().find(|(_, id, _)| *id == frame_id)
+        self.entries
+            .iter()
+            .find(|(_, id, _)| *id == frame_id)
             .map(|(context, _, _)| context.clone())
     }
 
@@ -1470,22 +1736,36 @@ impl RealmStates {
         frame_id: u32,
         state: SharedState,
     ) {
-        let context_id = self.frame_timers.get(&frame_id).and_then(|frame| frame.context_id)
+        let context_id = self
+            .frame_timers
+            .get(&frame_id)
+            .and_then(|frame| frame.context_id)
             .or_else(|| {
                 let parent = self.context_for_frame(state.borrow().parent_frame_id);
                 self.allocate_frame_context(FrameContext {
-                    owner: None, parent, frame_id: Some(frame_id), name: String::new(), cdp_owner_id: None,
+                    owner: None,
+                    parent,
+                    frame_id: Some(frame_id),
+                    name: String::new(),
+                    cdp_owner_id: None,
                 })
             });
-        self.frame_timers.entry(frame_id).or_insert_with(|| FrameTimers {
-            owner: None, cancel: CancelHandle::new_rc(), context_id,
-        });
+        self.frame_timers
+            .entry(frame_id)
+            .or_insert_with(|| FrameTimers {
+                owner: None,
+                cancel: CancelHandle::new_rc(),
+                context_id,
+            });
         self.connect_document_frames(&state);
         self.entries.push((context, frame_id, state));
     }
 
     pub fn forget(&mut self, context: &v8::Global<v8::Context>) {
-        if let Some(id) = self.entries.iter().find(|(known, _, _)| known == context)
+        if let Some(id) = self
+            .entries
+            .iter()
+            .find(|(known, _, _)| known == context)
             .map(|(_, id, _)| *id)
         {
             self.forget_frame(id);
@@ -1497,21 +1777,37 @@ impl RealmStates {
         let context_id = self.connect_frame_context(parent, node);
         if let Some(context_id) = context_id {
             let context = self.frame_contexts.get_mut(&context_id).unwrap();
-            if let Some(previous) = context.frame_id.replace(frame_id).filter(|id| *id != frame_id) {
-                if let Some(frame) = self.frame_timers.get(&previous) { frame.cancel.cancel(); }
+            if let Some(previous) = context
+                .frame_id
+                .replace(frame_id)
+                .filter(|id| *id != frame_id)
+            {
+                if let Some(frame) = self.frame_timers.get(&previous) {
+                    frame.cancel.cancel();
+                }
             }
         }
-        let previous = self.frame_timers.get(&frame_id).and_then(|frame| frame.context_id);
+        let previous = self
+            .frame_timers
+            .get(&frame_id)
+            .and_then(|frame| frame.context_id);
         if previous != context_id {
-            if let Some(previous) = previous.filter(|id|
-                self.frame_contexts.get(id).is_some_and(|context| context.owner.is_none()))
-            {
+            if let Some(previous) = previous.filter(|id| {
+                self.frame_contexts
+                    .get(id)
+                    .is_some_and(|context| context.owner.is_none())
+            }) {
                 self.frame_contexts.remove(&previous);
             }
         }
-        let frame = self.frame_timers.entry(frame_id).or_insert_with(|| FrameTimers {
-            owner: None, cancel: CancelHandle::new_rc(), context_id,
-        });
+        let frame = self
+            .frame_timers
+            .entry(frame_id)
+            .or_insert_with(|| FrameTimers {
+                owner: None,
+                cancel: CancelHandle::new_rc(),
+                context_id,
+            });
         frame.owner = Some((Rc::downgrade(parent), node, generation));
         frame.context_id = context_id;
     }
@@ -1524,7 +1820,10 @@ impl RealmStates {
         self.last_frame_context = id;
         if context.owner.is_some() {
             if let Some(parent) = context.parent {
-                self.frame_context_children.entry(parent).or_default().push(id);
+                self.frame_context_children
+                    .entry(parent)
+                    .or_default()
+                    .push(id);
             }
         }
         self.frame_contexts.insert(id, context);
@@ -1532,8 +1831,12 @@ impl RealmStates {
     }
 
     fn context_for_frame(&self, frame_id: u32) -> Option<u32> {
-        if frame_id == 0 { return Some(0); }
-        self.frame_timers.get(&frame_id).and_then(|frame| frame.context_id)
+        if frame_id == 0 {
+            return Some(0);
+        }
+        self.frame_timers
+            .get(&frame_id)
+            .and_then(|frame| frame.context_id)
     }
 
     fn connect_frame_context(&mut self, parent: &SharedState, node: NodeId) -> Option<u32> {
@@ -1542,20 +1845,34 @@ impl RealmStates {
             return None;
         }
         let dom = state.dom.as_ref()?;
-        if !dom.is_connected(node) || !dom.with_node(node, |node|
-            node.as_element().is_some_and(|tag| tag.ns.as_ref() == "http://www.w3.org/1999/xhtml"
-                && matches!(tag.local.as_ref(), "iframe" | "frame"))).unwrap_or(false)
+        if !dom.is_connected(node)
+            || !dom
+                .with_node(node, |node| {
+                    node.as_element().is_some_and(|tag| {
+                        tag.ns.as_ref() == "http://www.w3.org/1999/xhtml"
+                            && matches!(tag.local.as_ref(), "iframe" | "frame")
+                    })
+                })
+                .unwrap_or(false)
         {
             return None;
         }
         let key = (Rc::as_ptr(parent), node, state.document_generation);
-        if let Some(id) = self.frame_context_owners.get(&key) { return Some(*id); }
+        if let Some(id) = self.frame_context_owners.get(&key) {
+            return Some(*id);
+        }
         let parent_context = self.context_for_frame(state.frame_id)?;
-        let name = dom.with_node(node, |node|
-            node.get_attribute("name").unwrap_or("").to_owned()).unwrap_or_default();
+        let name = dom
+            .with_node(node, |node| {
+                node.get_attribute("name").unwrap_or("").to_owned()
+            })
+            .unwrap_or_default();
         let id = self.allocate_frame_context(FrameContext {
             owner: Some((Rc::downgrade(parent), node, state.document_generation)),
-            parent: Some(parent_context), frame_id: None, name, cdp_owner_id: None,
+            parent: Some(parent_context),
+            frame_id: None,
+            name,
+            cdp_owner_id: None,
         })?;
         self.frame_context_owners.insert(key, id);
         Some(id)
@@ -1573,31 +1890,50 @@ impl RealmStates {
                 }
             }
         };
-        for node in nodes { self.connect_frame_context(parent, node); }
+        for node in nodes {
+            self.connect_frame_context(parent, node);
+        }
     }
 
     fn frame_context_active(&self, mut id: u32) -> Option<bool> {
         for _ in 0..=self.frame_contexts.len() {
-            if id == 0 { return Some(true); }
-            let Some(context) = self.frame_contexts.get(&id) else { return Some(false) };
+            if id == 0 {
+                return Some(true);
+            }
+            let Some(context) = self.frame_contexts.get(&id) else {
+                return Some(false);
+            };
             if let Some((parent, node, generation)) = &context.owner {
-                let Some(parent) = parent.upgrade() else { return Some(false) };
+                let Some(parent) = parent.upgrade() else {
+                    return Some(false);
+                };
                 let parent = parent.try_borrow().ok()?;
                 if parent.document_generation != *generation
-                    || !parent.dom.as_ref().is_some_and(|dom| dom.is_connected(*node))
+                    || !parent
+                        .dom
+                        .as_ref()
+                        .is_some_and(|dom| dom.is_connected(*node))
                 {
                     return Some(false);
                 }
-                return if parent.frame_id == 0 { Some(true) }
-                    else { self.frame_timers_active(parent.frame_id) };
+                return if parent.frame_id == 0 {
+                    Some(true)
+                } else {
+                    self.frame_timers_active(parent.frame_id)
+                };
             }
-            match context.frame_id.and_then(|frame| self.frame_timers_active(frame)) {
+            match context
+                .frame_id
+                .and_then(|frame| self.frame_timers_active(frame))
+            {
                 Some(true) => {}
                 Some(false) => return Some(false),
                 None if context.frame_id.is_some() => return None,
                 None => return Some(false),
             }
-            let Some(parent) = context.parent else { return Some(false) };
+            let Some(parent) = context.parent else {
+                return Some(false);
+            };
             id = parent;
         }
         Some(false)
@@ -1609,10 +1945,13 @@ impl RealmStates {
         if let Some(state) = self.by_frame_id(frame_id) {
             state.borrow_mut().discard_native_canvases();
         }
-        if let Some(context) = self.context_for_frame(frame_id)
+        if let Some(context) = self
+            .context_for_frame(frame_id)
             .and_then(|id| self.frame_contexts.get_mut(&id))
         {
-            if context.frame_id == Some(frame_id) { context.frame_id = None; }
+            if context.frame_id == Some(frame_id) {
+                context.frame_id = None;
+            }
         }
         self.prune_frame_contexts();
     }
@@ -1628,7 +1967,8 @@ impl RealmStates {
                     frame.cancel.cancel();
                 }
                 if let Some((owner, node, generation)) = context.owner {
-                    self.frame_context_owners.remove(&(owner.as_ptr(), node, generation));
+                    self.frame_context_owners
+                        .remove(&(owner.as_ptr(), node, generation));
                 }
                 if let Some(id) = context.cdp_owner_id {
                     self.cdp_frame_owners.remove(&id);
@@ -1642,8 +1982,12 @@ impl RealmStates {
     }
 
     pub(crate) fn prune_frame_contexts(&mut self) {
-        let retired = self.frame_contexts.keys().copied()
-            .filter(|id| self.frame_context_active(*id) == Some(false)).collect();
+        let retired = self
+            .frame_contexts
+            .keys()
+            .copied()
+            .filter(|id| self.frame_context_active(*id) == Some(false))
+            .collect();
         self.retire_frame_contexts(&retired);
     }
 
@@ -1651,56 +1995,90 @@ impl RealmStates {
         // A child document is active only while all of its owners are active.
         // Keep the walk bounded even if an invalid frame-parent chain arrives.
         for _ in 0..=self.frame_timers.len() {
-            let Some(timers) = self.frame_timers.get(&frame_id) else { return Some(false) };
-            if timers.cancel.is_canceled() { return Some(false); }
-            let Some((parent, node, generation)) = &timers.owner else { return Some(true) };
-            let Some(parent) = parent.upgrade() else { return Some(false) };
+            let Some(timers) = self.frame_timers.get(&frame_id) else {
+                return Some(false);
+            };
+            if timers.cancel.is_canceled() {
+                return Some(false);
+            }
+            let Some((parent, node, generation)) = &timers.owner else {
+                return Some(true);
+            };
+            let Some(parent) = parent.upgrade() else {
+                return Some(false);
+            };
             // Host teardown may already hold the owner. Contention does not
             // establish that a sibling document is dead, so defer that check.
             let parent = parent.try_borrow().ok()?;
             if parent.document_generation != *generation
-                || !parent.dom.as_ref().is_some_and(|dom| dom.is_connected(*node))
+                || !parent
+                    .dom
+                    .as_ref()
+                    .is_some_and(|dom| dom.is_connected(*node))
             {
                 return Some(false);
             }
             frame_id = parent.frame_id;
-            if frame_id == 0 { return Some(true); }
+            if frame_id == 0 {
+                return Some(true);
+            }
         }
         Some(false)
     }
 
     pub(crate) fn cancel_inactive_frame_timers(&self) {
         for (id, timers) in &self.frame_timers {
-            if self.frame_timers_active(*id) == Some(false) { timers.cancel.cancel(); }
+            if self.frame_timers_active(*id) == Some(false) {
+                timers.cancel.cancel();
+            }
         }
     }
 
     fn cancel_frame_timers(&self, frame_id: u32) {
-        if let Some(timers) = self.frame_timers.get(&frame_id) { timers.cancel.cancel(); }
+        if let Some(timers) = self.frame_timers.get(&frame_id) {
+            timers.cancel.cancel();
+        }
         self.cancel_inactive_frame_timers();
     }
 
-    fn frames_removed_by(&self, shared: &SharedState, cmd: &str, arg1: &str, arg2: &str)
-        -> Vec<(u32, u32, u32)>
-    {
-        if self.frame_contexts.is_empty() { return Vec::new(); }
+    fn frames_removed_by(
+        &self,
+        shared: &SharedState,
+        cmd: &str,
+        arg1: &str,
+        arg2: &str,
+    ) -> Vec<(u32, u32, u32)> {
+        if self.frame_contexts.is_empty() {
+            return Vec::new();
+        }
         let (root, inclusive) = match cmd {
             "append_child" => (arg2, true),
             "insert_before" | "remove_child" => (arg1, true),
-            "set_inner_html" | "set_inner_html_context" | "set_fragment_html_executable"
-                | "set_text_content" => (arg1, false),
+            "set_inner_html"
+            | "set_inner_html_context"
+            | "set_fragment_html_executable"
+            | "set_text_content" => (arg1, false),
             _ => return Vec::new(),
         };
-        let Ok(root) = root.parse::<u32>() else { return Vec::new() };
+        let Ok(root) = root.parse::<u32>() else {
+            return Vec::new();
+        };
         let root = NodeId::new(root);
         let state = shared.borrow();
-        let Some(dom) = &state.dom else { return Vec::new() };
-        if inclusive && !dom.is_connected(root) { return Vec::new(); }
+        let Some(dom) = &state.dom else {
+            return Vec::new();
+        };
+        if inclusive && !dom.is_connected(root) {
+            return Vec::new();
+        }
         let mut removed = Vec::new();
         // Only structural mutations inspect the bounded live-frame registry.
         for (id, context) in &self.frame_contexts {
-            let Some((parent, node, generation)) = &context.owner else { continue };
-            if parent.as_ptr() != Rc::as_ptr(shared) || *generation != state.document_generation
+            let Some((parent, node, generation)) = &context.owner else {
+                continue;
+            };
+            if parent.as_ptr() != Rc::as_ptr(shared)
+                || *generation != state.document_generation
                 || self.frame_context_active(*id) != Some(true)
             {
                 continue;
@@ -1712,7 +2090,9 @@ impl RealmStates {
                     removed.push((*id, context.frame_id.unwrap_or(0), node.index() as u32));
                     break;
                 }
-                current = dom.with_node(current_node, |node| node.parent).flatten()
+                current = dom
+                    .with_node(current_node, |node| node.parent)
+                    .flatten()
                     .or_else(|| dom.shadow_root_info(current_node).map(|root| root.host));
             }
         }
@@ -1720,13 +2100,22 @@ impl RealmStates {
     }
 
     pub(crate) fn has_pending_navigation(&self) -> bool {
-        self.entries.iter().any(|(_, _, state)| state.borrow().pending_navigation.is_some())
+        self.entries
+            .iter()
+            .any(|(_, _, state)| state.borrow().pending_navigation.is_some())
     }
 
     pub(crate) fn take_pending_navigations(&self) -> Vec<(u32, PendingNavigation)> {
-        self.entries.iter().filter_map(|(_, id, state)| {
-            state.borrow_mut().pending_navigation.take().map(|navigation| (*id, navigation))
-        }).collect()
+        self.entries
+            .iter()
+            .filter_map(|(_, id, state)| {
+                state
+                    .borrow_mut()
+                    .pending_navigation
+                    .take()
+                    .map(|navigation| (*id, navigation))
+            })
+            .collect()
     }
 
     pub(crate) fn by_frame_id(&self, frame_id: u32) -> Option<SharedState> {
@@ -1739,15 +2128,20 @@ impl RealmStates {
     pub(crate) fn child_frame_for_node(&self, parent: &SharedState, node: NodeId) -> Option<u32> {
         let generation = parent.borrow().document_generation;
         self.entries.iter().find_map(|(_, id, _)| {
-            let (owner, owner_node, owner_generation) = self.frame_timers.get(id)?.owner.as_ref()?;
-            (owner.as_ptr() == Rc::as_ptr(parent) && *owner_node == node
-                && *owner_generation == generation && self.frame_timers_active(*id) == Some(true))
-                .then_some(*id)
+            let (owner, owner_node, owner_generation) =
+                self.frame_timers.get(id)?.owner.as_ref()?;
+            (owner.as_ptr() == Rc::as_ptr(parent)
+                && *owner_node == node
+                && *owner_generation == generation
+                && self.frame_timers_active(*id) == Some(true))
+            .then_some(*id)
         })
     }
 
     pub(crate) fn frame_owner(&self, frame_id: u32) -> Option<(u32, NodeId)> {
-        if self.frame_timers_active(frame_id) != Some(true) { return None; }
+        if self.frame_timers_active(frame_id) != Some(true) {
+            return None;
+        }
         let (parent, node, _) = self.frame_timers.get(&frame_id)?.owner.as_ref()?;
         Some((parent.upgrade()?.try_borrow().ok()?.frame_id, *node))
     }
@@ -1755,9 +2149,14 @@ impl RealmStates {
     pub(crate) fn cdp_nested_frame_owner_id(&mut self, frame_id: u32) -> Option<i32> {
         let context_id = self.context_for_frame(frame_id)?;
         let context = self.frame_contexts.get_mut(&context_id)?;
-        if let Some(id) = context.cdp_owner_id { return Some(id); }
-        let id = NEXT_CDP_FRAME_OWNER.fetch_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed,
-            |id| id.checked_sub(1)).ok()?;
+        if let Some(id) = context.cdp_owner_id {
+            return Some(id);
+        }
+        let id = NEXT_CDP_FRAME_OWNER
+            .fetch_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed, |id| {
+                id.checked_sub(1)
+            })
+            .ok()?;
         context.cdp_owner_id = Some(id);
         self.cdp_frame_owners.insert(id, context_id);
         Some(id)
@@ -1765,7 +2164,9 @@ impl RealmStates {
 
     pub(crate) fn cdp_nested_frame_owner(&self, owner_id: i32) -> Option<(SharedState, NodeId)> {
         let context_id = *self.cdp_frame_owners.get(&owner_id)?;
-        if self.frame_context_active(context_id) != Some(true) { return None; }
+        if self.frame_context_active(context_id) != Some(true) {
+            return None;
+        }
         let (parent, node, _) = self.frame_contexts.get(&context_id)?.owner.as_ref()?;
         Some((parent.upgrade()?, *node))
     }
@@ -1900,7 +2301,9 @@ fn render_mutation_impact(
                 .map(|(_, local)| local)
                 .unwrap_or(qualified);
             let actual_change = dom
-                .with_node(target, |node| node.get_attribute_ns(namespace, local) != Some(value))
+                .with_node(target, |node| {
+                    node.get_attribute_ns(namespace, local) != Some(value)
+                })
                 .unwrap_or(true);
             RenderMutationImpact {
                 connected: node_is_connected(dom, target),
@@ -1938,9 +2341,10 @@ fn render_mutation_impact(
             let (Some(parent), Some(child)) = (node(arg1), node(arg2)) else {
                 return RenderMutationImpact::default();
             };
-            let (Some(()), Some(old_parent)) =
-                (dom.with_node(parent, |_| ()), dom.with_node(child, |node| node.parent))
-            else {
+            let (Some(()), Some(old_parent)) = (
+                dom.with_node(parent, |_| ()),
+                dom.with_node(child, |node| node.parent),
+            ) else {
                 return RenderMutationImpact::default();
             };
             let already_last = old_parent == Some(parent)
@@ -1949,7 +2353,9 @@ fn render_mutation_impact(
                 // Moving a connected node into a detached subtree removes its
                 // old box, while attaching a detached node creates a new one.
                 connected: node_is_connected(dom, parent) || node_is_connected(dom, child),
-                actual_change: !already_last || dom.has_cssom_stylesheet(parent) || dom.has_cssom_stylesheet(child),
+                actual_change: !already_last
+                    || dom.has_cssom_stylesheet(parent)
+                    || dom.has_cssom_stylesheet(child),
             }
         }
         "remove_child" => {
@@ -1958,7 +2364,9 @@ fn render_mutation_impact(
             };
             RenderMutationImpact {
                 connected: node_is_connected(dom, child),
-                actual_change: dom.with_node(child, |node| node.parent.is_some()).unwrap_or(false),
+                actual_change: dom
+                    .with_node(child, |node| node.parent.is_some())
+                    .unwrap_or(false),
             }
         }
         "insert_before" => {
@@ -1977,8 +2385,10 @@ fn render_mutation_impact(
             let already_immediately_before = reference_prev == Some(new_node);
             RenderMutationImpact {
                 connected: node_is_connected(dom, reference_parent) || new_was_connected,
-                actual_change: new_node != reference && (!already_immediately_before
-                    || dom.has_cssom_stylesheet(reference_parent) || dom.has_cssom_stylesheet(new_node)),
+                actual_change: new_node != reference
+                    && (!already_immediately_before
+                        || dom.has_cssom_stylesheet(reference_parent)
+                        || dom.has_cssom_stylesheet(new_node)),
             }
         }
         "set_inner_html" | "set_inner_html_context" => {
@@ -1999,11 +2409,12 @@ fn render_mutation_impact(
             let changed = dom
                 .with_node(target, |node| match &node.data {
                     NodeData::Text { contents } => {
-                        contents.as_str() != arg2 || node.parent.is_some_and(|parent| dom.has_cssom_stylesheet(parent))
-                    }
-                    NodeData::Comment { contents } => {
                         contents.as_str() != arg2
+                            || node
+                                .parent
+                                .is_some_and(|parent| dom.has_cssom_stylesheet(parent))
                     }
+                    NodeData::Comment { contents } => contents.as_str() != arg2,
                     NodeData::ProcessingInstruction { data, .. } => data.as_str() != arg2,
                     // Element/DocumentFragment textContent replaces their
                     // child structure, which can change style even when the
@@ -2059,15 +2470,16 @@ fn retained_style_mutation(
             let keep_value = keep_inline_style_values || !name.eq_ignore_ascii_case("style");
             Some(
                 obscura_render::AttributeStyleMutation {
-                node,
-                name: name.to_string(),
-                old_value: keep_value.then(|| {
-                        dom.with_node(node, |node| node.get_attribute(name).map(str::to_owned))
-                            .flatten()
-                    })
-                    .flatten(),
-                new_value: keep_value.then(|| value.to_string()),
-            }
+                    node,
+                    name: name.to_string(),
+                    old_value: keep_value
+                        .then(|| {
+                            dom.with_node(node, |node| node.get_attribute(name).map(str::to_owned))
+                                .flatten()
+                        })
+                        .flatten(),
+                    new_value: keep_value.then(|| value.to_string()),
+                }
                 .into(),
             )
         }
@@ -2080,15 +2492,16 @@ fn retained_style_mutation(
             let keep_value = keep_inline_style_values || !arg2.eq_ignore_ascii_case("style");
             Some(
                 obscura_render::AttributeStyleMutation {
-                node,
-                name: arg2.to_string(),
-                old_value: keep_value.then(|| {
-                        dom.with_node(node, |node| node.get_attribute(arg2).map(str::to_owned))
-                            .flatten()
-                    })
-                    .flatten(),
-                new_value: None,
-            }
+                    node,
+                    name: arg2.to_string(),
+                    old_value: keep_value
+                        .then(|| {
+                            dom.with_node(node, |node| node.get_attribute(arg2).map(str::to_owned))
+                                .flatten()
+                        })
+                        .flatten(),
+                    new_value: None,
+                }
                 .into(),
             )
         }
@@ -2125,16 +2538,10 @@ fn retained_style_mutation(
                 .into(),
             )
         }
-        "set_text_content" => match dom
-            .with_node(node, |node| matches!(node.data, NodeData::Text { .. }).then_some(node.parent))?
-        {
-            Some(parent) => Some(
-                obscura_render::TreeStyleMutation::Text {
-                    node,
-                    parent,
-                }
-                .into(),
-            ),
+        "set_text_content" => match dom.with_node(node, |node| {
+            matches!(node.data, NodeData::Text { .. }).then_some(node.parent)
+        })? {
+            Some(parent) => Some(obscura_render::TreeStyleMutation::Text { node, parent }.into()),
             // Element/fragment textContent replaces a child list. That can
             // flip :empty and structural/relational selectors, so the local
             // text fast path cannot describe the mutation safely.
@@ -2268,17 +2675,31 @@ impl RenderResourceFetcher {
             #[cfg(feature = "stealth")]
             stealth_client: state.stealth_client.clone(),
             callbacks: state.callbacks.clone(),
-            interception: state.intercept_tx.as_ref().filter(|_| state.intercept_enabled).map(|tx| Arc::new(RenderResourceInterception {
-                tx: tx.clone(), patterns: state.intercept_url_patterns.clone(),
-                page_id: state.intercept_page_id.clone(),
-            })),
+            interception: state
+                .intercept_tx
+                .as_ref()
+                .filter(|_| state.intercept_enabled)
+                .map(|tx| {
+                    Arc::new(RenderResourceInterception {
+                        tx: tx.clone(),
+                        patterns: state.intercept_url_patterns.clone(),
+                        page_id: state.intercept_page_id.clone(),
+                    })
+                }),
         }
     }
 
-    pub(crate) async fn fetch(&self, url: &url::Url, request: ResourceRequest) -> (Option<obscura_net::Response>, Option<JsNetworkEvent>) {
+    pub(crate) async fn fetch(
+        &self,
+        url: &url::Url,
+        request: ResourceRequest,
+    ) -> (Option<obscura_net::Response>, Option<JsNetworkEvent>) {
         let Some(interception) = self.interception.as_ref().filter(|interception| {
-            matches!(url.scheme(), "http" | "https") && should_intercept_url(true, &interception.patterns, url.as_str())
-        }) else { return (self.fetch_unintercepted(url, request).await, None); };
+            matches!(url.scheme(), "http" | "https")
+                && should_intercept_url(true, &interception.patterns, url.as_str())
+        }) else {
+            return (self.fetch_unintercepted(url, request).await, None);
+        };
         let mut target = url.clone();
         let mut method = String::from("GET");
         let mut headers = None;
@@ -2297,25 +2718,64 @@ impl RenderResourceFetcher {
                 Some(client) => client.extra_headers.read().await.clone(),
                 None => HashMap::new(),
             };
-            static NEXT_RENDER_REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-            let request_id = format!("render-{}", NEXT_RENDER_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-            let kind = if request.resource_type == ResourceType::Font { "Font" } else { "Image" };
+            static NEXT_RENDER_REQUEST: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(1);
+            let request_id = format!(
+                "render-{}",
+                NEXT_RENDER_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            );
+            let kind = if request.resource_type == ResourceType::Font {
+                "Font"
+            } else {
+                "Image"
+            };
             let (resolver, resolution) = tokio::sync::oneshot::channel();
-            if interception.tx.send(InterceptedRequest { request_id: request_id.clone(), page_id: interception.page_id.clone(),
-                url: url.to_string(), method: method.clone(), headers: request_headers,
-                resource_type: kind.into(), resolver }).is_ok() {
-                event = Some(JsNetworkEvent { request_id, intercepted: true, url: url.to_string(), method: method.clone(),
-                    resource_type: kind.into(), status: 0, response_headers: HashMap::new(), body_size: 0,
-                    timestamp: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64(),
-                    error_text: Some("net::ERR_FAILED".into()) });
+            if interception
+                .tx
+                .send(InterceptedRequest {
+                    request_id: request_id.clone(),
+                    page_id: interception.page_id.clone(),
+                    url: url.to_string(),
+                    method: method.clone(),
+                    headers: request_headers,
+                    resource_type: kind.into(),
+                    resolver,
+                })
+                .is_ok()
+            {
+                event = Some(JsNetworkEvent {
+                    request_id,
+                    intercepted: true,
+                    url: url.to_string(),
+                    method: method.clone(),
+                    resource_type: kind.into(),
+                    status: 0,
+                    response_headers: HashMap::new(),
+                    body_size: 0,
+                    timestamp: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs_f64(),
+                    error_text: Some("net::ERR_FAILED".into()),
+                });
                 match resolution.await {
                     // The CDP resolution consumer emits the explicit failure.
                     Ok(InterceptResolution::Fail { .. }) => return (None, None),
-                    Err(_) => { event.as_mut().unwrap().error_text = Some("net::ERR_ABORTED".into()); return (None, event); }
-                    Ok(InterceptResolution::Continue { url: rewrite, method: changed_method, headers: changed_headers, body: changed_body }) => {
+                    Err(_) => {
+                        event.as_mut().unwrap().error_text = Some("net::ERR_ABORTED".into());
+                        return (None, event);
+                    }
+                    Ok(InterceptResolution::Continue {
+                        url: rewrite,
+                        method: changed_method,
+                        headers: changed_headers,
+                        body: changed_body,
+                    }) => {
                         if let Some(rewrite) = rewrite {
                             match url::Url::parse(&rewrite) {
-                                Ok(rewrite) if matches!(rewrite.scheme(), "http" | "https") => target = rewrite,
+                                Ok(rewrite) if matches!(rewrite.scheme(), "http" | "https") => {
+                                    target = rewrite
+                                }
                                 _ => return (None, event),
                             }
                         }
@@ -2323,40 +2783,109 @@ impl RenderResourceFetcher {
                         headers = changed_headers;
                         body = changed_body;
                     }
-                    Ok(InterceptResolution::Fulfill { status, headers: supplied, body, body_base64 }) => {
-                        let bytes = if body_base64.is_empty() { body.into_bytes() } else {
-                            match BASE64.decode(body_base64) { Ok(bytes) => bytes, Err(_) => return (None, event) }
+                    Ok(InterceptResolution::Fulfill {
+                        status,
+                        headers: supplied,
+                        body,
+                        body_base64,
+                    }) => {
+                        let bytes = if body_base64.is_empty() {
+                            body.into_bytes()
+                        } else {
+                            match BASE64.decode(body_base64) {
+                                Ok(bytes) => bytes,
+                                Err(_) => return (None, event),
+                            }
                         };
-                        if bytes.len() > request.max_response_bytes { return (None, event); }
-                        let headers: HashMap<_, _> = supplied.into_iter().map(|(name, value)| (name.to_ascii_lowercase(), value)).collect();
-                        if request.mode == RequestMode::Cors && request.initiator.as_ref().is_none_or(|origin| origin.origin() != url.origin()) {
-                            let origin = request.initiator.as_ref().map(|origin| origin.origin().ascii_serialization()).unwrap_or_else(|| "null".into());
-                            let credentials = if request.credentials == RequestCredentials::Include { FetchCredentials::Include } else { FetchCredentials::SameOrigin };
-                            if !cors_response_allows(credentials, &origin, headers.get("access-control-allow-origin").map(String::as_str).unwrap_or(""),
-                                headers.get("access-control-allow-credentials").map(String::as_str).unwrap_or("")) { return (None, event); }
+                        if bytes.len() > request.max_response_bytes {
+                            return (None, event);
+                        }
+                        let headers: HashMap<_, _> = supplied
+                            .into_iter()
+                            .map(|(name, value)| (name.to_ascii_lowercase(), value))
+                            .collect();
+                        if request.mode == RequestMode::Cors
+                            && request
+                                .initiator
+                                .as_ref()
+                                .is_none_or(|origin| origin.origin() != url.origin())
+                        {
+                            let origin = request
+                                .initiator
+                                .as_ref()
+                                .map(|origin| origin.origin().ascii_serialization())
+                                .unwrap_or_else(|| "null".into());
+                            let credentials = if request.credentials == RequestCredentials::Include
+                            {
+                                FetchCredentials::Include
+                            } else {
+                                FetchCredentials::SameOrigin
+                            };
+                            if !cors_response_allows(
+                                credentials,
+                                &origin,
+                                headers
+                                    .get("access-control-allow-origin")
+                                    .map(String::as_str)
+                                    .unwrap_or(""),
+                                headers
+                                    .get("access-control-allow-credentials")
+                                    .map(String::as_str)
+                                    .unwrap_or(""),
+                            ) {
+                                return (None, event);
+                            }
                         }
                         let credentials = match request.credentials {
                             RequestCredentials::Include => FetchCredentials::Include,
                             RequestCredentials::SameOrigin => FetchCredentials::SameOrigin,
                             RequestCredentials::Omit => FetchCredentials::Omit,
                         };
-                        let origin = request.initiator.as_ref().map(|origin| origin.origin().ascii_serialization()).unwrap_or_else(|| "null".into());
+                        let origin = request
+                            .initiator
+                            .as_ref()
+                            .map(|origin| origin.origin().ascii_serialization())
+                            .unwrap_or_else(|| "null".into());
                         if credentials.allows(&origin, url.as_str()) {
-                            let cookie_jar = self.http_client.as_ref().map(|client| client.cookie_jar.as_ref());
+                            let cookie_jar = self
+                                .http_client
+                                .as_ref()
+                                .map(|client| client.cookie_jar.as_ref());
                             #[cfg(feature = "stealth")]
-                            let cookie_jar = self.stealth_client.as_ref().map(|client| client.cookie_jar.as_ref()).or(cookie_jar);
-                            if let (Some(cookie_jar), Some(cookies)) = (cookie_jar, headers.get("set-cookie")) {
-                                for cookie in cookies.lines() { cookie_jar.set_cookie(cookie, url); }
+                            let cookie_jar = self
+                                .stealth_client
+                                .as_ref()
+                                .map(|client| client.cookie_jar.as_ref())
+                                .or(cookie_jar);
+                            if let (Some(cookie_jar), Some(cookies)) =
+                                (cookie_jar, headers.get("set-cookie"))
+                            {
+                                for cookie in cookies.lines() {
+                                    cookie_jar.set_cookie(cookie, url);
+                                }
                             }
                         }
-                        fulfilled = Some(obscura_net::Response { url: url.clone(), status, headers, body: bytes, redirected_from: Vec::new() });
+                        fulfilled = Some(obscura_net::Response {
+                            url: url.clone(),
+                            status,
+                            headers,
+                            body: bytes,
+                            redirected_from: Vec::new(),
+                        });
                     }
                 }
-            } else { return (self.fetch_unintercepted(url, request).await, None); }
+            } else {
+                return (self.fetch_unintercepted(url, request).await, None);
+            }
         }
         let response = if let Some(response) = fulfilled {
             if let Some(callbacks) = &self.callbacks {
-                let info = obscura_net::RequestInfo { url: url.clone(), method: method.clone(), headers: HashMap::new(), resource_type: request.resource_type };
+                let info = obscura_net::RequestInfo {
+                    url: url.clone(),
+                    method: method.clone(),
+                    headers: HashMap::new(),
+                    resource_type: request.resource_type,
+                };
                 callbacks.fire_request(&info).await;
                 callbacks.fire_response(&info, &response).await;
             }
@@ -2366,23 +2895,64 @@ impl RenderResourceFetcher {
             // including the private-network gate and guarded DNS resolution.
             #[cfg(feature = "stealth")]
             let result = match (&self.stealth_client, &self.http_client) {
-                (Some(client), _) => client.fetch_resource_request_with_callbacks(&target, request, &method, body, headers, self.callbacks.as_deref()).await,
-                (_, Some(client)) => client.fetch_resource_request_with_callbacks(&target, request, &method, body, headers, self.callbacks.as_deref()).await,
+                (Some(client), _) => {
+                    client
+                        .fetch_resource_request_with_callbacks(
+                            &target,
+                            request,
+                            &method,
+                            body,
+                            headers,
+                            self.callbacks.as_deref(),
+                        )
+                        .await
+                }
+                (_, Some(client)) => {
+                    client
+                        .fetch_resource_request_with_callbacks(
+                            &target,
+                            request,
+                            &method,
+                            body,
+                            headers,
+                            self.callbacks.as_deref(),
+                        )
+                        .await
+                }
                 _ => return (None, event),
             };
             #[cfg(not(feature = "stealth"))]
             let result = match &self.http_client {
-                Some(client) => client.fetch_resource_request_with_callbacks(&target, request, &method, body, headers, self.callbacks.as_deref()).await,
+                Some(client) => {
+                    client
+                        .fetch_resource_request_with_callbacks(
+                            &target,
+                            request,
+                            &method,
+                            body,
+                            headers,
+                            self.callbacks.as_deref(),
+                        )
+                        .await
+                }
                 None => return (None, event),
             };
             match result {
                 Ok(response) => Some(response),
-                Err(error) => { if let Some(event) = &mut event { event.error_text = Some(error.to_string()); } None }
+                Err(error) => {
+                    if let Some(event) = &mut event {
+                        event.error_text = Some(error.to_string());
+                    }
+                    None
+                }
             }
         };
         if let Some(event) = &mut event {
             event.method = method;
-            event.timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+            event.timestamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs_f64();
             if let Some(response) = &response {
                 event.status = response.status;
                 event.response_headers = response.headers.clone();
@@ -2393,13 +2963,23 @@ impl RenderResourceFetcher {
         (response, event)
     }
 
-    async fn fetch_unintercepted(&self, url: &url::Url, request: ResourceRequest) -> Option<obscura_net::Response> {
+    async fn fetch_unintercepted(
+        &self,
+        url: &url::Url,
+        request: ResourceRequest,
+    ) -> Option<obscura_net::Response> {
         #[cfg(feature = "stealth")]
         if let Some(client) = &self.stealth_client {
-            return client.fetch_resource_with_callbacks(url, request, self.callbacks.as_deref()).await.ok();
+            return client
+                .fetch_resource_with_callbacks(url, request, self.callbacks.as_deref())
+                .await
+                .ok();
         }
         match &self.http_client {
-            Some(client) => client.fetch_resource_with_callbacks(url, request, self.callbacks.as_deref()).await.ok(),
+            Some(client) => client
+                .fetch_resource_with_callbacks(url, request, self.callbacks.as_deref())
+                .await
+                .ok(),
             None => None,
         }
     }
@@ -2557,13 +3137,25 @@ fn op_execute_classic_script<'s, 'i>(
     source: v8::Local<'s, v8::String>,
 ) -> Result<(), deno_error::JsErrorBox> {
     // Bound ops live in main; use the private caller's creation realm for frames.
-    let context = realm.get_creation_context(scope)
+    let context = realm
+        .get_creation_context(scope)
         .ok_or_else(|| deno_error::JsErrorBox::type_error("Invalid script realm"))?;
     let scope = &mut v8::ContextScope::new(scope, context);
     // shortcut: preserve document-based imports until per-script bases are tracked.
     let name = v8::String::empty(scope);
-    let origin = v8::ScriptOrigin::new(scope, name.into(), 0, 0, false, 0, None,
-        false, false, false, None);
+    let origin = v8::ScriptOrigin::new(
+        scope,
+        name.into(),
+        0,
+        0,
+        false,
+        0,
+        None,
+        false,
+        false,
+        false,
+        None,
+    );
     if let Some(script) = v8::Script::compile(scope, source, Some(&origin)) {
         let _ = script.run(scope);
     }
@@ -2592,12 +3184,7 @@ fn op_script_try_start(state: &OpState, nid: u32, frame_id: u32) -> bool {
 /// tree. Layout intentionally remains unaware of the detached root until
 /// scoped style, slot assignment, and composed-tree paint are implemented.
 #[op2(fast)]
-fn op_shadow_attach(
-    state: &OpState,
-    host_nid: u32,
-    #[string] mode: String,
-    frame_id: u32,
-) -> i32 {
+fn op_shadow_attach(state: &OpState, host_nid: u32, #[string] mode: String, frame_id: u32) -> i32 {
     let mode = match mode.as_str() {
         "open" => ShadowRootMode::Open,
         "closed" => ShadowRootMode::Closed,
@@ -2721,17 +3308,27 @@ fn op_stylesheet_generation(state: &OpState, frame_id: u32, linked: bool) -> f64
     let shared = frame_state(state, frame_id);
     let state = shared.borrow();
     let generation = if linked {
-        state.dom.as_ref().map_or(0, |dom| dom.external_stylesheet_generation())
+        state
+            .dom
+            .as_ref()
+            .map_or(0, |dom| dom.external_stylesheet_generation())
     } else {
         state.activity_generation.wrapping_add(
-            state.dom.as_ref().map_or(0, |dom| dom.external_stylesheet_generation()))
+            state
+                .dom
+                .as_ref()
+                .map_or(0, |dom| dom.external_stylesheet_generation()),
+        )
     };
     generation as f64
 }
 
 #[op2(fast)]
 fn op_cssom_stylesheet_has(state: &OpState, owner_nid: u32, frame_id: u32) -> bool {
-    frame_state(state, frame_id).borrow().dom.as_ref()
+    frame_state(state, frame_id)
+        .borrow()
+        .dom
+        .as_ref()
         .is_some_and(|dom| dom.has_cssom_stylesheet(NodeId::new(owner_nid)))
 }
 
@@ -2747,14 +3344,28 @@ fn invalidate_cssom_render(state: &mut ObscuraState) {
 
 #[op2]
 fn op_cssom_stylesheet_update(
-    state: &OpState, owner_nid: u32, index: u32, delete_count: u32,
-    #[serde] rules: Vec<String>, reset: bool, frame_id: u32,
+    state: &OpState,
+    owner_nid: u32,
+    index: u32,
+    delete_count: u32,
+    #[serde] rules: Vec<String>,
+    reset: bool,
+    frame_id: u32,
 ) -> bool {
     let shared = frame_state(state, frame_id);
     let mut state = shared.borrow_mut();
-    let changed = state.dom.as_ref().is_some_and(|dom| dom.update_cssom_stylesheet(
-        NodeId::new(owner_nid), index as usize, delete_count as usize, rules, reset));
-    if changed { invalidate_cssom_render(&mut state); }
+    let changed = state.dom.as_ref().is_some_and(|dom| {
+        dom.update_cssom_stylesheet(
+            NodeId::new(owner_nid),
+            index as usize,
+            delete_count as usize,
+            rules,
+            reset,
+        )
+    });
+    if changed {
+        invalidate_cssom_render(&mut state);
+    }
     changed
 }
 
@@ -2762,7 +3373,11 @@ fn op_cssom_stylesheet_update(
 fn op_cssom_stylesheet_clear(state: &OpState, owner_nid: u32, frame_id: u32) {
     let shared = frame_state(state, frame_id);
     let mut state = shared.borrow_mut();
-    if state.dom.as_ref().is_some_and(|dom| dom.clear_cssom_stylesheet(NodeId::new(owner_nid))) {
+    if state
+        .dom
+        .as_ref()
+        .is_some_and(|dom| dom.clear_cssom_stylesheet(NodeId::new(owner_nid)))
+    {
         invalidate_cssom_render(&mut state);
     }
 }
@@ -2793,20 +3408,30 @@ fn op_external_stylesheet_get(state: &OpState, owner_nid: u32, frame_id: u32) ->
 }
 
 fn window_named_attributes(node: &obscura_dom::tree::Node) -> [Option<&str>; 2] {
-    let Some(tag) = node.as_element() else { return [None, None] };
+    let Some(tag) = node.as_element() else {
+        return [None, None];
+    };
     let name = (tag.ns.as_ref() == "http://www.w3.org/1999/xhtml"
-        && matches!(tag.local.as_ref(), "embed" | "form" | "iframe" | "img" | "object"))
-        .then(|| node.get_attribute_ns("", "name")).flatten();
+        && matches!(
+            tag.local.as_ref(),
+            "embed" | "form" | "iframe" | "img" | "object"
+        ))
+    .then(|| node.get_attribute_ns("", "name"))
+    .flatten();
     [node.get_attribute_ns("", "id"), name].map(|value| value.filter(|value| !value.is_empty()))
 }
 
 #[op2(fast)]
 fn op_form_owner(state: &OpState, nid: u32, frame_id: u32) -> i32 {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        frame_state(state, frame_id).borrow().dom.as_ref()
+        frame_state(state, frame_id)
+            .borrow()
+            .dom
+            .as_ref()
             .and_then(|dom| dom.form_owner(NodeId::new(nid)))
             .map_or(-1, |form| form.raw() as i32)
-    })).unwrap_or_else(|_| {
+    }))
+    .unwrap_or_else(|_| {
         tracing::error!("op_form_owner panicked; returning null");
         -1
     })
@@ -2814,7 +3439,9 @@ fn op_form_owner(state: &OpState, nid: u32, frame_id: u32) -> i32 {
 
 #[op2]
 fn op_form_cache_buffer<'s, 'i>(
-    scope: &mut v8::PinScope<'s, 'i>, state: &OpState, frame_id: u32,
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &OpState,
+    frame_id: u32,
 ) -> v8::Local<'s, v8::Value> {
     let backing_store = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let shared = frame_state(state, frame_id);
@@ -2836,16 +3463,21 @@ fn op_form_cache_buffer<'s, 'i>(
             return None;
         }
         let publisher = Arc::new(StdMutex::new(FormCachePublisher {
-            backing_store: backing_store.clone(), generation: Arc::downgrade(&generation),
+            backing_store: backing_store.clone(),
+            generation: Arc::downgrade(&generation),
         }));
         let observer = form_cache_observer(publisher.clone(), Arc::downgrade(&generation));
         observer(generation.load(AtomicOrdering::Relaxed));
         dom.watch_form_cache_generation(Arc::downgrade(&observer));
         state.form_cache_buffer = Some(FormCacheBuffer {
-            generation, backing_store: backing_store.clone(), publisher, observer: Some(observer),
+            generation,
+            backing_store: backing_store.clone(),
+            publisher,
+            observer: Some(observer),
         });
         Some(backing_store)
-    })).unwrap_or_else(|_| {
+    }))
+    .unwrap_or_else(|_| {
         tracing::error!("op_form_cache_buffer panicked; rejecting cache");
         None
     });
@@ -2858,10 +3490,13 @@ fn op_form_cache_buffer<'s, 'i>(
 #[op2(fast)]
 fn op_dom_mutation_generation(state: &OpState, frame_id: u32) -> f64 {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        frame_state(state, frame_id).try_borrow().ok()
+        frame_state(state, frame_id)
+            .try_borrow()
+            .ok()
             .and_then(|gs| gs.dom.as_ref().map(|dom| dom.mutation_generation() as f64))
             .unwrap_or(f64::NAN)
-    })).unwrap_or(f64::NAN)
+    }))
+    .unwrap_or(f64::NAN)
 }
 
 /// `op_dom`'s "parent_node", "first_child", "last_child", "next_sibling" and
@@ -2872,7 +3507,9 @@ fn op_dom_mutation_generation(state: &OpState, frame_id: u32) -> f64 {
 fn op_dom_link(state: &OpState, nid: u32, link: u32, frame_id: u32) -> i32 {
     let shared = frame_state(state, frame_id);
     let gs = shared.borrow();
-    let Some(dom) = gs.dom.as_ref() else { return -1 };
+    let Some(dom) = gs.dom.as_ref() else {
+        return -1;
+    };
     dom.with_node(NodeId::new(nid), |node| match link {
         0 => node.parent,
         1 => node.first_child,
@@ -2891,7 +3528,10 @@ fn op_dom_link(state: &OpState, nid: u32, link: u32, frame_id: u32) -> i32 {
 fn op_dom_text_content(state: &OpState, nid: u32, frame_id: u32) -> String {
     let shared = frame_state(state, frame_id);
     let gs = shared.borrow();
-    gs.dom.as_ref().map(|dom| dom.text_content(NodeId::new(nid))).unwrap_or_default()
+    gs.dom
+        .as_ref()
+        .map(|dom| dom.text_content(NodeId::new(nid)))
+        .unwrap_or_default()
 }
 
 /// `op_dom`'s "contains".
@@ -2899,7 +3539,9 @@ fn op_dom_text_content(state: &OpState, nid: u32, frame_id: u32) -> String {
 fn op_dom_contains(state: &OpState, nid: u32, other: u32, frame_id: u32) -> bool {
     let shared = frame_state(state, frame_id);
     let gs = shared.borrow();
-    gs.dom.as_ref().is_some_and(|dom| dom.is_descendant(NodeId::new(nid), NodeId::new(other)))
+    gs.dom
+        .as_ref()
+        .is_some_and(|dom| dom.is_descendant(NodeId::new(nid), NodeId::new(other)))
 }
 
 #[op2]
@@ -2921,10 +3563,14 @@ fn op_dom(
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         let registry = state.borrow::<Rc<RefCell<RealmStates>>>();
         if cmd == "retire_frame" {
-            if let Ok(id) = arg1.parse::<u32>() { registry.borrow_mut().retire_frame(id); }
+            if let Ok(id) = arg1.parse::<u32>() {
+                registry.borrow_mut().retire_frame(id);
+            }
             return "true".into();
         }
-        let removed = registry.borrow().frames_removed_by(&shared, &cmd, &arg1, &arg2);
+        let removed = registry
+            .borrow()
+            .frames_removed_by(&shared, &cmd, &arg1, &arg2);
         let result = op_dom_inner(shared, cmd, arg1, arg2);
         if result == "true" && !removed.is_empty() {
             let mut registry = registry.borrow_mut();
@@ -2933,7 +3579,10 @@ fn op_dom(
             registry.prune_frame_contexts();
             // The bootstrap unwraps this private mutation result before any
             // DOM caller sees it, and resets only the retired iframe identities.
-            let retired: Vec<_> = removed.into_iter().map(|(_, frame, node)| (frame, node)).collect();
+            let retired: Vec<_> = removed
+                .into_iter()
+                .map(|(_, frame, node)| (frame, node))
+                .collect();
             serde_json::json!({"__obscuraFrameRetirements":retired,"result":result}).to_string()
         } else {
             result
@@ -2960,11 +3609,17 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
         let timing = &state.navigation_timing;
         if arg1.is_empty() {
             let values: serde_json::Map<String, serde_json::Value> = NAVIGATION_TIMING_FIELDS
-                .iter().zip(timing.values).map(|(name, value)| (name.to_string(), value.into())).collect();
+                .iter()
+                .zip(timing.values)
+                .map(|(name, value)| (name.to_string(), value.into()))
+                .collect();
             return serde_json::Value::Object(values).to_string();
         }
-        return NAVIGATION_TIMING_FIELDS.iter().position(|field| *field == arg1)
-            .map(|index| timing.values[index].to_string()).unwrap_or_else(|| "null".into());
+        return NAVIGATION_TIMING_FIELDS
+            .iter()
+            .position(|field| *field == arg1)
+            .map(|index| timing.values[index].to_string())
+            .unwrap_or_else(|| "null".into());
     }
     if cmd == "performance_lifecycle" {
         shared.borrow_mut().navigation_timing.record(&arg1);
@@ -2973,7 +3628,9 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
     if cmd == "document_lifecycle" {
         let mut state = shared.borrow_mut();
         if arg1 == "load" {
-            if let Some(dom) = &state.dom { dom.mark_document_incomplete(false); }
+            if let Some(dom) = &state.dom {
+                dom.mark_document_incomplete(false);
+            }
         }
         // Page lifecycle collection is independent of Runtime.enable.
         // The queue remains bounded; CDP filters delivery by Page subscription.
@@ -2982,8 +3639,15 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
                 state.pending_runtime_events.pop_front();
             }
             let timestamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
-            state.pending_runtime_events.push_back(RuntimeEvent::DocumentLifecycle { name: arg1, timestamp });
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs_f64();
+            state
+                .pending_runtime_events
+                .push_back(RuntimeEvent::DocumentLifecycle {
+                    name: arg1,
+                    timestamp,
+                });
         }
         return "true".into();
     }
@@ -3064,9 +3728,10 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
             invalidate && !matches!(cmd.as_str(), "set_form_value" | "set_form_indeterminate");
         #[cfg(feature = "render")]
         let retained_style_mutation = if invalidate_geometry && state.prepared_render.is_some() {
-            state.dom.as_ref().and_then(|dom| {
-                retained_style_mutation(dom, &cmd, &arg1, &arg2, true)
-            })
+            state
+                .dom
+                .as_ref()
+                .and_then(|dom| retained_style_mutation(dom, &cmd, &arg1, &arg2, true))
         } else {
             None
         };
@@ -3116,16 +3781,25 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
             }
             let scope_root = match cmd.as_str() {
                 "append_child" => arg1.parse::<u32>().ok().map(NodeId::new),
-                "insert_before" => arg2
-                    .parse::<u32>()
-                    .ok()
-                    .map(NodeId::new)
-                    .and_then(|reference| state.dom.as_ref()?.with_node(reference, |node| node.parent).flatten()),
-                "remove_child" => arg1
-                    .parse::<u32>()
-                    .ok()
-                    .map(NodeId::new)
-                    .and_then(|child| state.dom.as_ref()?.with_node(child, |node| node.parent).flatten()),
+                "insert_before" => {
+                    arg2.parse::<u32>()
+                        .ok()
+                        .map(NodeId::new)
+                        .and_then(|reference| {
+                            state
+                                .dom
+                                .as_ref()?
+                                .with_node(reference, |node| node.parent)
+                                .flatten()
+                        })
+                }
+                "remove_child" => arg1.parse::<u32>().ok().map(NodeId::new).and_then(|child| {
+                    state
+                        .dom
+                        .as_ref()?
+                        .with_node(child, |node| node.parent)
+                        .flatten()
+                }),
                 "set_inner_html" | "set_inner_html_context" | "set_text_content" => {
                     arg1.parse::<u32>().ok().map(NodeId::new)
                 }
@@ -3207,21 +3881,27 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
             for node in std::iter::once(root).chain(dom.descendants(root)) {
                 dom.with_node(node, |node| {
                     for name in window_named_attributes(node).into_iter().flatten() {
-                        if seen.insert(name.to_string()) { names.push(name.to_string()); }
+                        if seen.insert(name.to_string()) {
+                            names.push(name.to_string());
+                        }
                     }
                 });
             }
             serde_json::to_string(&names).unwrap_or_else(|_| "[]".into())
         }
         "window_named_candidates" => {
-            if arg1.is_empty() { return "[]".into(); }
+            if arg1.is_empty() {
+                return "[]".into();
+            }
             let mut matches = Vec::new();
             for node_id in dom.descendants(dom.document()) {
                 dom.with_node(node_id, |node| {
                     let names = window_named_attributes(node);
                     if names.contains(&Some(arg1.as_str())) {
                         let named_frame = names[1] == Some(arg1.as_str())
-                            && node.as_element().is_some_and(|tag| tag.local.as_ref() == "iframe");
+                            && node
+                                .as_element()
+                                .is_some_and(|tag| tag.local.as_ref() == "iframe");
                         matches.push((node_id.index(), named_frame));
                     }
                 });
@@ -3229,7 +3909,12 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
             serde_json::to_string(&matches).unwrap_or_else(|_| "[]".into())
         }
         "document_node_id" => dom.document().index().to_string(),
-        "document_compat_mode" => if dom.is_quirks() { "BackCompat" } else { "CSS1Compat" }.into(),
+        "document_compat_mode" => if dom.is_quirks() {
+            "BackCompat"
+        } else {
+            "CSS1Compat"
+        }
+        .into(),
         "document_title" => {
             // The DOM is authoritative after parsing. In particular, script
             // changes through title.textContent must be reflected by
@@ -3251,10 +3936,14 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
         "document_url" => serde_json::to_string(&gs.url).unwrap_or("\"\"".into()),
         "scripting_enabled" => gs.scripting_enabled.to_string(),
         "sandbox_opaque_origin" => gs.sandbox_opaque_origin.to_string(),
-        "document_origin" => serde_json::to_string(&gs.inherited_origin.clone().unwrap_or_else(|| {
-            url::Url::parse(&gs.url).map(|url| url.origin().ascii_serialization())
-                .unwrap_or_else(|_| "null".to_string())
-        })).unwrap_or("\"null\"".into()),
+        "document_origin" => {
+            serde_json::to_string(&gs.inherited_origin.clone().unwrap_or_else(|| {
+                url::Url::parse(&gs.url)
+                    .map(|url| url.origin().ascii_serialization())
+                    .unwrap_or_else(|_| "null".to_string())
+            }))
+            .unwrap_or("\"null\"".into())
+        }
         // The base for relative URLs. It differs from document_url exactly when the page carries
         // a <base href>, and that is the point: HTML resolves against the base, not the document.
         "document_base_url" => serde_json::to_string(
@@ -3272,29 +3961,45 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
         "document_content_type" => {
             serde_json::to_string(&gs.content_type).unwrap_or("\"text/html\"".into())
         }
-        "document_current_script" => gs.current_script.map_or_else(|| "0".into(), |node| node.index().to_string()),
+        "document_current_script" => gs
+            .current_script
+            .map_or_else(|| "0".into(), |node| node.index().to_string()),
         "document_element" | "document_head" | "document_body" => {
-            let root = if arg1.is_empty() { Some(dom.document()) }
-                else { arg1.parse::<u32>().ok().map(NodeId::new) };
+            let root = if arg1.is_empty() {
+                Some(dom.document())
+            } else {
+                arg1.parse::<u32>().ok().map(NodeId::new)
+            };
             let element = root.and_then(|root| {
                 // A shim's element root differs from a container holding its current root.
                 if arg2 == "element" {
-                    return dom.borrow_node(root).and_then(|node| node.as_element().map(|_| root));
+                    return dom
+                        .borrow_node(root)
+                        .and_then(|node| node.as_element().map(|_| root));
                 }
                 dom.find_child(root, |node| node.as_element().is_some())
             });
             let found = element.and_then(|element| {
-                if cmd == "document_element" { return Some(element); }
+                if cmd == "document_element" {
+                    return Some(element);
+                }
                 let node = dom.borrow_node(element)?;
                 let name = node.as_element()?;
-                if name.ns.as_ref() != "http://www.w3.org/1999/xhtml" || name.local.as_ref() != "html" {
+                if name.ns.as_ref() != "http://www.w3.org/1999/xhtml"
+                    || name.local.as_ref() != "html"
+                {
                     return None;
                 }
-                dom.find_child(element, |node| node.as_element().is_some_and(|name| {
-                    name.ns.as_ref() == "http://www.w3.org/1999/xhtml"
-                        && if cmd == "document_head" { name.local.as_ref() == "head" }
-                           else { matches!(name.local.as_ref(), "body" | "frameset") }
-                }))
+                dom.find_child(element, |node| {
+                    node.as_element().is_some_and(|name| {
+                        name.ns.as_ref() == "http://www.w3.org/1999/xhtml"
+                            && if cmd == "document_head" {
+                                name.local.as_ref() == "head"
+                            } else {
+                                matches!(name.local.as_ref(), "body" | "frameset")
+                            }
+                    })
+                })
             });
             found.map_or_else(|| "-1".into(), |node| node.index().to_string())
         }
@@ -3319,7 +4024,8 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
             }
             "null".into()
         }
-        "get_element_by_id" => dom.document_element_by_id(&arg1)
+        "get_element_by_id" => dom
+            .document_element_by_id(&arg1)
             .map(|id| id.index().to_string())
             .unwrap_or("-1".into()),
         "query_selector" => dom
@@ -3440,18 +4146,22 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
         }
         "assigned_slot" => {
             let node = NodeId::new(arg1.parse::<u32>().unwrap_or(u32::MAX));
-            let valid = dom.with_node(node, |n| match arg2.as_str() {
-                "element" => n.is_element(),
-                "text" => matches!(n.data, NodeData::Text { .. }),
-                _ => false,
-            }).unwrap_or(false);
+            let valid = dom
+                .with_node(node, |n| match arg2.as_str() {
+                    "element" => n.is_element(),
+                    "text" => matches!(n.data, NodeData::Text { .. }),
+                    _ => false,
+                })
+                .unwrap_or(false);
             if !valid {
                 return "-2".into();
             }
             dom.assigned_slot(node)
-                .filter(|slot| dom.containing_shadow_root(*slot)
-                    .and_then(|root| dom.shadow_root_info(root))
-                    .is_some_and(|info| info.mode == ShadowRootMode::Open))
+                .filter(|slot| {
+                    dom.containing_shadow_root(*slot)
+                        .and_then(|root| dom.shadow_root_info(root))
+                        .is_some_and(|info| info.mode == ShadowRootMode::Open)
+                })
                 .map_or_else(|| "-1".into(), |slot| slot.index().to_string())
         }
         // Nodes directly assigned to an HTML <slot> (named slot assignment; the
@@ -3475,14 +4185,19 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
         "form_controls" => {
             let nid = NodeId::new(arg1.parse().unwrap_or(u32::MAX));
             serde_json::json!(dom.form_controls(nid).map(|controls| {
-                controls.into_iter().map(|control| control.index()).collect::<Vec<_>>()
-            })).to_string()
+                controls
+                    .into_iter()
+                    .map(|control| control.index())
+                    .collect::<Vec<_>>()
+            }))
+            .to_string()
         }
         "table_rows" => {
             let nid = NodeId::new(arg1.parse().unwrap_or(u32::MAX));
-            serde_json::json!(dom.table_rows(nid).map(|rows| {
-                rows.into_iter().map(|row| row.index()).collect::<Vec<_>>()
-            })).to_string()
+            serde_json::json!(dom
+                .table_rows(nid)
+                .map(|rows| { rows.into_iter().map(|row| row.index()).collect::<Vec<_>>() }))
+            .to_string()
         }
         "table_interface" => {
             let nid = NodeId::new(arg1.parse().unwrap_or(u32::MAX));
@@ -3498,8 +4213,12 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
                 _ => dom.table_row_cells(nid),
             };
             serde_json::json!(elements.map(|elements| {
-                elements.into_iter().map(|element| element.index()).collect::<Vec<_>>()
-            })).to_string()
+                elements
+                    .into_iter()
+                    .map(|element| element.index())
+                    .collect::<Vec<_>>()
+            }))
+            .to_string()
         }
         "table_row_index" | "table_section_row_index" | "table_cell_index" => {
             let nid = NodeId::new(arg1.parse().unwrap_or(u32::MAX));
@@ -3513,8 +4232,12 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
         "select_options" => {
             let nid = NodeId::new(arg1.parse().unwrap_or(u32::MAX));
             serde_json::json!(dom.select_options(nid).map(|options| {
-                options.into_iter().map(|option| option.index()).collect::<Vec<_>>()
-            })).to_string()
+                options
+                    .into_iter()
+                    .map(|option| option.index())
+                    .collect::<Vec<_>>()
+            }))
+            .to_string()
         }
         "option_index" => {
             let nid = NodeId::new(arg1.parse().unwrap_or(u32::MAX));
@@ -3522,27 +4245,36 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
         }
         "tag_name" => {
             let nid = arg1.parse::<u32>().unwrap_or(0);
-            dom
-                .with_node(NodeId::new(nid), |n| {
-                    n.as_element().map(|name| {
-                        let html = name.ns == html5ever::ns!(html);
-                        let tag = element_tag_name(name);
-                        if arg2 == "interface" && (!html || name.prefix.is_some()
-                            || name.local.as_ref().bytes().any(|byte| byte.is_ascii_uppercase())) {
-                            serde_json::json!([tag, name.ns.as_ref(), name.local.as_ref()]).to_string()
-                        } else {
-                            serde_json::Value::String(tag).to_string()
-                        }
-                    })
+            dom.with_node(NodeId::new(nid), |n| {
+                n.as_element().map(|name| {
+                    let html = name.ns == html5ever::ns!(html);
+                    let tag = element_tag_name(name);
+                    if arg2 == "interface"
+                        && (!html
+                            || name.prefix.is_some()
+                            || name
+                                .local
+                                .as_ref()
+                                .bytes()
+                                .any(|byte| byte.is_ascii_uppercase()))
+                    {
+                        serde_json::json!([tag, name.ns.as_ref(), name.local.as_ref()]).to_string()
+                    } else {
+                        serde_json::Value::String(tag).to_string()
+                    }
                 })
-                .flatten()
-                .unwrap_or_else(|| "\"\"".into())
+            })
+            .flatten()
+            .unwrap_or_else(|| "\"\"".into())
         }
         "prefix" => {
             let nid = arg1.parse::<u32>().unwrap_or(0);
-            let prefix = dom.with_node(NodeId::new(nid), |n| {
-                n.as_element().and_then(|name| name.prefix.as_ref().map(|prefix| prefix.to_string()))
-            }).flatten();
+            let prefix = dom
+                .with_node(NodeId::new(nid), |n| {
+                    n.as_element()
+                        .and_then(|name| name.prefix.as_ref().map(|prefix| prefix.to_string()))
+                })
+                .flatten();
             serde_json::to_string(&prefix).unwrap_or("null".into())
         }
         "local_name" => {
@@ -3579,7 +4311,10 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
         }
         "parse_html_document" => {
             let root = NodeId::new(arg1.parse::<u32>().unwrap_or(0));
-            if root == dom.document() || !dom.with_node(root, |node| matches!(node.data, NodeData::Document)).unwrap_or(false)
+            if root == dom.document()
+                || !dom
+                    .with_node(root, |node| matches!(node.data, NodeData::Document))
+                    .unwrap_or(false)
                 || !dom.children(root).is_empty()
             {
                 return "null".into();
@@ -3587,10 +4322,17 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
             use html5ever::tendril::TendrilSink;
             let mut options = html5ever::ParseOpts::default();
             options.tree_builder.scripting_enabled = false;
-            let parsed = html5ever::parse_document(DomTree::new(), options).from_utf8().one(arg2.as_bytes());
+            let parsed = html5ever::parse_document(DomTree::new(), options)
+                .from_utf8()
+                .one(arg2.as_bytes());
             dom.import_children_from(root, &parsed, parsed.document());
             mark_script_subtree_started(&gs, root);
-            if parsed.is_quirks() { "BackCompat" } else { "CSS1Compat" }.into()
+            if parsed.is_quirks() {
+                "BackCompat"
+            } else {
+                "CSS1Compat"
+            }
+            .into()
         }
         "attribute_metadata" => {
             let nid = arg1.parse::<u32>().unwrap_or(0);
@@ -3741,7 +4483,8 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
             let value = parts.next().unwrap_or("");
             if !qualified.is_empty() {
                 #[cfg(feature = "render")]
-                if ns.is_empty() && matches!(qualified, "src" | "srcset" | "sizes" | "crossorigin") {
+                if ns.is_empty() && matches!(qualified, "src" | "srcset" | "sizes" | "crossorigin")
+                {
                     gs.render_resources.forget_html_image_request(node_id);
                 }
                 let local = qualified
@@ -3769,7 +4512,8 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
             let node_id = NodeId::new(nid);
             let (ns, local) = arg2.split_once('\0').unwrap_or(("", arg2.as_str()));
             #[cfg(feature = "render")]
-            if arg2.starts_with('\0') && matches!(local, "src" | "srcset" | "sizes" | "crossorigin") {
+            if arg2.starts_with('\0') && matches!(local, "src" | "srcset" | "sizes" | "crossorigin")
+            {
                 gs.render_resources.forget_html_image_request(node_id);
             }
             if ns.is_empty() && local == "id" {
@@ -3855,8 +4599,10 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
                 // EOF scripts instead allow fresh explicit clones in Chromium.
                 if fragment.has_parser_started_scripts() {
                     gs.already_started_scripts.borrow_mut().extend(
-                        script_nodes_including_template_contents(dom, target).into_iter()
-                            .filter(|node| dom.parser_script_already_started(*node)));
+                        script_nodes_including_template_contents(dom, target)
+                            .into_iter()
+                            .filter(|node| dom.parser_script_already_started(*node)),
+                    );
                 }
             }
             "true".into()
@@ -3871,10 +4617,13 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
         "document_write" | "document_write_close" => {
             let mut slot = gs.write_stream.borrow_mut();
             let placements = if cmd == "document_write_close" {
-                let Some(mut stream) = slot.take() else { return "[]".into(); };
+                let Some(mut stream) = slot.take() else {
+                    return "[]".into();
+                };
                 stream.close(dom)
             } else {
-                slot.get_or_insert_with(|| DocumentWriteStream::new(false)).write(&arg2, dom)
+                slot.get_or_insert_with(|| DocumentWriteStream::new(false))
+                    .write(&arg2, dom)
             };
             if placements
                 .iter()
@@ -4042,11 +4791,13 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
                 .unwrap_or_default();
             serde_json::to_string(&val).unwrap_or("\"\"".into())
         }
-        "first_element_child" | "last_element_child" => {
-            arg1.parse::<u32>().ok()
-                .and_then(|nid| dom.element_child_from_edge(NodeId::new(nid), cmd == "last_element_child"))
-                .map_or_else(|| "-1".into(), |id| id.index().to_string())
-        }
+        "first_element_child" | "last_element_child" => arg1
+            .parse::<u32>()
+            .ok()
+            .and_then(|nid| {
+                dom.element_child_from_edge(NodeId::new(nid), cmd == "last_element_child")
+            })
+            .map_or_else(|| "-1".into(), |id| id.index().to_string()),
         "element_children" => {
             let nid = arg1.parse::<u32>().unwrap_or(0);
             let ids: Vec<i32> = dom
@@ -4066,7 +4817,8 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
         "contains" => {
             let nid = arg1.parse::<u32>().unwrap_or(0);
             let other = arg2.parse::<u32>().unwrap_or(0);
-            dom.is_descendant(NodeId::new(nid), NodeId::new(other)).to_string()
+            dom.is_descendant(NodeId::new(nid), NodeId::new(other))
+                .to_string()
         }
         // arg1 is an inclusive ancestor of arg2 through ordinary parents.
         "is_inclusive_ancestor" => {
@@ -4083,7 +4835,9 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
                 return "-1,-1".into();
             };
             let (prev, next) = dom
-                .with_node(NodeId::new(nid), |node| (node.prev_sibling, node.next_sibling))
+                .with_node(NodeId::new(nid), |node| {
+                    (node.prev_sibling, node.next_sibling)
+                })
                 .unwrap_or((None, None));
             let id = |value: Option<NodeId>| value.map_or(-1, |id| id.index() as i64);
             format!("{},{}", id(prev), id(next))
@@ -4222,34 +4976,50 @@ pub(crate) fn record_uncaught_exception(
         .and_then(|frame| frame.file_name.clone())
         .filter(|url| !url.is_empty())
         .unwrap_or_else(|| fallback_url.to_string());
-    let line_number = first.and_then(|frame| frame.line_number).unwrap_or(1).saturating_sub(1);
-    let column_number = first.and_then(|frame| frame.column_number).unwrap_or(1).saturating_sub(1);
-    let stack_trace = error.frames.iter().map(|frame| {
-        serde_json::json!({
-            "functionName": frame.function_name.as_deref().unwrap_or(""),
-            "scriptId": "",
-            "url": frame.file_name.as_deref().unwrap_or(fallback_url),
-            "lineNumber": frame.line_number.unwrap_or(1).saturating_sub(1),
-            "columnNumber": frame.column_number.unwrap_or(1).saturating_sub(1),
+    let line_number = first
+        .and_then(|frame| frame.line_number)
+        .unwrap_or(1)
+        .saturating_sub(1);
+    let column_number = first
+        .and_then(|frame| frame.column_number)
+        .unwrap_or(1)
+        .saturating_sub(1);
+    let stack_trace = error
+        .frames
+        .iter()
+        .map(|frame| {
+            serde_json::json!({
+                "functionName": frame.function_name.as_deref().unwrap_or(""),
+                "scriptId": "",
+                "url": frame.file_name.as_deref().unwrap_or(fallback_url),
+                "lineNumber": frame.line_number.unwrap_or(1).saturating_sub(1),
+                "columnNumber": frame.column_number.unwrap_or(1).saturating_sub(1),
+            })
         })
-    }).collect();
+        .collect();
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs_f64() * 1_000.0;
+        .as_secs_f64()
+        * 1_000.0;
     if state.pending_runtime_events.len() >= 1_024 {
         state.pending_runtime_events.pop_front();
     }
-    state.pending_runtime_events.push_back(RuntimeEvent::Exception(RuntimeExceptionEvent {
-        exception_id: state.runtime_exception_counter,
-        name: error.name.clone().unwrap_or_else(|| "Error".to_string()),
-        description: error.stack.clone().unwrap_or_else(|| error.exception_message.clone()),
-        url,
-        line_number,
-        column_number,
-        stack_trace,
-        timestamp,
-    }));
+    state
+        .pending_runtime_events
+        .push_back(RuntimeEvent::Exception(RuntimeExceptionEvent {
+            exception_id: state.runtime_exception_counter,
+            name: error.name.clone().unwrap_or_else(|| "Error".to_string()),
+            description: error
+                .stack
+                .clone()
+                .unwrap_or_else(|| error.exception_message.clone()),
+            url,
+            line_number,
+            column_number,
+            stack_trace,
+            timestamp,
+        }));
 }
 
 #[op2(nofast)]
@@ -4259,9 +5029,15 @@ fn op_report_browser_exception<'s, 'i>(
     error: v8::Local<'s, v8::Value>,
     frame_id: u32,
 ) {
-    let Some(owner) = posted_task_owner(state, frame_id) else { return; };
-    let Ok(page) = owner.try_borrow() else { return; };
-    if !page.runtime_events_enabled { return; }
+    let Some(owner) = posted_task_owner(state, frame_id) else {
+        return;
+    };
+    let Ok(page) = owner.try_borrow() else {
+        return;
+    };
+    if !page.runtime_events_enabled {
+        return;
+    }
     let url = page.url.clone();
     drop(page);
     let error = deno_core::error::JsError::from_v8_exception(scope, error);
@@ -4737,7 +5513,11 @@ pub fn url_matches_cdp_pattern(pattern: &str, url: &str) -> bool {
             }
             None if url.as_str().is_empty() => return true,
             Some(token) => {
-                let literal = if token == '\\' { next_pattern.next() } else { Some(token) };
+                let literal = if token == '\\' {
+                    next_pattern.next()
+                } else {
+                    Some(token)
+                };
                 let mut next_url = url.clone();
                 if let Some(character) = next_url.next() {
                     if token == '?' || literal == Some(character) {
@@ -4763,7 +5543,11 @@ pub fn url_matches_cdp_pattern(pattern: &str, url: &str) -> bool {
 /// Whether a scripted request is paused for the interception consumer. Like
 /// Chrome, only requests matching a `Fetch.enable` URL pattern pause.
 pub(crate) fn should_intercept_url(enabled: bool, patterns: &[String], url: &str) -> bool {
-    enabled && (patterns.is_empty() || patterns.iter().any(|pattern| url_matches_cdp_pattern(pattern, url)))
+    enabled
+        && (patterns.is_empty()
+            || patterns
+                .iter()
+                .any(|pattern| url_matches_cdp_pattern(pattern, url)))
 }
 
 /// Build the JS-facing result for an intercepted request a CDP client chose to
@@ -4818,16 +5602,39 @@ async fn op_fetch_url(
     // async-op code-generation limit with another positional argument.
     let (destination, cancel_rid) = match options {
         FetchOptions::Destination(destination) => (destination, None),
-        FetchOptions::Cancelable { cancel_rid, destination } => (destination, Some(cancel_rid)),
+        FetchOptions::Cancelable {
+            cancel_rid,
+            destination,
+        } => (destination, Some(cancel_rid)),
     };
-    let cancel = cancel_rid.map(|rid| state.borrow().resource_table.get::<FetchCancelResource>(rid)
-        .map(|resource| resource.0.clone())
-        .map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))).transpose()?;
-    let future = fetch_url_inner(state, url.clone(), method, headers_json, body, origin, mode, credentials,
-        destination, cancel.clone());
+    let cancel = cancel_rid
+        .map(|rid| {
+            state
+                .borrow()
+                .resource_table
+                .get::<FetchCancelResource>(rid)
+                .map(|resource| resource.0.clone())
+                .map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))
+        })
+        .transpose()?;
+    let future = fetch_url_inner(
+        state,
+        url.clone(),
+        method,
+        headers_json,
+        body,
+        origin,
+        mode,
+        credentials,
+        destination,
+        cancel.clone(),
+    );
     let result = match cancel {
-        Some(cancel) => future.or_cancel(cancel).await
-            .map_err(|_| deno_error::JsErrorBox::generic("Fetch was cancelled")).and_then(|r| r),
+        Some(cancel) => future
+            .or_cancel(cancel)
+            .await
+            .map_err(|_| deno_error::JsErrorBox::generic("Fetch was cancelled"))
+            .and_then(|r| r),
         None => future.await,
     };
     result
@@ -4837,23 +5644,37 @@ async fn op_fetch_url(
 #[serde(untagged)]
 enum FetchOptions {
     Destination(String),
-    Cancelable { cancel_rid: u32, destination: String },
+    Cancelable {
+        cancel_rid: u32,
+        destination: String,
+    },
 }
 
 async fn fetch_url_inner(
-    state: Rc<RefCell<OpState>>, url: String, method: String, headers_json: String,
-    body: JsBuffer, origin: String, mode: String, credentials: String,
-    destination: String, cancel: Option<Rc<CancelHandle>>,
+    state: Rc<RefCell<OpState>>,
+    url: String,
+    method: String,
+    headers_json: String,
+    body: JsBuffer,
+    origin: String,
+    mode: String,
+    credentials: String,
+    destination: String,
+    cancel: Option<Rc<CancelHandle>>,
 ) -> Result<String, deno_error::JsErrorBox> {
     let (resource_type, resource_type_name) = match destination.as_str() {
         "Script" => (ResourceType::Script, "Script"),
         "Stylesheet" => (ResourceType::Stylesheet, "Stylesheet"),
         "Document" => (ResourceType::Document, "Document"),
         "XHR" => (ResourceType::Xhr, "XHR"),
+        // Service Worker scripts: no-cors semantics, no Origin sent.
+        "ServiceWorkerScript" => (ResourceType::ServiceWorkerScript, "ServiceWorkerScript"),
         _ => (ResourceType::Fetch, "Fetch"),
     };
-    let internal_load = matches!(resource_type,
-        ResourceType::Script | ResourceType::Stylesheet | ResourceType::Document);
+    let internal_load = matches!(
+        resource_type,
+        ResourceType::Script | ResourceType::Stylesheet | ResourceType::Document
+    );
     let body = body.to_vec();
     tracing::debug!(
         "op_fetch_url called: {} {} (intercept check pending)",
@@ -4861,7 +5682,18 @@ async fn fetch_url_inner(
         url
     );
 
-    let (cookie_jar, in_flight, page_in_flight, intercept_tx, page_id, request_id, proxy_url, callbacks, http_client, stealth_client) = {
+    let (
+        cookie_jar,
+        in_flight,
+        page_in_flight,
+        intercept_tx,
+        page_id,
+        request_id,
+        proxy_url,
+        callbacks,
+        http_client,
+        stealth_client,
+    ) = {
         let state_borrow = state.borrow();
         let gs = state_borrow.borrow::<SharedState>().clone();
         let mut gs = gs.borrow_mut();
@@ -4899,7 +5731,10 @@ async fn fetch_url_inner(
         // the request start, completion and retained response body.
         // The CDP resolver map spans pages and navigations on a connection.
         static NEXT_REQUEST_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let request_id = format!("fetch-{}", NEXT_REQUEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let request_id = format!(
+            "fetch-{}",
+            NEXT_REQUEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
         let itx = if should_intercept_url(gs.intercept_enabled, &gs.intercept_url_patterns, &url) {
             gs.intercept_tx.clone()
         } else {
@@ -4951,10 +5786,16 @@ async fn fetch_url_inner(
     let mut network_guard = FetchNetworkGuard {
         state: Rc::downgrade(state.borrow().borrow::<SharedState>()),
         event: Some(JsNetworkEvent {
-            request_id: request_id.clone(), intercepted: false,
-            url: url.clone(), method: method.clone(), status: 0,
+            request_id: request_id.clone(),
+            intercepted: false,
+            url: url.clone(),
+            method: method.clone(),
+            status: 0,
             resource_type: resource_type_name.to_string(),
-            response_headers: HashMap::new(), body_size: 0, timestamp: 0.0, error_text: None,
+            response_headers: HashMap::new(),
+            body_size: 0,
+            timestamp: 0.0,
+            error_text: None,
         }),
         cancel: cancel.clone(),
     };
@@ -4995,18 +5836,35 @@ async fn fetch_url_inner(
                     // Keep fulfilled responses visible to CDP just like transport
                     // responses, including exact binary bodies and bounded retention.
                     let encoded = !bb.is_empty();
-                    let body_size = if encoded { bb.trim_end_matches('=').len() * 3 / 4 } else { b.len() };
-                    record_js_network_completion(&state, JsNetworkEvent {
-                        request_id: request_id.clone(), intercepted: true,
-                        error_text: None,
-                        url: url.clone(), method: method.clone(), status,
-                        resource_type: resource_type_name.to_string(),
-                        response_headers: h.clone(), body_size,
-                        timestamp: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default().as_secs_f64(),
-                    }, |_| CachedNetworkResponseBody::Encoded(StoredNetworkResponseBody {
-                        body: if encoded { bb.clone() } else { b.clone() }, base64_encoded: encoded,
-                    }));
+                    let body_size = if encoded {
+                        bb.trim_end_matches('=').len() * 3 / 4
+                    } else {
+                        b.len()
+                    };
+                    record_js_network_completion(
+                        &state,
+                        JsNetworkEvent {
+                            request_id: request_id.clone(),
+                            intercepted: true,
+                            error_text: None,
+                            url: url.clone(),
+                            method: method.clone(),
+                            status,
+                            resource_type: resource_type_name.to_string(),
+                            response_headers: h.clone(),
+                            body_size,
+                            timestamp: std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_secs_f64(),
+                        },
+                        |_| {
+                            CachedNetworkResponseBody::Encoded(StoredNetworkResponseBody {
+                                body: if encoded { bb.clone() } else { b.clone() },
+                                base64_encoded: encoded,
+                            })
+                        },
+                    );
                     let mut response = intercept_fulfill_response(
                         status,
                         h,
@@ -5177,8 +6035,8 @@ async fn fetch_url_inner(
             );
         }
         let preflight = preflight_request.send().await.map_err(|e| {
-                deno_error::JsErrorBox::generic(format!("CORS preflight failed: {}", e))
-            })?;
+            deno_error::JsErrorBox::generic(format!("CORS preflight failed: {}", e))
+        })?;
 
         // Fetch spec: the preflight response's status must be an ok status
         // before its CORS headers are consulted (#973).
@@ -5209,18 +6067,18 @@ async fn fetch_url_inner(
 
         let allowed_methods =
             parse_cors_header_list(preflight.headers(), "access-control-allow-methods")
-        .ok_or_else(|| {
-            deno_error::JsErrorBox::generic(
-                "CORS preflight returned an invalid Access-Control-Allow-Methods value",
-            )
-        })?;
+                .ok_or_else(|| {
+                    deno_error::JsErrorBox::generic(
+                        "CORS preflight returned an invalid Access-Control-Allow-Methods value",
+                    )
+                })?;
         let allowed_headers =
             parse_cors_header_list(preflight.headers(), "access-control-allow-headers")
-        .ok_or_else(|| {
-            deno_error::JsErrorBox::generic(
-                "CORS preflight returned an invalid Access-Control-Allow-Headers value",
-            )
-        })?;
+                .ok_or_else(|| {
+                    deno_error::JsErrorBox::generic(
+                        "CORS preflight returned an invalid Access-Control-Allow-Headers value",
+                    )
+                })?;
         let credentialed = credentials == FetchCredentials::Include;
         if !preflight_allows_method(&req_method, &allowed_methods, credentialed) {
             return Err(deno_error::JsErrorBox::generic(format!(
@@ -5341,7 +6199,9 @@ async fn fetch_url_inner(
                 counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 PageInFlightGuard(counter.clone())
             });
-            req.send().await.map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))?
+            req.send()
+                .await
+                .map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))?
         };
 
         if credentials_allowed {
@@ -5462,7 +6322,10 @@ async fn fetch_url_inner(
     let final_is_cross_origin = request_origin(&current_url)
         .map(|request_origin| request_origin != page_origin)
         .unwrap_or(false);
-    if final_is_cross_origin && mode == "cors" {
+    // Service Worker scripts are fetched with no-cors semantics: Chrome
+    // sends no Origin for them, so the CORS gate must not fire.
+    if final_is_cross_origin && mode == "cors" && resource_type != ResourceType::ServiceWorkerScript
+    {
         let allowed = resp_headers
             .get("access-control-allow-origin")
             .map(|s| s.as_str())
@@ -5517,31 +6380,57 @@ async fn fetch_url_inner(
         if let Some(ref cbs) = callbacks {
             if cbs.has_response_callbacks().await {
                 let resp = fetch_response(
-                    current_url.as_str(), status, resp_headers.clone(),
-                    resp_bytes.to_vec(), redirected_from,
+                    current_url.as_str(),
+                    status,
+                    resp_headers.clone(),
+                    resp_bytes.to_vec(),
+                    redirected_from,
                 );
                 let info = RequestInfo {
-                    url: resp.url.clone(), method: current_method.as_str().to_string(),
-                    headers: resp_headers.clone(), resource_type,
+                    url: resp.url.clone(),
+                    method: current_method.as_str().to_string(),
+                    headers: resp_headers.clone(),
+                    resource_type,
                 };
                 cbs.fire_response(&info, &resp).await;
             }
         }
         if let Some(state) = body_state.upgrade() {
-            record_js_network_completion(&state, JsNetworkEvent {
-                request_id, intercepted: was_intercepted,
-                error_text: None,
-                url: current_url, method: current_method.as_str().to_string(), status,
-                resource_type: resource_type_name.to_string(),
-                response_headers: resp_headers, body_size: resp_bytes.len(),
-                timestamp: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default().as_secs_f64(),
-            }, |event| CachedNetworkResponseBody::raw(
-                &resp_bytes, event.response_headers.get("content-type").map(String::as_str),
-            ));
+            record_js_network_completion(
+                &state,
+                JsNetworkEvent {
+                    request_id,
+                    intercepted: was_intercepted,
+                    error_text: None,
+                    url: current_url,
+                    method: current_method.as_str().to_string(),
+                    status,
+                    resource_type: resource_type_name.to_string(),
+                    response_headers: resp_headers,
+                    body_size: resp_bytes.len(),
+                    timestamp: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs_f64(),
+                },
+                |event| {
+                    CachedNetworkResponseBody::raw(
+                        &resp_bytes,
+                        event
+                            .response_headers
+                            .get("content-type")
+                            .map(String::as_str),
+                    )
+                },
+            );
         }
         network_guard.event = None;
-        tracing::debug!("op_fetch_url completed: {} {} ({} bytes)", method, url, resp_bytes.len());
+        tracing::debug!(
+            "op_fetch_url completed: {} {} ({} bytes)",
+            method,
+            url,
+            resp_bytes.len()
+        );
         Ok(resp_bytes)
     });
     fetch_body_result(&state, metadata, body, internal_load, cancel).await
@@ -5629,9 +6518,21 @@ async fn stealth_fetch_all(
         if !req_headers.contains_key("accept-language") {
             req_headers.insert("accept-language".to_string(), "zh-CN,zh;q=0.9".to_string());
         }
-        let fetch_site = if current_is_cross_origin { "cross-site" } else { "same-origin" };
+        let fetch_site = if current_is_cross_origin {
+            "cross-site"
+        } else {
+            "same-origin"
+        };
         req_headers.insert("sec-fetch-site".to_string(), fetch_site.to_string());
-        req_headers.insert("sec-fetch-mode".to_string(), if current_method == "GET" { "cors" } else { "no-cors" }.to_string());
+        req_headers.insert(
+            "sec-fetch-mode".to_string(),
+            if current_method == "GET" {
+                "cors"
+            } else {
+                "no-cors"
+            }
+            .to_string(),
+        );
         req_headers.insert("sec-fetch-dest".to_string(), "empty".to_string());
         if !req_headers.contains_key("referer") {
             req_headers.insert("referer".to_string(), format!("{}/", page_origin));
@@ -5736,7 +6637,10 @@ async fn stealth_fetch_all(
     let final_is_cross_origin = request_origin(&current_url)
         .map(|request_origin| request_origin != page_origin)
         .unwrap_or(false);
-    if final_is_cross_origin && mode == "cors" {
+    // Service Worker scripts are fetched with no-cors semantics: Chrome
+    // sends no Origin for them, so the CORS gate must not fire.
+    if final_is_cross_origin && mode == "cors" && resource_type != ResourceType::ServiceWorkerScript
+    {
         let allowed = resp_headers
             .get("access-control-allow-origin")
             .map(|s| s.as_str())
@@ -5785,17 +6689,24 @@ async fn stealth_fetch_all(
     let body = Box::pin(async move {
         let _page_in_flight = page_in_flight;
         let mut network_guard = network_guard;
-        let resp_bytes = response.body.await
+        let resp_bytes = response
+            .body
+            .await
             .map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))?;
         if let Some(ref cbs) = callbacks {
             if cbs.has_response_callbacks().await {
                 let resp = fetch_response(
-                    current_url.as_str(), status, resp_headers.clone(),
-                    resp_bytes.clone(), redirected_from,
+                    current_url.as_str(),
+                    status,
+                    resp_headers.clone(),
+                    resp_bytes.clone(),
+                    redirected_from,
                 );
                 let info = RequestInfo {
-                    url: resp.url.clone(), method: current_method.clone(),
-                    headers: resp_headers.clone(), resource_type,
+                    url: resp.url.clone(),
+                    method: current_method.clone(),
+                    headers: resp_headers.clone(),
+                    resource_type,
                 };
                 cbs.fire_response(&info, &resp).await;
             }
@@ -5807,12 +6718,22 @@ async fn stealth_fetch_all(
             event.status = status;
             event.response_headers = resp_headers;
             event.body_size = resp_bytes.len();
-            event.timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default().as_secs_f64();
-            record_js_network_completion(&state, event, |event| CachedNetworkResponseBody::raw(
-                &resp_bytes, event.response_headers.get("content-type").map(String::as_str),
-            ));
-        } else { network_guard.event = None; }
+            event.timestamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs_f64();
+            record_js_network_completion(&state, event, |event| {
+                CachedNetworkResponseBody::raw(
+                    &resp_bytes,
+                    event
+                        .response_headers
+                        .get("content-type")
+                        .map(String::as_str),
+                )
+            });
+        } else {
+            network_guard.event = None;
+        }
         Ok(resp_bytes)
     });
     fetch_body_result(&state, metadata, body, internal_load, cancel).await
@@ -5848,13 +6769,11 @@ pub(crate) fn glob_match(pattern: &str, url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        FetchCredentials, LOCAL_STORAGE_ORIGIN_COUNT_LIMIT, LOCAL_STORAGE_ORIGIN_LIMIT,
-        LOCAL_STORAGE_TOTAL_LIMIT, ObscuraState, OriginStorage, PendingFrameMessage,
-        cors_response_allows,
-        cors_unsafe_request_header_names,
-        glob_match, is_cors_safelisted_content_type, is_cors_safelisted_request_header,
-        parse_cors_header_list, preflight_allows_header, preflight_allows_method,
-        sanitize_redirect_headers, validate_fetch_url,
+        cors_response_allows, cors_unsafe_request_header_names, glob_match,
+        is_cors_safelisted_content_type, is_cors_safelisted_request_header, parse_cors_header_list,
+        preflight_allows_header, preflight_allows_method, sanitize_redirect_headers,
+        validate_fetch_url, FetchCredentials, ObscuraState, OriginStorage, PendingFrameMessage,
+        LOCAL_STORAGE_ORIGIN_COUNT_LIMIT, LOCAL_STORAGE_ORIGIN_LIMIT, LOCAL_STORAGE_TOTAL_LIMIT,
     };
     use crate::runtime::ObscuraJsRuntime;
     use obscura_dom::parse_html;
@@ -5862,12 +6781,15 @@ mod tests {
     #[test]
     fn dropping_undelivered_frame_message_releases_transfer_token() {
         let registry = std::rc::Rc::new(std::cell::RefCell::new(std::collections::HashMap::new()));
-        registry.borrow_mut().insert(7, super::PortTransferRecord {
-            target_frame_id: 1,
-            target_origin: "https://other.example".into(),
-            source_origin: "https://sender.example".into(),
-            values: Vec::new(),
-        });
+        registry.borrow_mut().insert(
+            7,
+            super::PortTransferRecord {
+                target_frame_id: 1,
+                target_origin: "https://other.example".into(),
+                source_origin: "https://sender.example".into(),
+                values: Vec::new(),
+            },
+        );
         let message = PendingFrameMessage {
             target_frame_id: 1,
             source_frame_id: 0,
@@ -5889,7 +6811,10 @@ mod tests {
         use std::sync::Arc;
         let origin = "https://a.test";
         let original = OriginStorage::default();
-        assert!(original.load(origin, vec![("k".into(), "x".repeat(LOCAL_STORAGE_ORIGIN_LIMIT - 1))]));
+        assert!(original.load(
+            origin,
+            vec![("k".into(), "x".repeat(LOCAL_STORAGE_ORIGIN_LIMIT - 1))]
+        ));
         let copy = original.isolated_snapshot();
         let shared = original.lock().origins[origin].clone();
         assert!(!copy.set(origin, "extra".into(), String::new()));
@@ -5899,7 +6824,10 @@ mod tests {
         assert_eq!(copy.len(origin), 1);
         assert!(copy.load(origin, vec![("replacement".into(), "value".into())]));
         assert_eq!(original.len(origin), 0);
-        assert_eq!(copy.snapshot(origin), vec![("replacement".into(), "value".into())]);
+        assert_eq!(
+            copy.snapshot(origin),
+            vec![("replacement".into(), "value".into())]
+        );
         assert_eq!(copy.lock().bytes, "replacement".len() + "value".len());
         copy.remove(origin, "replacement");
         assert_eq!(copy.lock().bytes, 0);
@@ -5915,45 +6843,97 @@ mod tests {
         let copy = original.isolated_snapshot();
         let original_a = original.lock().origins["https://a.test"].clone();
         let original_b = original.lock().origins["https://b.test"].clone();
-        assert!(Arc::ptr_eq(&original_a, &copy.lock().origins["https://a.test"]));
+        assert!(Arc::ptr_eq(
+            &original_a,
+            &copy.lock().origins["https://a.test"]
+        ));
         assert!(copy.changed_origins().is_empty());
         copy.remove("https://a.test", "missing");
         assert!(copy.set("https://a.test", "seed".into(), "initial".into()));
-        assert!(Arc::ptr_eq(&original_a, &copy.lock().origins["https://a.test"]));
+        assert!(Arc::ptr_eq(
+            &original_a,
+            &copy.lock().origins["https://a.test"]
+        ));
         assert!(copy.set("https://a.test", "new".into(), "value".into()));
-        assert!(!Arc::ptr_eq(&original_a, &copy.lock().origins["https://a.test"]));
-        assert!(Arc::ptr_eq(&original_a.items[0], &copy.lock().origins["https://a.test"].items[0]));
+        assert!(!Arc::ptr_eq(
+            &original_a,
+            &copy.lock().origins["https://a.test"]
+        ));
+        assert!(Arc::ptr_eq(
+            &original_a.items[0],
+            &copy.lock().origins["https://a.test"].items[0]
+        ));
         assert!(copy.set("https://a.test", "seed".into(), "changed".into()));
-        assert!(!Arc::ptr_eq(&original_a, &copy.lock().origins["https://a.test"]));
-        assert!(!Arc::ptr_eq(&original_a.items[0], &copy.lock().origins["https://a.test"].items[0]));
-        assert!(Arc::ptr_eq(&original_b, &copy.lock().origins["https://b.test"]));
-        assert_eq!(original.get("https://a.test", "seed").as_deref(), Some("initial"));
-        assert_eq!(copy.get("https://a.test", "seed").as_deref(), Some("changed"));
+        assert!(!Arc::ptr_eq(
+            &original_a,
+            &copy.lock().origins["https://a.test"]
+        ));
+        assert!(!Arc::ptr_eq(
+            &original_a.items[0],
+            &copy.lock().origins["https://a.test"].items[0]
+        ));
+        assert!(Arc::ptr_eq(
+            &original_b,
+            &copy.lock().origins["https://b.test"]
+        ));
+        assert_eq!(
+            original.get("https://a.test", "seed").as_deref(),
+            Some("initial")
+        );
+        assert_eq!(
+            copy.get("https://a.test", "seed").as_deref(),
+            Some("changed")
+        );
         copy.clear("https://b.test");
-        assert_eq!(original.get("https://b.test", "other").as_deref(), Some("value"));
+        assert_eq!(
+            original.get("https://b.test", "other").as_deref(),
+            Some("value")
+        );
         assert_eq!(copy.get("https://b.test", "other"), None);
         assert_eq!(copy.changed_origins(), ["https://a.test", "https://b.test"]);
     }
 
     #[test]
-    fn origin_storage_deletion_reinsertion_and_profile_replacement_keep_keys_and_quota_consistent() {
+    fn origin_storage_deletion_reinsertion_and_profile_replacement_keep_keys_and_quota_consistent()
+    {
         let store = OriginStorage::default();
         let origin = "https://app.test";
-        assert!(store.load(origin, vec![("a".into(), "one".into()), ("b".into(), "two".into()), ("c".into(), "three".into())]));
+        assert!(store.load(
+            origin,
+            vec![
+                ("a".into(), "one".into()),
+                ("b".into(), "two".into()),
+                ("c".into(), "three".into())
+            ]
+        ));
         store.remove(origin, "b");
         assert_eq!(store.get(origin, "c").as_deref(), Some("three"));
         assert!(store.set(origin, "c".into(), "replaced".into()));
         assert!(store.set(origin, "b".into(), "last".into()));
-        assert_eq!(store.snapshot(origin), vec![("a".into(), "one".into()), ("c".into(), "replaced".into()), ("b".into(), "last".into())]);
+        assert_eq!(
+            store.snapshot(origin),
+            vec![
+                ("a".into(), "one".into()),
+                ("c".into(), "replaced".into()),
+                ("b".into(), "last".into())
+            ]
+        );
         store.remove(origin, "a");
         assert_eq!(store.key(origin, 0).as_deref(), Some("c"));
         assert_eq!(store.get(origin, "b").as_deref(), Some("last"));
 
-        assert!(store.load(origin, vec![("z".into(), "x".repeat(LOCAL_STORAGE_ORIGIN_LIMIT - 1))]));
+        assert!(store.load(
+            origin,
+            vec![("z".into(), "x".repeat(LOCAL_STORAGE_ORIGIN_LIMIT - 1))]
+        ));
         assert_eq!(store.get(origin, "c"), None);
         assert!(!store.set(origin, "extra".into(), "".into()));
         assert!(store.set(origin, "z".into(), "short".into()));
-        assert!(store.set(origin, "extra".into(), "y".repeat(LOCAL_STORAGE_ORIGIN_LIMIT - 11)));
+        assert!(store.set(
+            origin,
+            "extra".into(),
+            "y".repeat(LOCAL_STORAGE_ORIGIN_LIMIT - 11)
+        ));
         assert!(!store.set(origin, "third".into(), "".into()));
         store.remove(origin, "z");
         assert!(store.set(origin, "third".into(), "".into()));
@@ -5968,36 +6948,68 @@ mod tests {
     fn origin_storage_rejects_duplicate_profile_keys_without_replacing_valid_data() {
         let store = OriginStorage::default();
         assert!(store.set("https://app.test", "token".into(), "original".into()));
-        store.load("https://app.test", vec![("key".into(), "one".into()), ("key".into(), "two".into())]);
-        assert_eq!(store.get("https://app.test", "token").as_deref(), Some("original"));
+        store.load(
+            "https://app.test",
+            vec![("key".into(), "one".into()), ("key".into(), "two".into())],
+        );
+        assert_eq!(
+            store.get("https://app.test", "token").as_deref(),
+            Some("original")
+        );
     }
 
     #[test]
     fn origin_storage_rejects_over_budget_profiles_without_replacing_valid_data() {
         let store = OriginStorage::default();
         assert!(store.set("https://app.test", "token".into(), "original".into()));
-        store.load("https://app.test", vec![("key".into(), "x".repeat(LOCAL_STORAGE_ORIGIN_LIMIT))]);
-        assert_eq!(store.get("https://app.test", "token").as_deref(), Some("original"));
+        store.load(
+            "https://app.test",
+            vec![("key".into(), "x".repeat(LOCAL_STORAGE_ORIGIN_LIMIT))],
+        );
+        assert_eq!(
+            store.get("https://app.test", "token").as_deref(),
+            Some("original")
+        );
         let count_limited = OriginStorage::default();
         for index in 0..LOCAL_STORAGE_ORIGIN_COUNT_LIMIT {
-            assert!(count_limited.set(&format!("https://origin-{index}.test"), "key".into(), "value".into()));
+            assert!(count_limited.set(
+                &format!("https://origin-{index}.test"),
+                "key".into(),
+                "value".into()
+            ));
         }
         count_limited.load("https://extra.test", vec![("key".into(), "value".into())]);
         assert_eq!(count_limited.get("https://extra.test", "key"), None);
         let total_limited = OriginStorage::default();
         for index in 0..6 {
-            assert!(total_limited.set(&format!("https://large-{index}.test"), "key".into(), "x".repeat(LOCAL_STORAGE_ORIGIN_LIMIT - 3)));
+            assert!(total_limited.set(
+                &format!("https://large-{index}.test"),
+                "key".into(),
+                "x".repeat(LOCAL_STORAGE_ORIGIN_LIMIT - 3)
+            ));
         }
-        total_limited.load("https://extra.test", vec![("key".into(), "x".repeat(LOCAL_STORAGE_ORIGIN_LIMIT - 3))]);
+        total_limited.load(
+            "https://extra.test",
+            vec![("key".into(), "x".repeat(LOCAL_STORAGE_ORIGIN_LIMIT - 3))],
+        );
         assert_eq!(total_limited.get("https://extra.test", "key"), None);
     }
 
     #[test]
     fn origin_storage_restores_profiles_without_marking_them_dirty() {
         let store = OriginStorage::default();
-        store.load("https://app.test", vec![("token".into(), "restored".into())]);
-        assert_eq!(store.get("https://app.test", "token").as_deref(), Some("restored"));
-        assert!(!store.is_dirty(), "reading a saved profile must not schedule a rewrite");
+        store.load(
+            "https://app.test",
+            vec![("token".into(), "restored".into())],
+        );
+        assert_eq!(
+            store.get("https://app.test", "token").as_deref(),
+            Some("restored")
+        );
+        assert!(
+            !store.is_dirty(),
+            "reading a saved profile must not schedule a rewrite"
+        );
     }
 
     #[test]
@@ -6015,8 +7027,14 @@ mod tests {
             .collect();
         assert_eq!(order, vec!["k1".to_string(), "k2".to_string()]);
 
-        assert_eq!(store.get("https://a.example", "k1"), Some("one".to_string()));
-        assert_eq!(store.get("https://b.example", "k1"), Some("other".to_string()));
+        assert_eq!(
+            store.get("https://a.example", "k1"),
+            Some("one".to_string())
+        );
+        assert_eq!(
+            store.get("https://b.example", "k1"),
+            Some("other".to_string())
+        );
         assert_eq!(store.get("https://c.example", "k1"), None);
     }
 
@@ -6109,11 +7127,22 @@ mod tests {
         assert!(!super::should_intercept_url(false, &[], url));
         assert!(super::should_intercept_url(true, &[], url));
         assert!(super::should_intercept_url(true, &["*".to_string()], url));
-        assert!(super::should_intercept_url(true, &["*/value/*".to_string()], url));
-        assert!(!super::should_intercept_url(true, &["*never-matches*".to_string()], url));
         assert!(super::should_intercept_url(
             true,
-            &["*never-matches*".to_string(), "https://example.test/*".to_string()],
+            &["*/value/*".to_string()],
+            url
+        ));
+        assert!(!super::should_intercept_url(
+            true,
+            &["*never-matches*".to_string()],
+            url
+        ));
+        assert!(super::should_intercept_url(
+            true,
+            &[
+                "*never-matches*".to_string(),
+                "https://example.test/*".to_string()
+            ],
             url
         ));
     }
@@ -6143,8 +7172,11 @@ mod tests {
             ("ab*cd*ef", "abxxcdyyef", true),
             ("ab*cd*ef", "abxxcdyyefzz", false),
         ] {
-            assert_eq!(super::url_matches_cdp_pattern(pattern, url), expected,
-                "pattern {pattern:?}, URL {url:?}");
+            assert_eq!(
+                super::url_matches_cdp_pattern(pattern, url),
+                expected,
+                "pattern {pattern:?}, URL {url:?}"
+            );
         }
     }
 
@@ -6203,19 +7235,21 @@ mod tests {
 
     #[cfg(feature = "render")]
     use super::{
-        MAX_PENDING_STYLE_MUTATIONS, ensure_prepared_geometry, ensure_prepared_render,
-        node_is_connected, queue_retained_style_mutation, retained_style_mutation,
-        shadow_including_connected_nodes,
+        ensure_prepared_geometry, ensure_prepared_render, node_is_connected,
+        queue_retained_style_mutation, retained_style_mutation, shadow_including_connected_nodes,
+        MAX_PENDING_STYLE_MUTATIONS,
     };
     #[cfg(feature = "render")]
     use obscura_dom::ShadowRootMode;
 
     use super::read_body_capped;
     use super::url_set_inner;
-    use super::{PBKDF2_MAX_ITERATIONS, PBKDF2_MAX_OUTPUT_BYTES, pbkdf2_blocks, pbkdf2_can_inline, pbkdf2_derive,
-        pbkdf2_derive_with, validate_pbkdf2, CancelPbkdf2OnDrop, push_capped};
     use super::{intercept_fulfill_response, visible_response_headers};
-    use base64::{Engine as _, engine::general_purpose::STANDARD as FULFILL_BASE64};
+    use super::{
+        pbkdf2_blocks, pbkdf2_can_inline, pbkdf2_derive, pbkdf2_derive_with, push_capped,
+        validate_pbkdf2, CancelPbkdf2OnDrop, PBKDF2_MAX_ITERATIONS, PBKDF2_MAX_OUTPUT_BYTES,
+    };
+    use base64::{engine::general_purpose::STANDARD as FULFILL_BASE64, Engine as _};
 
     // #1008: URL property setters must follow WHATWG — search/hash keep a bare
     // delimiter as an empty component, and port parses the leading digits.
@@ -6486,7 +7520,7 @@ mod tests {
             1_000,
             PBKDF2_MAX_OUTPUT_BYTES + 1,
         )
-            .expect_err("output length above the cap must be rejected");
+        .expect_err("output length above the cap must be rejected");
         assert!(
             err.to_string().contains("length"),
             "error should name the length cap: {err}"
@@ -6523,8 +7557,14 @@ mod tests {
         for iterations in [1, 2, 4096, 4097, PBKDF2_MAX_ITERATIONS] {
             for length in [0, 32, 65] {
                 let error = pbkdf2_derive_with(
-                    "SHA-256", b"password", b"salt", iterations, length, &cancelled,
-                ).expect_err("cancellation must be checked before every derivation");
+                    "SHA-256",
+                    b"password",
+                    b"salt",
+                    iterations,
+                    length,
+                    &cancelled,
+                )
+                .expect_err("cancellation must be checked before every derivation");
                 assert!(error.to_string().contains("cancelled"), "{error}");
             }
         }
@@ -6535,9 +7575,16 @@ mod tests {
         let cancelled = std::sync::atomic::AtomicBool::new(true);
         let mut output = [7; 65];
         assert!(!pbkdf2_blocks::<hmac::Hmac<sha2::Sha256>>(
-            b"password", b"salt", 1, &mut output, &cancelled,
+            b"password",
+            b"salt",
+            1,
+            &mut output,
+            &cancelled,
         ));
-        assert_eq!(output, [7; 65], "cancelled work must not start its first block");
+        assert_eq!(
+            output, [7; 65],
+            "cancelled work must not start its first block"
+        );
     }
 
     #[test]
@@ -6545,18 +7592,47 @@ mod tests {
         let derived = pbkdf2_derive("SHA-1", b"password", b"salt", 4096, 20).unwrap();
         let hex: String = derived.iter().map(|byte| format!("{byte:02x}")).collect();
         assert_eq!(hex, "4b007901b765489abead49d926f721d065a429c1");
-        for (hash, length) in [("SHA-1", 45), ("SHA-256", 70), ("SHA-384", 49), ("SHA-512", 130)] {
+        for (hash, length) in [
+            ("SHA-1", 45),
+            ("SHA-256", 70),
+            ("SHA-384", 49),
+            ("SHA-512", 130),
+        ] {
             for iterations in [1, 2, 5000] {
-                let derived = pbkdf2_derive(hash, b"password", b"salt", iterations, length).unwrap();
+                let derived =
+                    pbkdf2_derive(hash, b"password", b"salt", iterations, length).unwrap();
                 let mut expected = vec![0; length as usize];
                 match hash {
-                    "SHA-1" => pbkdf2::pbkdf2_hmac::<sha1::Sha1>(b"password", b"salt", iterations, &mut expected),
-                    "SHA-256" => pbkdf2::pbkdf2_hmac::<sha2::Sha256>(b"password", b"salt", iterations, &mut expected),
-                    "SHA-384" => pbkdf2::pbkdf2_hmac::<sha2::Sha384>(b"password", b"salt", iterations, &mut expected),
-                    "SHA-512" => pbkdf2::pbkdf2_hmac::<sha2::Sha512>(b"password", b"salt", iterations, &mut expected),
+                    "SHA-1" => pbkdf2::pbkdf2_hmac::<sha1::Sha1>(
+                        b"password",
+                        b"salt",
+                        iterations,
+                        &mut expected,
+                    ),
+                    "SHA-256" => pbkdf2::pbkdf2_hmac::<sha2::Sha256>(
+                        b"password",
+                        b"salt",
+                        iterations,
+                        &mut expected,
+                    ),
+                    "SHA-384" => pbkdf2::pbkdf2_hmac::<sha2::Sha384>(
+                        b"password",
+                        b"salt",
+                        iterations,
+                        &mut expected,
+                    ),
+                    "SHA-512" => pbkdf2::pbkdf2_hmac::<sha2::Sha512>(
+                        b"password",
+                        b"salt",
+                        iterations,
+                        &mut expected,
+                    ),
                     _ => unreachable!(),
                 }
-                assert_eq!(derived, expected, "{hash}, iterations={iterations}, length={length}");
+                assert_eq!(
+                    derived, expected,
+                    "{hash}, iterations={iterations}, length={length}"
+                );
             }
         }
     }
@@ -6574,7 +7650,10 @@ mod tests {
     // buffer straight from an untrusted u32 length. Each must reject a length
     // above its fixed maximum before allocating, and still work for ordinary
     // inputs. See #910.
-    use super::{HKDF_MAX_OUTPUT_BYTES, RANDOM_BYTES_MAX, aes_kw, hkdf_derive, oct_jwk_json, parse_jwk, random_bytes};
+    use super::{
+        aes_kw, hkdf_derive, oct_jwk_json, parse_jwk, random_bytes, HKDF_MAX_OUTPUT_BYTES,
+        RANDOM_BYTES_MAX,
+    };
 
     #[test]
     fn hkdf_rejects_excessive_output_length() {
@@ -6585,7 +7664,7 @@ mod tests {
             b"info",
             HKDF_MAX_OUTPUT_BYTES + 1,
         )
-            .expect_err("output length above the cap must be rejected");
+        .expect_err("output length above the cap must be rejected");
         assert!(
             err.to_string().contains("exceeds"),
             "error should name the length cap: {err}"
@@ -6612,7 +7691,10 @@ mod tests {
                 0x7b, 0x82, 0x9d, 0x3e, 0x86, 0x23, 0x71, 0xd2, 0xcf, 0xe5
             ]
         );
-        assert_eq!(aes_kw(false, &kek, &wrapped).expect("the wrap unwraps"), data);
+        assert_eq!(
+            aes_kw(false, &kek, &wrapped).expect("the wrap unwraps"),
+            data
+        );
     }
 
     #[test]
@@ -6620,13 +7702,31 @@ mod tests {
         let kek = [7u8; 32];
         let mut wrapped = aes_kw(true, &kek, &[1u8; 24]).expect("a 192-bit key wraps");
         wrapped[3] ^= 1;
-        assert!(aes_kw(false, &kek, &wrapped).is_err(), "a tampered wrap must not unwrap");
-        assert!(aes_kw(false, &[8u8; 32], &aes_kw(true, &kek, &[1u8; 16]).unwrap()).is_err(), "another key must not unwrap");
-        assert!(aes_kw(true, &kek, &[1u8; 20]).is_err(), "data not a multiple of 8 bytes must not wrap");
-        assert!(aes_kw(true, &kek, &[1u8; 8]).is_err(), "a single block must not wrap");
-        assert!(aes_kw(false, &kek, &[1u8; 16]).is_err(), "a single wrapped block must not unwrap");
+        assert!(
+            aes_kw(false, &kek, &wrapped).is_err(),
+            "a tampered wrap must not unwrap"
+        );
+        assert!(
+            aes_kw(false, &[8u8; 32], &aes_kw(true, &kek, &[1u8; 16]).unwrap()).is_err(),
+            "another key must not unwrap"
+        );
+        assert!(
+            aes_kw(true, &kek, &[1u8; 20]).is_err(),
+            "data not a multiple of 8 bytes must not wrap"
+        );
+        assert!(
+            aes_kw(true, &kek, &[1u8; 8]).is_err(),
+            "a single block must not wrap"
+        );
+        assert!(
+            aes_kw(false, &kek, &[1u8; 16]).is_err(),
+            "a single wrapped block must not unwrap"
+        );
         assert!(aes_kw(false, &kek, &[]).is_err(), "nothing must not unwrap");
-        assert!(aes_kw(true, &[7u8; 20], &[1u8; 16]).is_err(), "a 160-bit KEK is not an AES key");
+        assert!(
+            aes_kw(true, &[7u8; 20], &[1u8; 16]).is_err(),
+            "a 160-bit KEK is not an AES key"
+        );
     }
 
     #[test]
@@ -6644,7 +7744,9 @@ mod tests {
 
     #[test]
     fn parse_jwk_wants_a_json_object() {
-        assert!(parse_jwk(br#"{"kty":"oct","k":"AQID"}"#).unwrap().is_object());
+        assert!(parse_jwk(br#"{"kty":"oct","k":"AQID"}"#)
+            .unwrap()
+            .is_object());
         assert!(parse_jwk(b"not json").is_err());
         assert!(parse_jwk(b"[1, 2]").is_err());
         assert!(parse_jwk(b"\"oct\"").is_err());
@@ -6681,9 +7783,7 @@ mod tests {
             // client's in-flight request.
             let mut head = [0u8; 8192];
             let mut filled = 0;
-            while filled < head.len()
-                && !head[..filled].windows(4).any(|w| w == b"\r\n\r\n")
-            {
+            while filled < head.len() && !head[..filled].windows(4).any(|w| w == b"\r\n\r\n") {
                 let n = match sock.read(&mut head[filled..]).await {
                     Ok(n) if n > 0 => n,
                     _ => break,
@@ -7140,7 +8240,7 @@ mod tests {
                 "class\0changed",
                 false,
             )
-                .is_none(),
+            .is_none(),
             "shadow mutations require a full scoped cascade"
         );
 
@@ -7442,12 +8542,19 @@ fn storage_origin(state: &ObscuraState) -> std::cell::Ref<'_, str> {
     cache.inherited_origin.clone_from(&state.inherited_origin);
     cache.origin = state.inherited_origin.clone().unwrap_or_else(|| {
         url::Url::parse(&state.url)
-            .map(|url| if url.scheme() == "file" { "file://".to_string() }
-                else { url.origin().ascii_serialization() })
+            .map(|url| {
+                if url.scheme() == "file" {
+                    "file://".to_string()
+                } else {
+                    url.origin().ascii_serialization()
+                }
+            })
             .unwrap_or_else(|_| "null".to_string())
     });
     drop(cache);
-    std::cell::Ref::map(state.storage_origin_cache.borrow(), |cache| cache.origin.as_str())
+    std::cell::Ref::map(state.storage_origin_cache.borrow(), |cache| {
+        cache.origin.as_str()
+    })
 }
 
 #[op2(fast)]
@@ -7460,18 +8567,36 @@ fn op_storage_access(scope: &mut v8::PinScope, state: &OpState) -> bool {
 
 #[op2]
 #[string]
-fn op_indexed_db(scope: &mut v8::PinScope, state: &OpState, #[string] action: &str, #[string] payload: &str) -> String {
-    if payload.len() > 24 * 1024 * 1024 { return "{\"error\":\"QuotaExceededError\"}".into(); }
+fn op_indexed_db(
+    scope: &mut v8::PinScope,
+    state: &OpState,
+    #[string] action: &str,
+    #[string] payload: &str,
+) -> String {
+    if payload.len() > 24 * 1024 * 1024 {
+        return "{\"error\":\"QuotaExceededError\"}".into();
+    }
     let gs = realm_state(scope, state);
     let mut gs = gs.borrow_mut();
     if gs.indexed_db_owner.is_none() {
-        gs.indexed_db_owner = Some(crate::indexed_db::IndexedDbOwner::new(gs.indexed_db.clone()));
+        gs.indexed_db_owner = Some(crate::indexed_db::IndexedDbOwner::new(
+            gs.indexed_db.clone(),
+        ));
     }
     let origin = storage_origin(&gs);
-    let result = serde_json::from_str(payload).map(|data|
-        gs.indexed_db_owner.as_ref().map(|owner| if action == "notices" {
-            serde_json::json!(owner.take_notices())
-        } else { owner.command(&origin, action, data) }).unwrap_or_default())
+    let result = serde_json::from_str(payload)
+        .map(|data| {
+            gs.indexed_db_owner
+                .as_ref()
+                .map(|owner| {
+                    if action == "notices" {
+                        serde_json::json!(owner.take_notices())
+                    } else {
+                        owner.command(&origin, action, data)
+                    }
+                })
+                .unwrap_or_default()
+        })
         .unwrap_or_else(|_| serde_json::json!({"error":"DataError"}));
     result.to_string()
 }
@@ -7479,7 +8604,10 @@ fn op_indexed_db(scope: &mut v8::PinScope, state: &OpState, #[string] action: &s
 #[op2(fast)]
 #[number]
 fn op_indexed_db_task(state: &OpState) -> u64 {
-    state.borrow::<SharedState>().borrow().animation_task_generation
+    state
+        .borrow::<SharedState>()
+        .borrow()
+        .animation_task_generation
 }
 
 fn origin_storage_command(
@@ -7489,7 +8617,9 @@ fn origin_storage_command(
     key: &str,
     value: &str,
 ) -> String {
-    if origin == "null" { return "{\"error\":\"SecurityError\"}".to_string(); }
+    if origin == "null" {
+        return "{\"error\":\"SecurityError\"}".to_string();
+    }
     let Some(storage) = storage else {
         return "null".to_string();
     };
@@ -7497,13 +8627,21 @@ fn origin_storage_command(
     match command {
         "access" => "true".to_string(),
         "length" => storage.len(origin).to_string(),
-        "key" => serde_json::to_string(&key.parse::<usize>().ok().and_then(|index| storage.key(origin, index)))
-            .unwrap_or_else(|_| "null".to_string()),
-        "snapshot" => serde_json::to_string(&storage.snapshot(origin))
-            .unwrap_or_else(|_| "[]".to_string()),
-        "get" => serde_json::to_string(&storage.get(origin, key))
-            .unwrap_or_else(|_| "null".to_string()),
-        "set" => storage.set(origin, key.to_string(), value.to_string()).to_string(),
+        "key" => serde_json::to_string(
+            &key.parse::<usize>()
+                .ok()
+                .and_then(|index| storage.key(origin, index)),
+        )
+        .unwrap_or_else(|_| "null".to_string()),
+        "snapshot" => {
+            serde_json::to_string(&storage.snapshot(origin)).unwrap_or_else(|_| "[]".to_string())
+        }
+        "get" => {
+            serde_json::to_string(&storage.get(origin, key)).unwrap_or_else(|_| "null".to_string())
+        }
+        "set" => storage
+            .set(origin, key.to_string(), value.to_string())
+            .to_string(),
         "remove" => {
             storage.remove(origin, key);
             "true".to_string()
@@ -7531,13 +8669,7 @@ fn op_local_storage(
     let gs = realm_state(scope, state);
     let gs = gs.borrow();
     let origin = storage_origin(&gs);
-    origin_storage_command(
-        &gs.local_storage,
-        &origin,
-        command,
-        key,
-        value,
-    )
+    origin_storage_command(&gs.local_storage, &origin, command, key, value)
 }
 
 /// `sessionStorage` backend, page-scoped in exactly the same way.
@@ -7553,13 +8685,7 @@ fn op_session_storage(
     let gs = realm_state(scope, state);
     let gs = gs.borrow();
     let origin = storage_origin(&gs);
-    origin_storage_command(
-        &gs.session_storage,
-        &origin,
-        command,
-        key,
-        value,
-    )
+    origin_storage_command(&gs.session_storage, &origin, command, key, value)
 }
 
 #[op2(fast)]
@@ -7585,8 +8711,13 @@ pub struct SessionHistory {
 }
 
 fn navigation_state(state: &OpState, frame_id: u32) -> Option<SharedState> {
-    if frame_id == 0 { return Some(state.borrow::<SharedState>().clone()); }
-    state.try_borrow::<Rc<RefCell<RealmStates>>>()?.borrow().by_frame_id(frame_id)
+    if frame_id == 0 {
+        return Some(state.borrow::<SharedState>().clone());
+    }
+    state
+        .try_borrow::<Rc<RefCell<RealmStates>>>()?
+        .borrow()
+        .by_frame_id(frame_id)
 }
 
 /// `"documentStart,current,length"` of the session history; length is 0 when
@@ -7594,24 +8725,36 @@ fn navigation_state(state: &OpState, frame_id: u32) -> Option<SharedState> {
 #[op2]
 #[string]
 fn op_session_history(state: &OpState, frame_id: u32) -> String {
-    let Some(gs) = navigation_state(state, frame_id) else { return "0,0,0".into(); };
+    let Some(gs) = navigation_state(state, frame_id) else {
+        return "0,0,0".into();
+    };
     let gs = gs.borrow();
     let history = &gs.session_history;
-    format!("{},{},{}", history.document_start, history.current, history.urls.len())
+    format!(
+        "{},{},{}",
+        history.document_start,
+        history.current,
+        history.urls.len()
+    )
 }
 
 /// Queue a traversal to another document's session history entry. Returns
 /// false when the index is out of range.
 #[op2(fast)]
 fn op_history_traverse(state: &OpState, index: u32, frame_id: u32) -> bool {
-    let Some(gs) = navigation_state(state, frame_id) else { return false; };
+    let Some(gs) = navigation_state(state, frame_id) else {
+        return false;
+    };
     let mut gs = gs.borrow_mut();
     let index = index as usize;
     let Some(url) = gs.session_history.urls.get(index).cloned() else {
         return false;
     };
     gs.pending_navigation = Some(PendingNavigation {
-        url, method: "GET".into(), body: Vec::new(), content_type: None,
+        url,
+        method: "GET".into(),
+        body: Vec::new(),
+        content_type: None,
     });
     gs.pending_history_traversal = Some(index);
     true
@@ -7630,7 +8773,9 @@ fn op_navigate(
     #[string] body: &str,
     frame_id: u32,
 ) {
-    let Some(gs) = navigation_state(state, frame_id) else { return; };
+    let Some(gs) = navigation_state(state, frame_id) else {
+        return;
+    };
     let mut gs = gs.borrow_mut();
     // Only queue the navigation — do NOT change the realm URL here. The URL is
     // updated on commit via `set_url` once the navigation is actually performed.
@@ -7638,7 +8783,10 @@ fn op_navigate(
     // write another origin's cookies through document.cookie, whose ops derive
     // the cookie domain from this URL (SOP bypass, #940).
     gs.pending_navigation = Some(PendingNavigation {
-        url: url.into(), method: method.into(), body: body.as_bytes().to_vec(), content_type: None,
+        url: url.into(),
+        method: method.into(),
+        body: body.as_bytes().to_vec(),
+        content_type: None,
     });
 }
 
@@ -7651,10 +8799,16 @@ fn op_navigate_post(
     frame_id: u32,
 ) -> bool {
     // Frame navigations currently re-enter author-observable parent JavaScript.
-    if frame_id != 0 { return false; }
-    let Some(gs) = navigation_state(state, frame_id) else { return false; };
+    if frame_id != 0 {
+        return false;
+    }
+    let Some(gs) = navigation_state(state, frame_id) else {
+        return false;
+    };
     gs.borrow_mut().pending_navigation = Some(PendingNavigation {
-        url: url.into(), method: "POST".into(), body: body.to_vec(),
+        url: url.into(),
+        method: "POST".into(),
+        body: body.to_vec(),
         content_type: Some(content_type.into()),
     });
     true
@@ -7699,11 +8853,14 @@ fn op_post_frame_message(
         return false; // The page's self-post uses its existing local task queue.
     }
     let origin = source.inherited_origin.clone().unwrap_or_else(|| {
-        url::Url::parse(&source.url).map(|url| url.origin().ascii_serialization())
+        url::Url::parse(&source.url)
+            .map(|url| url.origin().ascii_serialization())
             .unwrap_or_else(|_| "null".to_string())
     });
     drop(source);
-    let source_context_id = state.borrow::<Rc<RefCell<RealmStates>>>().borrow()
+    let source_context_id = state
+        .borrow::<Rc<RefCell<RealmStates>>>()
+        .borrow()
         .context_for_frame(source_frame_id);
     let gs = state.borrow::<SharedState>().clone();
     let mut gs = gs.borrow_mut();
@@ -7753,36 +8910,54 @@ fn op_post_frame_message_with_ports(
         let source = source.borrow();
         let source_frame_id = source.frame_id;
         let origin = source.inherited_origin.clone().unwrap_or_else(|| {
-            url::Url::parse(&source.url).map(|url| url.origin().ascii_serialization())
+            url::Url::parse(&source.url)
+                .map(|url| url.origin().ascii_serialization())
                 .unwrap_or_else(|_| "null".to_string())
         });
         drop(source);
-        let source_context_id = state.borrow::<Rc<RefCell<RealmStates>>>().borrow()
+        let source_context_id = state
+            .borrow::<Rc<RefCell<RealmStates>>>()
+            .borrow()
             .context_for_frame(source_frame_id);
         let gs = state.borrow::<SharedState>().clone();
         let mut gs = gs.borrow_mut();
-        if states.length() == 0 || states.length() > 4096
+        if states.length() == 0
+            || states.length() > 4096
             || gs.pending_frame_messages.len() >= frame_message_queue_entry_limit()
-            || gs.pending_frame_message_bytes.saturating_add(data_json.len()) > frame_message_queue_byte_limit()
+            || gs
+                .pending_frame_message_bytes
+                .saturating_add(data_json.len())
+                > frame_message_queue_byte_limit()
         {
             return 0;
         }
         let mut values = Vec::with_capacity(states.length() as usize);
         for index in 0..states.length() {
-            let Some(value) = states.get_index(scope, index) else { return 0 };
+            let Some(value) = states.get_index(scope, index) else {
+                return 0;
+            };
             values.push(v8::Global::new(scope, value));
         }
-        let registry = gs.pending_port_transfers.get_or_insert_with(||
-            Rc::new(RefCell::new(PortTransferRegistry::new()))).clone();
-        let Some(id) = gs.next_port_transfer_id.checked_add(1) else { return 0 };
+        let registry = gs
+            .pending_port_transfers
+            .get_or_insert_with(|| Rc::new(RefCell::new(PortTransferRegistry::new())))
+            .clone();
+        let Some(id) = gs.next_port_transfer_id.checked_add(1) else {
+            return 0;
+        };
         gs.next_port_transfer_id = id;
-        registry.borrow_mut().insert(id, PortTransferRecord {
-            target_frame_id,
-            target_origin: target_origin.to_string(),
-            source_origin: origin.clone(),
-            values,
-        });
-        gs.pending_frame_message_bytes = gs.pending_frame_message_bytes.saturating_add(data_json.len());
+        registry.borrow_mut().insert(
+            id,
+            PortTransferRecord {
+                target_frame_id,
+                target_origin: target_origin.to_string(),
+                source_origin: origin.clone(),
+                values,
+            },
+        );
+        gs.pending_frame_message_bytes = gs
+            .pending_frame_message_bytes
+            .saturating_add(data_json.len());
         gs.pending_frame_messages.push(PendingFrameMessage {
             target_frame_id,
             source_frame_id,
@@ -7794,7 +8969,8 @@ fn op_post_frame_message_with_ports(
             port_transfers: Some(registry),
         });
         id
-    })).unwrap_or(0)
+    }))
+    .unwrap_or(0)
 }
 
 #[op2]
@@ -7808,35 +8984,41 @@ fn op_take_frame_ports<'s, 'i>(
         let target = target.borrow();
         let target_frame_id = target.frame_id;
         let receiver_origin = target.inherited_origin.clone().unwrap_or_else(|| {
-            url::Url::parse(&target.url).map(|url| url.origin().ascii_serialization())
+            url::Url::parse(&target.url)
+                .map(|url| url.origin().ascii_serialization())
                 .unwrap_or_else(|_| "null".to_string())
         });
         drop(target);
         let gs = state.borrow::<SharedState>().clone();
         let registry = gs.borrow().pending_port_transfers.clone();
-        let values = registry.and_then(|registry| {
-            let mut registry = registry.borrow_mut();
-            let record = registry.get(&transfer_id)?;
-            let allowed_origin = match record.target_origin.as_str() {
-                "" | "*" => true,
-                "/" => receiver_origin == record.source_origin,
-                target_origin => {
-                    let expected = url::Url::parse(target_origin)
-                        .map(|url| url.origin().ascii_serialization())
-                        .unwrap_or_else(|_| target_origin.to_string());
-                    receiver_origin == expected
+        let values = registry
+            .and_then(|registry| {
+                let mut registry = registry.borrow_mut();
+                let record = registry.get(&transfer_id)?;
+                let allowed_origin = match record.target_origin.as_str() {
+                    "" | "*" => true,
+                    "/" => receiver_origin == record.source_origin,
+                    target_origin => {
+                        let expected = url::Url::parse(target_origin)
+                            .map(|url| url.origin().ascii_serialization())
+                            .unwrap_or_else(|_| target_origin.to_string());
+                        receiver_origin == expected
+                    }
+                };
+                if record.target_frame_id != target_frame_id || !allowed_origin {
+                    return None;
                 }
-            };
-            if record.target_frame_id != target_frame_id || !allowed_origin { return None; }
-            registry.remove(&transfer_id).map(|record| record.values)
-        }).unwrap_or_default();
+                registry.remove(&transfer_id).map(|record| record.values)
+            })
+            .unwrap_or_default();
         let result = v8::Array::new(scope, values.len() as i32);
         for (index, value) in values.iter().enumerate() {
             let local = v8::Local::new(scope, value);
             result.set_index(scope, index as u32, local);
         }
         result
-    })).unwrap_or_else(|_| v8::Array::new(scope, 0))
+    }))
+    .unwrap_or_else(|_| v8::Array::new(scope, 0))
 }
 
 #[op2(fast)]
@@ -7845,7 +9027,8 @@ fn op_frame_port_transfer_pending(state: &OpState, transfer_id: u32) -> bool {
         let gs = state.borrow::<SharedState>().clone();
         let registry = gs.borrow().pending_port_transfers.clone();
         registry.is_some_and(|registry| registry.borrow().contains_key(&transfer_id))
-    })).unwrap_or(false)
+    }))
+    .unwrap_or(false)
 }
 
 /// Resolves after `millis`, as the timer source for child frame realms.
@@ -7856,15 +9039,25 @@ fn op_frame_port_transfer_pending(state: &OpState, transfer_id: u32) -> bool {
 /// instead, and V8 reports the frame as the microtask context, so the ops a
 /// timer callback makes still find the frame's own document.
 #[op2]
-async fn op_sleep(state: Rc<RefCell<OpState>>, #[number] millis: u64, frame_id: Option<u32>) -> bool {
+async fn op_sleep(
+    state: Rc<RefCell<OpState>>,
+    #[number] millis: u64,
+    frame_id: Option<u32>,
+) -> bool {
     let sleep = tokio::time::sleep(std::time::Duration::from_millis(millis));
     let frame_id = frame_id.unwrap_or(0);
-    if frame_id == 0 { sleep.await; return true; }
+    if frame_id == 0 {
+        sleep.await;
+        return true;
+    }
     let cancel = {
         let state = state.borrow();
         let registry = state.borrow::<Rc<RefCell<RealmStates>>>().borrow();
         registry.cancel_inactive_frame_timers();
-        registry.frame_timers.get(&frame_id).map(|timers| timers.cancel.clone())
+        registry
+            .frame_timers
+            .get(&frame_id)
+            .map(|timers| timers.cancel.clone())
     };
     let Some(cancel) = cancel else { return false };
     sleep.or_cancel(cancel).await.is_ok()
@@ -7919,7 +9112,9 @@ fn op_frame_document_ready(
         parent_frame_id,
     });
     drop(gs);
-    state.borrow::<Rc<RefCell<RealmStates>>>().borrow_mut()
+    state
+        .borrow::<Rc<RefCell<RealmStates>>>()
+        .borrow_mut()
         .own_frame(frame_id, &parent, NodeId::new(owner_node));
     frame_id
 }
@@ -7957,8 +9152,12 @@ pub(crate) fn document_realm<'s, 'i>(
     receiver: v8::Local<'s, v8::Object>,
 ) -> Option<(u32, v8::Local<'s, v8::Object>)> {
     let context = receiver.get_creation_context(scope)?;
-    let owner = context.get_embedder_data(scope, DOCUMENT_OWNER_SLOT)?.uint32_value(scope)?;
-    let members = context.get_embedder_data(scope, DOCUMENT_MEMBERS_SLOT)?.to_object(scope)?;
+    let owner = context
+        .get_embedder_data(scope, DOCUMENT_OWNER_SLOT)?
+        .uint32_value(scope)?;
+    let members = context
+        .get_embedder_data(scope, DOCUMENT_MEMBERS_SLOT)?
+        .to_object(scope)?;
     Some((owner, members))
 }
 
@@ -7970,7 +9169,8 @@ fn select_index_callback<'s, 'i>(
     args: &[v8::Local<'s, v8::Value>],
 ) -> Option<v8::Local<'s, v8::Value>> {
     let data = v8::Local::new(scope, data);
-    let callback = v8::Local::<v8::Array>::try_from(data).ok()
+    let callback = v8::Local::<v8::Array>::try_from(data)
+        .ok()
         .and_then(|values| values.get_index(scope, field))
         .and_then(|value| v8::Local::<v8::Function>::try_from(value).ok());
     let Some(callback) = callback else {
@@ -7989,7 +9189,9 @@ fn select_index_values<'s, 'i>(
     data: v8::Local<'_, v8::Value>,
 ) -> Option<v8::Local<'s, v8::Array>> {
     let value = select_index_callback(scope, object, data, 0, &[])?;
-    if let Ok(values) = v8::Local::<v8::Array>::try_from(value) { return Some(values); }
+    if let Ok(values) = v8::Local::<v8::Array>::try_from(value) {
+        return Some(values);
+    }
     if let Some(message) = v8::String::new(scope, "Invalid native select options") {
         let error = v8::Exception::type_error(scope, message);
         scope.throw_exception(error);
@@ -8002,7 +9204,9 @@ fn select_allocator(
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue,
 ) {
-    if args.is_construct_call() { return; }
+    if args.is_construct_call() {
+        return;
+    }
     if let Some(message) = v8::String::new(scope, "Illegal constructor") {
         let error = v8::Exception::type_error(scope, message);
         scope.throw_exception(error);
@@ -8016,7 +9220,8 @@ fn op_create_select_allocator<'s, 'i>(
     refresh: v8::Local<'s, v8::Function>,
     setter: v8::Local<'s, v8::Function>,
 ) -> Result<v8::Local<'s, v8::Function>, deno_error::JsErrorBox> {
-    let context = prototype.get_creation_context(scope)
+    let context = prototype
+        .get_creation_context(scope)
         .ok_or_else(|| deno_error::JsErrorBox::type_error("Invalid select creation realm"))?;
     let scope = &mut v8::ContextScope::new(scope, context);
     let key = v8::String::new(scope, "_nid")
@@ -8026,71 +9231,140 @@ fn op_create_select_allocator<'s, 'i>(
     let template = constructor.instance_template(scope);
     let empty_nid = v8::Integer::new(scope, 0);
     template.set(key.into(), empty_nid.into());
-    template.set_indexed_property_handler(v8::IndexedPropertyHandlerConfiguration::new().data(data.into())
-        .getter(|scope: &mut v8::PinScope, index: u32,
-            args: v8::PropertyCallbackArguments, mut rv: v8::ReturnValue<v8::Value>| {
-            let Some(values) = select_index_values(scope, args.holder(), args.data()) else { return v8::Intercepted::kYes };
-            if index >= values.length() { return v8::Intercepted::kNo; }
-            if let Some(value) = values.get_index(scope, index) { rv.set(value); }
-            v8::Intercepted::kYes
-        })
-        .setter(|scope: &mut v8::PinScope, index: u32, value: v8::Local<v8::Value>,
-            args: v8::PropertyCallbackArguments, mut rv: v8::ReturnValue<v8::Boolean>| {
-            let value = v8::Local::new(scope, value);
-            let index = v8::Integer::new_from_unsigned(scope, index);
-            if select_index_callback(scope, args.holder(), args.data(), 1, &[index.into(), value]).is_some() {
-                rv.set_bool(true);
-            }
-            v8::Intercepted::kYes
-        })
-        .query(|scope: &mut v8::PinScope, index: u32,
-            args: v8::PropertyCallbackArguments, mut rv: v8::ReturnValue<v8::Integer>| {
-            let Some(values) = select_index_values(scope, args.holder(), args.data()) else { return v8::Intercepted::kYes };
-            if index >= values.length() { return v8::Intercepted::kNo; }
-            rv.set_int32(0);
-            v8::Intercepted::kYes
-        })
-        .definer(|scope: &mut v8::PinScope, index: u32, descriptor: &v8::PropertyDescriptor,
-            args: v8::PropertyCallbackArguments, mut rv: v8::ReturnValue<v8::Boolean>| {
-            if descriptor.has_get() || descriptor.has_set() {
-                rv.set_bool(true);
-                return v8::Intercepted::kYes;
-            }
-            let value = if descriptor.has_value() { descriptor.value() } else { v8::undefined(scope).into() };
-            let value = v8::Local::new(scope, value);
-            let index = v8::Integer::new_from_unsigned(scope, index);
-            if select_index_callback(scope, args.holder(), args.data(), 1, &[index.into(), value]).is_some() {
-                rv.set_bool(true);
-            }
-            v8::Intercepted::kYes
-        })
-        .deleter(|scope: &mut v8::PinScope, index: u32,
-            args: v8::PropertyCallbackArguments, mut rv: v8::ReturnValue<v8::Boolean>| {
-            let Some(values) = select_index_values(scope, args.holder(), args.data()) else { return v8::Intercepted::kYes };
-            let allowed = index >= values.length();
-            if !allowed && args.should_throw_on_error() {
-                if let Some(message) = v8::String::new(scope, "Cannot delete a supported select index") {
-                    let error = v8::Exception::type_error(scope, message);
-                    scope.throw_exception(error);
-                }
-            }
-            rv.set_bool(allowed);
-            v8::Intercepted::kYes
-        })
-        .enumerator(|scope: &mut v8::PinScope,
-            args: v8::PropertyCallbackArguments, mut rv: v8::ReturnValue<v8::Array>| {
-            if let Some(values) = select_index_values(scope, args.holder(), args.data()) {
-                let keys: Vec<v8::Local<v8::Value>> = (0..values.length())
-                    .map(|index| v8::Integer::new_from_unsigned(scope, index).into()).collect();
-                rv.set(v8::Array::new_with_elements(scope, &keys));
-            }
-        }));
-    let constructor = constructor.get_function(scope)
-        .ok_or_else(|| deno_error::JsErrorBox::generic("Could not create native select constructor"))?;
+    template.set_indexed_property_handler(
+        v8::IndexedPropertyHandlerConfiguration::new()
+            .data(data.into())
+            .getter(
+                |scope: &mut v8::PinScope,
+                 index: u32,
+                 args: v8::PropertyCallbackArguments,
+                 mut rv: v8::ReturnValue<v8::Value>| {
+                    let Some(values) = select_index_values(scope, args.holder(), args.data())
+                    else {
+                        return v8::Intercepted::kYes;
+                    };
+                    if index >= values.length() {
+                        return v8::Intercepted::kNo;
+                    }
+                    if let Some(value) = values.get_index(scope, index) {
+                        rv.set(value);
+                    }
+                    v8::Intercepted::kYes
+                },
+            )
+            .setter(
+                |scope: &mut v8::PinScope,
+                 index: u32,
+                 value: v8::Local<v8::Value>,
+                 args: v8::PropertyCallbackArguments,
+                 mut rv: v8::ReturnValue<v8::Boolean>| {
+                    let value = v8::Local::new(scope, value);
+                    let index = v8::Integer::new_from_unsigned(scope, index);
+                    if select_index_callback(
+                        scope,
+                        args.holder(),
+                        args.data(),
+                        1,
+                        &[index.into(), value],
+                    )
+                    .is_some()
+                    {
+                        rv.set_bool(true);
+                    }
+                    v8::Intercepted::kYes
+                },
+            )
+            .query(
+                |scope: &mut v8::PinScope,
+                 index: u32,
+                 args: v8::PropertyCallbackArguments,
+                 mut rv: v8::ReturnValue<v8::Integer>| {
+                    let Some(values) = select_index_values(scope, args.holder(), args.data())
+                    else {
+                        return v8::Intercepted::kYes;
+                    };
+                    if index >= values.length() {
+                        return v8::Intercepted::kNo;
+                    }
+                    rv.set_int32(0);
+                    v8::Intercepted::kYes
+                },
+            )
+            .definer(
+                |scope: &mut v8::PinScope,
+                 index: u32,
+                 descriptor: &v8::PropertyDescriptor,
+                 args: v8::PropertyCallbackArguments,
+                 mut rv: v8::ReturnValue<v8::Boolean>| {
+                    if descriptor.has_get() || descriptor.has_set() {
+                        rv.set_bool(true);
+                        return v8::Intercepted::kYes;
+                    }
+                    let value = if descriptor.has_value() {
+                        descriptor.value()
+                    } else {
+                        v8::undefined(scope).into()
+                    };
+                    let value = v8::Local::new(scope, value);
+                    let index = v8::Integer::new_from_unsigned(scope, index);
+                    if select_index_callback(
+                        scope,
+                        args.holder(),
+                        args.data(),
+                        1,
+                        &[index.into(), value],
+                    )
+                    .is_some()
+                    {
+                        rv.set_bool(true);
+                    }
+                    v8::Intercepted::kYes
+                },
+            )
+            .deleter(
+                |scope: &mut v8::PinScope,
+                 index: u32,
+                 args: v8::PropertyCallbackArguments,
+                 mut rv: v8::ReturnValue<v8::Boolean>| {
+                    let Some(values) = select_index_values(scope, args.holder(), args.data())
+                    else {
+                        return v8::Intercepted::kYes;
+                    };
+                    let allowed = index >= values.length();
+                    if !allowed && args.should_throw_on_error() {
+                        if let Some(message) =
+                            v8::String::new(scope, "Cannot delete a supported select index")
+                        {
+                            let error = v8::Exception::type_error(scope, message);
+                            scope.throw_exception(error);
+                        }
+                    }
+                    rv.set_bool(allowed);
+                    v8::Intercepted::kYes
+                },
+            )
+            .enumerator(
+                |scope: &mut v8::PinScope,
+                 args: v8::PropertyCallbackArguments,
+                 mut rv: v8::ReturnValue<v8::Array>| {
+                    if let Some(values) = select_index_values(scope, args.holder(), args.data()) {
+                        let keys: Vec<v8::Local<v8::Value>> = (0..values.length())
+                            .map(|index| v8::Integer::new_from_unsigned(scope, index).into())
+                            .collect();
+                        rv.set(v8::Array::new_with_elements(scope, &keys));
+                    }
+                },
+            ),
+    );
+    let constructor = constructor.get_function(scope).ok_or_else(|| {
+        deno_error::JsErrorBox::generic("Could not create native select constructor")
+    })?;
     let key = v8::String::new(scope, "prototype")
         .ok_or_else(|| deno_error::JsErrorBox::generic("Could not create select prototype key"))?;
     if constructor.set(scope, key.into(), prototype.into()) != Some(true) {
-        return Err(deno_error::JsErrorBox::generic("Could not initialize native select prototype"));
+        return Err(deno_error::JsErrorBox::generic(
+            "Could not initialize native select prototype",
+        ));
     }
     Ok(constructor)
 }
@@ -8104,7 +9378,9 @@ fn op_document_realm_member<'s, 'i>(
 ) -> v8::Local<'s, v8::Value> {
     let member = (|| {
         let (owner, members) = document_realm(scope, receiver)?;
-        if owner == caller_frame_id { return None; }
+        if owner == caller_frame_id {
+            return None;
+        }
         let key = v8::String::new(scope, name)?;
         let value = members.get(scope, key.into())?;
         value.is_function().then_some(value)
@@ -8121,22 +9397,37 @@ fn op_relay_initial_frame_message<'s, 'i>(
     target_origin: v8::Local<'s, v8::Value>,
     transfer: v8::Local<'s, v8::Value>,
 ) -> bool {
-    let Some(target_context) = target_window.get_creation_context(scope) else { return false };
+    let Some(target_context) = target_window.get_creation_context(scope) else {
+        return false;
+    };
     let entered = scope.get_entered_or_microtask_context();
-    if entered == target_context { return false; }
-    let owner = target_context.get_embedder_data(scope, DOCUMENT_OWNER_SLOT)
+    if entered == target_context {
+        return false;
+    }
+    let owner = target_context
+        .get_embedder_data(scope, DOCUMENT_OWNER_SLOT)
         .and_then(|value| value.uint32_value(scope));
-    if owner != Some(target_frame_id) { return false; }
-    let sender = entered.get_embedder_data(scope, DOCUMENT_MEMBERS_SLOT)
+    if owner != Some(target_frame_id) {
+        return false;
+    }
+    let sender = entered
+        .get_embedder_data(scope, DOCUMENT_MEMBERS_SLOT)
         .and_then(|value| value.to_object(scope))
-        .and_then(|members| v8::String::new(scope, "sendFrameMessage")
-            .and_then(|key| members.get(scope, key.into())))
+        .and_then(|members| {
+            v8::String::new(scope, "sendFrameMessage")
+                .and_then(|key| members.get(scope, key.into()))
+        })
         .and_then(|value| v8::Local::<v8::Function>::try_from(value).ok());
     if let Some(sender) = sender {
         let target = v8::Integer::new_from_unsigned(scope, target_frame_id);
         let receiver = entered.global(scope);
-        let _ = sender.call(scope, receiver.into(), &[target.into(), data, target_origin, transfer]);
-    } else if let Some(message) = v8::String::new(scope, "The sender realm is no longer available") {
+        let _ = sender.call(
+            scope,
+            receiver.into(),
+            &[target.into(), data, target_origin, transfer],
+        );
+    } else if let Some(message) = v8::String::new(scope, "The sender realm is no longer available")
+    {
         scope.throw_exception(v8::Exception::type_error(scope, message));
     }
     true
@@ -8145,8 +9436,10 @@ fn op_relay_initial_frame_message<'s, 'i>(
 /// Limit live contexts and DOM trees, including initial realms awaiting Page
 /// adoption. Synchronous and fetched frames share the same per-page budget.
 pub fn max_live_frames() -> usize {
-    std::env::var("OBSCURA_MAX_LIVE_FRAMES").ok()
-        .and_then(|value| value.parse().ok()).unwrap_or(64)
+    std::env::var("OBSCURA_MAX_LIVE_FRAMES")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(64)
 }
 
 /// Initial blank and srcdoc documents share their creator's realm setup.
@@ -8166,25 +9459,40 @@ fn op_initial_frame(
         let registry = state.borrow::<Rc<RefCell<RealmStates>>>().clone();
         let page = state.borrow::<SharedState>().clone();
         let parent_state = frame_state(state, parent_frame_id);
-        let frame_url = if srcdoc.is_some() { "about:srcdoc" } else { "about:blank" };
-        let bytes = frame_url.len().saturating_add(srcdoc.as_ref().map_or(0, String::len));
+        let frame_url = if srcdoc.is_some() {
+            "about:srcdoc"
+        } else {
+            "about:blank"
+        };
+        let bytes = frame_url
+            .len()
+            .saturating_add(srcdoc.as_ref().map_or(0, String::len));
         if registry.borrow().live_count() >= max_live_frames()
             || page.borrow().pending_frames.len() >= MAX_PENDING_FRAME_DOCUMENTS
             || page.borrow().pending_frame_bytes.saturating_add(bytes) > MAX_PENDING_FRAME_BYTES
         {
             return 0;
         }
-        let Some(frame_id) = page.borrow().frame_id_counter.checked_add(1) else { return 0 };
+        let Some(frame_id) = page.borrow().frame_id_counter.checked_add(1) else {
+            return 0;
+        };
         page.borrow_mut().frame_id_counter = frame_id;
-        let Some(parent_context) = initialize.get_creation_context(scope) else { return 0 };
+        let Some(parent_context) = initialize.get_creation_context(scope) else {
+            return 0;
+        };
         let main_context = scope.get_current_context();
         let Some(context) = v8::Context::from_snapshot(scope, 1, Default::default())
             .or_else(|| v8::Context::from_snapshot(scope, 0, Default::default()))
-        else { return 0 };
+        else {
+            return 0;
+        };
         // Same borrowed deno_core slots as fetched frame realms. Child contexts
         // must not own or free these pointers.
         unsafe {
-            for index in [deno_core::CONTEXT_STATE_SLOT_INDEX, deno_core::MODULE_MAP_SLOT_INDEX] {
+            for index in [
+                deno_core::CONTEXT_STATE_SLOT_INDEX,
+                deno_core::MODULE_MAP_SLOT_INDEX,
+            ] {
                 let pointer = main_context.get_aligned_pointer_from_embedder_data(index);
                 context.set_aligned_pointer_in_embedder_data(index, pointer);
             }
@@ -8197,45 +9505,75 @@ fn op_initial_frame(
         let opaque;
         {
             let parent = parent_state.borrow();
-            let sandbox = srcdoc.as_ref().and_then(|_| parent.dom.as_ref())
-                .and_then(|dom| dom.with_node(NodeId::new(owner_node), |node|
-                    node.get_attribute("sandbox").map(str::to_owned)).flatten());
-            opaque = parent.sandbox_opaque_origin || sandbox.as_deref().is_some_and(|value|
-                !value.split_ascii_whitespace().any(|token| token.eq_ignore_ascii_case("allow-same-origin")));
+            let sandbox = srcdoc
+                .as_ref()
+                .and_then(|_| parent.dom.as_ref())
+                .and_then(|dom| {
+                    dom.with_node(NodeId::new(owner_node), |node| {
+                        node.get_attribute("sandbox").map(str::to_owned)
+                    })
+                    .flatten()
+                });
+            opaque = parent.sandbox_opaque_origin
+                || sandbox.as_deref().is_some_and(|value| {
+                    !value
+                        .split_ascii_whitespace()
+                        .any(|token| token.eq_ignore_ascii_case("allow-same-origin"))
+                });
             child.sandbox_opaque_origin = opaque;
             child.url = frame_url.to_string();
             child.frame_id = frame_id;
             child.parent_frame_id = parent_frame_id;
             child.about_base_url = document_base_url(&parent);
-            child.scripting_enabled = parent.scripting_enabled && sandbox.as_deref().is_none_or(|value|
-                value.split_ascii_whitespace().any(|token| token.eq_ignore_ascii_case("allow-scripts")));
+            child.scripting_enabled = parent.scripting_enabled
+                && sandbox.as_deref().is_none_or(|value| {
+                    value
+                        .split_ascii_whitespace()
+                        .any(|token| token.eq_ignore_ascii_case("allow-scripts"))
+                });
             child.dom = Some(if let Some(html) = srcdoc.as_deref() {
                 obscura_dom::parse_srcdoc(html, child.scripting_enabled)
             } else {
                 obscura_dom::parse_html("<html><head></head><body></body></html>")
             });
-            child.inherited_origin = Some(if opaque { "null".to_string() } else {
+            child.inherited_origin = Some(if opaque {
+                "null".to_string()
+            } else {
                 parent.inherited_origin.clone().unwrap_or_else(|| {
-                url::Url::parse(&parent.url).map(|url| url.origin().ascii_serialization())
-                    .unwrap_or_else(|_| "null".to_string())
+                    url::Url::parse(&parent.url)
+                        .map(|url| url.origin().ascii_serialization())
+                        .unwrap_or_else(|_| "null".to_string())
                 })
             });
             child.inherit_resources(&parent);
         }
         let handle = v8::Global::new(scope, context);
-        registry.borrow_mut().own_frame(frame_id, &parent_state, NodeId::new(owner_node));
-        registry.borrow_mut().register(handle.clone(), frame_id, Rc::new(RefCell::new(child)));
+        registry
+            .borrow_mut()
+            .own_frame(frame_id, &parent_state, NodeId::new(owner_node));
+        registry
+            .borrow_mut()
+            .register(handle.clone(), frame_id, Rc::new(RefCell::new(child)));
         let window = context.global(scope);
         let id = v8::Integer::new_from_unsigned(scope, frame_id);
         let receiver = v8::undefined(scope);
         let opaque_value = v8::Boolean::new(scope, opaque);
-        if initialize.call(scope, receiver.into(), &[window.into(), id.into(), opaque_value.into()]).is_none() {
+        if initialize
+            .call(
+                scope,
+                receiver.into(),
+                &[window.into(), id.into(), opaque_value.into()],
+            )
+            .is_none()
+        {
             registry.borrow_mut().forget(&handle);
             return 0;
         }
         // Initialization needs the creator's token; author code must never
         // retain it when the sandbox requires an opaque origin.
-        if opaque { context.use_default_security_token(); }
+        if opaque {
+            context.use_default_security_token();
+        }
         let mut page = page.borrow_mut();
         page.pending_frame_bytes = page.pending_frame_bytes.saturating_add(bytes);
         page.pending_frames.push(PendingFrame {
@@ -8247,7 +9585,8 @@ fn op_initial_frame(
             viewport_height: 150,
         });
         frame_id
-    })).unwrap_or(0)
+    }))
+    .unwrap_or(0)
 }
 
 /// Whether async host work can be scheduled without aborting the isolate.
@@ -8290,7 +9629,9 @@ fn op_posted_task(
         };
         let callback = v8::Local::new(scope, callback);
         // The task spawner enters the page; frame callbacks need their own context.
-        let Some(context) = callback.get_creation_context(scope) else { return; };
+        let Some(context) = callback.get_creation_context(scope) else {
+            return;
+        };
         let scope = &mut v8::ContextScope::new(scope, context);
         v8::tc_scope!(let scope, scope);
         let receiver = v8::undefined(scope).into();
@@ -8346,7 +9687,9 @@ fn posted_task_owner(state: &OpState, frame_id: u32) -> Option<SharedState> {
     }
     let registry = state.try_borrow::<Rc<RefCell<RealmStates>>>()?.clone();
     let registry = registry.try_borrow().ok()?;
-    if registry.frame_timers_active(frame_id) != Some(true) { return None; }
+    if registry.frame_timers_active(frame_id) != Some(true) {
+        return None;
+    }
     let owner = registry.by_frame_id(frame_id);
     owner
 }
@@ -8572,7 +9915,12 @@ fn aes_kw(wrap: bool, key: &[u8], data: &[u8]) -> Result<Vec<u8>, deno_error::Js
     macro_rules! run {
         ($kek:ty) => {{
             let kek = <$kek>::try_from(key).map_err(crypto_err)?;
-            if wrap { kek.wrap_vec(data) } else { kek.unwrap_vec(data) }.map_err(crypto_err)?
+            if wrap {
+                kek.wrap_vec(data)
+            } else {
+                kek.unwrap_vec(data)
+            }
+            .map_err(crypto_err)?
         }};
     }
     Ok(match key.len() {
@@ -8645,7 +9993,9 @@ fn parse_jwk(bytes: &[u8]) -> Result<serde_json::Value, deno_error::JsErrorBox> 
 
 #[op2]
 #[serde]
-fn op_subtle_jwk_parse(#[buffer] bytes: &[u8]) -> Result<serde_json::Value, deno_error::JsErrorBox> {
+fn op_subtle_jwk_parse(
+    #[buffer] bytes: &[u8],
+) -> Result<serde_json::Value, deno_error::JsErrorBox> {
     parse_jwk(bytes)
 }
 
@@ -8719,10 +10069,18 @@ fn pbkdf2_derive_with(
     }
     let mut dk = vec![0u8; length as usize];
     let completed = match hash {
-        "SHA-1" => pbkdf2_blocks::<hmac::Hmac<sha1::Sha1>>(password, salt, iterations, &mut dk, cancelled),
-        "SHA-256" => pbkdf2_blocks::<hmac::Hmac<sha2::Sha256>>(password, salt, iterations, &mut dk, cancelled),
-        "SHA-384" => pbkdf2_blocks::<hmac::Hmac<sha2::Sha384>>(password, salt, iterations, &mut dk, cancelled),
-        "SHA-512" => pbkdf2_blocks::<hmac::Hmac<sha2::Sha512>>(password, salt, iterations, &mut dk, cancelled),
+        "SHA-1" => {
+            pbkdf2_blocks::<hmac::Hmac<sha1::Sha1>>(password, salt, iterations, &mut dk, cancelled)
+        }
+        "SHA-256" => pbkdf2_blocks::<hmac::Hmac<sha2::Sha256>>(
+            password, salt, iterations, &mut dk, cancelled,
+        ),
+        "SHA-384" => pbkdf2_blocks::<hmac::Hmac<sha2::Sha384>>(
+            password, salt, iterations, &mut dk, cancelled,
+        ),
+        "SHA-512" => pbkdf2_blocks::<hmac::Hmac<sha2::Sha512>>(
+            password, salt, iterations, &mut dk, cancelled,
+        ),
         _ => return Err(crypto_err("unsupported PBKDF2 hash")),
     };
     if !completed {
@@ -8744,7 +10102,10 @@ where
     use std::sync::atomic::Ordering;
     let prf = <M as hmac::digest::KeyInit>::new_from_slice(password)
         .expect("HMAC accepts a key of any length");
-    for (index, block) in output.chunks_mut(<M as hmac::digest::OutputSizeUser>::output_size()).enumerate() {
+    for (index, block) in output
+        .chunks_mut(<M as hmac::digest::OutputSizeUser>::output_size())
+        .enumerate()
+    {
         if cancelled.load(Ordering::Relaxed) {
             return false;
         }
@@ -8777,7 +10138,8 @@ impl Drop for CancelPbkdf2OnDrop {
 }
 
 fn pbkdf2_slots() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
-    static SLOTS: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    static SLOTS: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
     SLOTS.get_or_init(|| {
         let cores = std::thread::available_parallelism().map_or(1, |count| count.get());
         std::sync::Arc::new(tokio::sync::Semaphore::new((cores / 2).max(1)))
@@ -8800,14 +10162,19 @@ async fn op_subtle_pbkdf2(
         let cancelled = std::sync::atomic::AtomicBool::new(false);
         return pbkdf2_derive_with(&hash, &password, &salt, iterations, length, &cancelled);
     }
-    let slot = pbkdf2_slots().clone().acquire_owned().await
+    let slot = pbkdf2_slots()
+        .clone()
+        .acquire_owned()
+        .await
         .map_err(|error| crypto_err(format!("PBKDF2 unavailable: {error}")))?;
     let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let _cancel_on_drop = CancelPbkdf2OnDrop(cancelled.clone());
     tokio::task::spawn_blocking(move || {
         let _slot = slot;
         pbkdf2_derive_with(&hash, &password, &salt, iterations, length, &cancelled)
-    }).await.map_err(|error| crypto_err(format!("PBKDF2 task failed: {error}")))?
+    })
+    .await
+    .map_err(|error| crypto_err(format!("PBKDF2 task failed: {error}")))?
 }
 
 /// Generous DoS backstop on HKDF output length. HKDF itself rejects output
@@ -9209,20 +10576,34 @@ fn op_selected_font_faces(state: &OpState, #[string] registrations: &str, frame_
         let Ok(inputs) = serde_json::from_str::<Vec<FontFaceCandidateInput>>(registrations) else {
             return "[]".to_string();
         };
-        if inputs.len() > 256 || registrations.len() > 256 * 1024 { return "[]".to_string(); }
-        let candidates = inputs.into_iter().map(|face| obscura_render::FontFaceCandidate {
-            family: face.family,
-            style: face.style,
-            weight: face.weight,
-            unicode_range: face.unicode_range,
-        }).collect::<Vec<_>>();
+        if inputs.len() > 256 || registrations.len() > 256 * 1024 {
+            return "[]".to_string();
+        }
+        let candidates = inputs
+            .into_iter()
+            .map(|face| obscura_render::FontFaceCandidate {
+                family: face.family,
+                style: face.style,
+                weight: face.weight,
+                unicode_range: face.unicode_range,
+            })
+            .collect::<Vec<_>>();
         let shared = frame_state(state, frame_id);
         let mut gs = shared.borrow_mut();
-        let families = candidates.iter().map(|face| face.family.trim().trim_matches(['\'', '"'])
-            .to_ascii_lowercase()).collect::<std::collections::HashSet<_>>();
+        let families = candidates
+            .iter()
+            .map(|face| {
+                face.family
+                    .trim()
+                    .trim_matches(['\'', '"'])
+                    .to_ascii_lowercase()
+            })
+            .collect::<std::collections::HashSet<_>>();
         if gs.dom.as_ref().is_some_and(|dom| {
             !obscura_render::dom::document_may_use_font_families(
-                dom, &families.iter().cloned().collect::<Vec<_>>())
+                dom,
+                &families.iter().cloned().collect::<Vec<_>>(),
+            )
         }) {
             return "[]".to_string();
         }
@@ -9232,29 +10613,64 @@ fn op_selected_font_faces(state: &OpState, #[string] registrations: &str, frame_
             let mut uncertain = false;
             let mut certain_single_face = false;
             let single_full_range = candidates.len() == 1
-                && candidates[0].unicode_range.eq_ignore_ascii_case("U+0-10FFFF");
+                && candidates[0]
+                    .unicode_range
+                    .eq_ignore_ascii_case("U+0-10FFFF");
             if let Some(dom) = gs.dom.as_ref() {
                 for node in dom.descendants(dom.document()) {
-                    let (parent, text_has_glyph) = dom.with_node(node, |entry| match &entry.data {
-                        obscura_dom::tree::NodeData::Text { contents } if !contents.trim().is_empty() =>
-                            (entry.parent, contents.chars().any(char::is_alphanumeric)),
-                        _ => (None, false),
-                    }).unwrap_or((None, false));
+                    let (parent, text_has_glyph) = dom
+                        .with_node(node, |entry| match &entry.data {
+                            obscura_dom::tree::NodeData::Text { contents }
+                                if !contents.trim().is_empty() =>
+                            {
+                                (entry.parent, contents.chars().any(char::is_alphanumeric))
+                            }
+                            _ => (None, false),
+                        })
+                        .unwrap_or((None, false));
                     let Some(parent) = parent else { continue };
                     match cache.cascade.visible_font_family(dom, parent) {
                         Some(Some(stack)) => {
-                            if stack.split(',').any(|name| families.contains(
-                                &name.trim().trim_matches(['\'', '"']).to_ascii_lowercase())) {
+                            if stack.split(',').any(|name| {
+                                families.contains(
+                                    &name.trim().trim_matches(['\'', '"']).to_ascii_lowercase(),
+                                )
+                            }) {
                                 possible = true;
-                                let special_ancestor = dom.ancestors(parent).into_iter()
-                                    .chain(std::iter::once(parent)).any(|id| dom.with_node(id, |node| {
-                                        node.as_element().is_some_and(|element| matches!(element.local.as_ref(),
-                                            "details" | "select" | "option" | "textarea" | "template" | "script" | "style" | "title"))
-                                    }).unwrap_or(false));
-                                if single_full_range && text_has_glyph && !special_ancestor
+                                let special_ancestor = dom
+                                    .ancestors(parent)
+                                    .into_iter()
+                                    .chain(std::iter::once(parent))
+                                    .any(|id| {
+                                        dom.with_node(id, |node| {
+                                            node.as_element().is_some_and(|element| {
+                                                matches!(
+                                                    element.local.as_ref(),
+                                                    "details"
+                                                        | "select"
+                                                        | "option"
+                                                        | "textarea"
+                                                        | "template"
+                                                        | "script"
+                                                        | "style"
+                                                        | "title"
+                                                )
+                                            })
+                                        })
+                                        .unwrap_or(false)
+                                    });
+                                if single_full_range
+                                    && text_has_glyph
+                                    && !special_ancestor
                                     && stack.split(',').next().is_some_and(|name| {
-                                    families.contains(&name.trim().trim_matches(['\'', '"']).to_ascii_lowercase())
-                                }) {
+                                        families.contains(
+                                            &name
+                                                .trim()
+                                                .trim_matches(['\'', '"'])
+                                                .to_ascii_lowercase(),
+                                        )
+                                    })
+                                {
                                     certain_single_face = true;
                                 }
                                 break;
@@ -9268,35 +10684,66 @@ fn op_selected_font_faces(state: &OpState, #[string] registrations: &str, frame_
             gs.style_query_cache = Some(cache);
             // shortcut: one full-range face used by visible text needs no
             // per-run layout selection; ambiguous faces still use layout.
-            if certain_single_face { return "[[0]]".to_string(); }
-            if !possible && !uncertain { return "[]".to_string(); }
+            if certain_single_face {
+                return "[[0]]".to_string();
+            }
+            if !possible && !uncertain {
+                return "[]".to_string();
+            }
         }
-        if ensure_prepared_render(&mut gs).is_none() { return "[]".to_string(); }
-        let Some(dom) = gs.dom.as_ref() else { return "[]".to_string() };
-        let Some(prepared) = gs.prepared_render.as_ref() else { return "[]".to_string() };
-        serde_json::to_string(&obscura_render::selected_font_face_groups(dom, prepared, &candidates))
-            .unwrap_or_else(|_| "[]".to_string())
-    })).unwrap_or_else(|_| "[]".to_string())
+        if ensure_prepared_render(&mut gs).is_none() {
+            return "[]".to_string();
+        }
+        let Some(dom) = gs.dom.as_ref() else {
+            return "[]".to_string();
+        };
+        let Some(prepared) = gs.prepared_render.as_ref() else {
+            return "[]".to_string();
+        };
+        serde_json::to_string(&obscura_render::selected_font_face_groups(
+            dom,
+            prepared,
+            &candidates,
+        ))
+        .unwrap_or_else(|_| "[]".to_string())
+    }))
+    .unwrap_or_else(|_| "[]".to_string())
 }
 
 /// Explicit CSS Font Loading API request, including faces outside document.fonts.
 #[cfg(feature = "render")]
 #[op2]
-async fn op_load_font_face(state: Rc<RefCell<OpState>>, #[string] source: String, #[string] base: String, frame_id: u32) -> bool {
+async fn op_load_font_face(
+    state: Rc<RefCell<OpState>>,
+    #[string] source: String,
+    #[string] base: String,
+    frame_id: u32,
+) -> bool {
     let (shared, parent, cancel) = {
         let state = state.borrow();
         if frame_id == 0 {
             (state.borrow::<SharedState>().clone(), None, None)
         } else {
             let registry = state.borrow::<Rc<RefCell<RealmStates>>>().borrow();
-            if registry.frame_timers_active(frame_id) != Some(true) { return false; }
-            let Some(shared) = registry.by_frame_id(frame_id) else { return false };
-            let Some(timers) = registry.frame_timers.get(&frame_id) else { return false };
-            (shared, Some(state.borrow::<SharedState>().clone()), Some(timers.cancel.clone()))
+            if registry.frame_timers_active(frame_id) != Some(true) {
+                return false;
+            }
+            let Some(shared) = registry.by_frame_id(frame_id) else {
+                return false;
+            };
+            let Some(timers) = registry.frame_timers.get(&frame_id) else {
+                return false;
+            };
+            (
+                shared,
+                Some(state.borrow::<SharedState>().clone()),
+                Some(timers.cancel.clone()),
+            )
         }
     };
     let document = shared.borrow().render_resource_tx.clone();
-    let load = crate::runtime::ObscuraJsRuntime::load_font_face(&shared, parent.as_ref(), &source, &base);
+    let load =
+        crate::runtime::ObscuraJsRuntime::load_font_face(&shared, parent.as_ref(), &source, &base);
     match cancel {
         Some(cancel) => match load.or_cancel(cancel).await {
             Ok(loaded) => loaded,
@@ -9355,8 +10802,12 @@ fn op_set_dynamic_fonts(state: &OpState, #[string] registrations: &str, frame_id
         state.borrow::<SharedState>().clone()
     } else {
         let registry = state.borrow::<Rc<RefCell<RealmStates>>>().borrow();
-        if registry.frame_timers_active(frame_id) != Some(true) { return false; }
-        let Some(shared) = registry.by_frame_id(frame_id) else { return false };
+        if registry.frame_timers_active(frame_id) != Some(true) {
+            return false;
+        }
+        let Some(shared) = registry.by_frame_id(frame_id) else {
+            return false;
+        };
         shared
     };
     let mut state = shared.borrow_mut();
@@ -9400,7 +10851,11 @@ fn op_canvas_register_surface(
     let mut state = shared.borrow_mut();
     let node = NodeId::new(nid);
     #[cfg(all(feature = "native-webgl", target_os = "linux"))]
-    if state.canvas_surfaces.get(&node).is_some_and(|surface| matches!(surface.pixels, CanvasPixels::Native { .. })) {
+    if state
+        .canvas_surfaces
+        .get(&node)
+        .is_some_and(|surface| matches!(surface.pixels, CanvasPixels::Native { .. }))
+    {
         return false;
     }
     let is_canvas = state
@@ -9476,7 +10931,8 @@ fn op_frame_preload_scripts(state: &OpState) -> String {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let registry = state.borrow::<Rc<RefCell<RealmStates>>>();
         serde_json::to_string(&registry.borrow().frame_preload_scripts).unwrap_or("[]".into())
-    })).unwrap_or_else(|_| {
+    }))
+    .unwrap_or_else(|_| {
         tracing::error!("op_frame_preload_scripts panicked; returning no scripts");
         "[]".into()
     })
@@ -9485,16 +10941,26 @@ fn op_frame_preload_scripts(state: &OpState) -> String {
 #[op2(fast)]
 fn op_connect_frame(state: &OpState, parent_frame_id: u32, node_id: u32) -> f64 {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let parent = if parent_frame_id == 0 { Some(state.borrow::<SharedState>().clone()) }
-            else { state.borrow::<Rc<RefCell<RealmStates>>>().borrow().by_frame_id(parent_frame_id) };
-        let id = parent.and_then(|parent|
-            state.borrow::<Rc<RefCell<RealmStates>>>().borrow_mut()
-                .connect_frame_context(&parent, NodeId::new(node_id)));
+        let parent = if parent_frame_id == 0 {
+            Some(state.borrow::<SharedState>().clone())
+        } else {
+            state
+                .borrow::<Rc<RefCell<RealmStates>>>()
+                .borrow()
+                .by_frame_id(parent_frame_id)
+        };
+        let id = parent.and_then(|parent| {
+            state
+                .borrow::<Rc<RefCell<RealmStates>>>()
+                .borrow_mut()
+                .connect_frame_context(&parent, NodeId::new(node_id))
+        });
         if id.is_none() {
             tracing::warn!(parent_frame_id, node_id, "rejecting inactive frame owner");
         }
         id.map_or(-1.0, f64::from)
-    })).unwrap_or_else(|_| {
+    }))
+    .unwrap_or_else(|_| {
         tracing::error!("op_connect_frame panicked");
         -1.0
     })
@@ -9503,9 +10969,13 @@ fn op_connect_frame(state: &OpState, parent_frame_id: u32, node_id: u32) -> f64 
 #[op2(fast)]
 fn op_frame_context(state: &OpState, frame_id: u32) -> f64 {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        state.borrow::<Rc<RefCell<RealmStates>>>().borrow()
-            .context_for_frame(frame_id).map_or(-1.0, f64::from)
-    })).unwrap_or_else(|_| {
+        state
+            .borrow::<Rc<RefCell<RealmStates>>>()
+            .borrow()
+            .context_for_frame(frame_id)
+            .map_or(-1.0, f64::from)
+    }))
+    .unwrap_or_else(|_| {
         tracing::error!("op_frame_context panicked");
         -1.0
     })
@@ -9514,52 +10984,95 @@ fn op_frame_context(state: &OpState, frame_id: u32) -> f64 {
 // Relations: child count, parent, indexed/named child, liveness, realm, local owner.
 #[op2(fast)]
 fn op_frame_relation(
-    state: &OpState, context_id: u32, relation: u32, index: u32, #[string] name: &str,
+    state: &OpState,
+    context_id: u32,
+    relation: u32,
+    index: u32,
+    #[string] name: &str,
 ) -> f64 {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let registry = state.borrow::<Rc<RefCell<RealmStates>>>().borrow();
         let active = registry.frame_context_active(context_id) == Some(true);
-        if relation == 4 { return if active { 1.0 } else { 0.0 }; }
-        if !active { return if relation == 0 { 0.0 } else { -1.0 }; }
+        if relation == 4 {
+            return if active { 1.0 } else { 0.0 };
+        }
+        if !active {
+            return if relation == 0 { 0.0 } else { -1.0 };
+        }
         if relation == 1 {
-            return if context_id == 0 { 0.0 } else {
-                registry.frame_contexts.get(&context_id).and_then(|context| context.parent)
+            return if context_id == 0 {
+                0.0
+            } else {
+                registry
+                    .frame_contexts
+                    .get(&context_id)
+                    .and_then(|context| context.parent)
                     .map_or(-1.0, f64::from)
             };
         }
         if relation == 5 {
-            return if context_id == 0 { 0.0 } else {
-                registry.frame_contexts.get(&context_id).and_then(|context| context.frame_id)
+            return if context_id == 0 {
+                0.0
+            } else {
+                registry
+                    .frame_contexts
+                    .get(&context_id)
+                    .and_then(|context| context.frame_id)
                     .filter(|id| registry.frame_timers_active(*id) == Some(true))
                     .map_or(-1.0, f64::from)
             };
         }
         if relation == 6 {
-            let Some((owner, node, generation)) = registry.frame_contexts.get(&context_id)
-                .and_then(|context| context.owner.as_ref()) else { return -1.0 };
-            let caller = if index == 0 { Some(state.borrow::<SharedState>().clone()) }
-                else { registry.by_frame_id(index) };
-            return caller.filter(|caller| owner.as_ptr() == Rc::as_ptr(caller)
-                && caller.borrow().document_generation == *generation)
+            let Some((owner, node, generation)) = registry
+                .frame_contexts
+                .get(&context_id)
+                .and_then(|context| context.owner.as_ref())
+            else {
+                return -1.0;
+            };
+            let caller = if index == 0 {
+                Some(state.borrow::<SharedState>().clone())
+            } else {
+                registry.by_frame_id(index)
+            };
+            return caller
+                .filter(|caller| {
+                    owner.as_ptr() == Rc::as_ptr(caller)
+                        && caller.borrow().document_generation == *generation
+                })
                 .map_or(-1.0, |_| node.index() as f64);
         }
-        let mut children = registry.frame_context_children.get(&context_id).into_iter().flatten()
-            .copied().filter(|id| registry.frame_context_active(*id) == Some(true));
+        let mut children = registry
+            .frame_context_children
+            .get(&context_id)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|id| registry.frame_context_active(*id) == Some(true));
         match relation {
             0 => children.count() as f64,
             2 => children.skip(index as usize).next().map_or(-1.0, f64::from),
-            3 if !name.is_empty() => children.find(|id| {
-                let context = &registry.frame_contexts[id];
-                if context.name != name { return false; }
-                let Some((owner, node, _)) = &context.owner else { return false };
-                owner.upgrade().is_some_and(|owner|
-                    owner.borrow().dom.as_ref().is_some_and(|dom|
-                        dom.with_node(*node, |node| node.get_attribute("name") == Some(name))
-                            .unwrap_or(false)))
-            }).map_or(-1.0, f64::from),
+            3 if !name.is_empty() => children
+                .find(|id| {
+                    let context = &registry.frame_contexts[id];
+                    if context.name != name {
+                        return false;
+                    }
+                    let Some((owner, node, _)) = &context.owner else {
+                        return false;
+                    };
+                    owner.upgrade().is_some_and(|owner| {
+                        owner.borrow().dom.as_ref().is_some_and(|dom| {
+                            dom.with_node(*node, |node| node.get_attribute("name") == Some(name))
+                                .unwrap_or(false)
+                        })
+                    })
+                })
+                .map_or(-1.0, f64::from),
             _ => -1.0,
         }
-    })).unwrap_or_else(|_| {
+    }))
+    .unwrap_or_else(|_| {
         tracing::error!("op_frame_relation panicked");
         -1.0
     })
@@ -9570,10 +11083,15 @@ fn op_frame_relation(
 fn op_frame_name(state: &OpState, context_id: u32, #[string] value: Option<String>) -> String {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut registry = state.borrow::<Rc<RefCell<RealmStates>>>().borrow_mut();
-        let Some(context) = registry.frame_contexts.get_mut(&context_id) else { return String::new() };
-        if let Some(value) = value { context.name = value; }
+        let Some(context) = registry.frame_contexts.get_mut(&context_id) else {
+            return String::new();
+        };
+        if let Some(value) = value {
+            context.name = value;
+        }
         context.name.clone()
-    })).unwrap_or_else(|_| {
+    }))
+    .unwrap_or_else(|_| {
         tracing::error!("op_frame_name panicked");
         String::new()
     })
@@ -9589,15 +11107,19 @@ use obscura_net::websocket::{self, WsConnection, WsFrame};
 /// makes any concurrent op (or the resource's own `close`) panic with
 /// "already borrowed". A panic raised here unwinds through V8's FFI frame and
 /// aborts the process, so the borrow must not be a `RefCell`.
+/// A live WebSocket connection. The two halves sit behind independent
+/// mutexes so an op never holds a lock across an await on the OTHER half:
+/// recv parks on the pump's frame queue, send parks on the outbound queue,
+/// and sharing one lock across both waits deadlocks the pair.
 #[cfg(feature = "websocket")]
-struct WsResource(tokio::sync::Mutex<Option<WsConnection>>);
+struct WsResource(WsConnection);
 
 #[cfg(feature = "websocket")]
 impl Resource for WsResource {
     fn close(self: Rc<Self>) {
-        if let Ok(mut slot) = self.0.try_lock() {
-            slot.take();
-        }
+        // Dropping the connection closes the socket; tungstenite sends no
+        // close frame on drop, matching an aborted tab close.
+        drop(self);
     }
 }
 
@@ -9615,12 +11137,15 @@ fn ws_resource(
         .map_err(|_| deno_error::JsErrorBox::generic("WebSocket resource not found"))
 }
 
-/// Connect to `url` and return a resource id for the live connection.
+/// Connect to `target` (`ws://`/`wss://` URL) and return a live connection
+/// id. `protocols` is the subprotocol request list (Chrome sends the first
+/// the server picks). `allow_private_network` follows the same BrowserContext
+/// policy injection point as fetch.
 #[cfg(feature = "websocket")]
 #[op2]
 async fn op_ws_connect(
     state: Rc<RefCell<OpState>>,
-    #[string] url: String,
+    #[string] target: String,
     #[serde] protocols: Vec<String>,
 ) -> Result<u32, deno_error::JsErrorBox> {
     // deno_core polls this op inside a V8 FFI frame. Reaching tokio I/O
@@ -9636,10 +11161,10 @@ async fn op_ws_connect(
         .as_ref()
         .is_some_and(|client| client.allow_private_network);
     let proto_refs: Vec<&str> = protocols.iter().map(|s| s.as_str()).collect();
-    let conn = websocket::connect(&url, &proto_refs, allow_private_network)
+    let conn = websocket::connect(&target, &proto_refs, allow_private_network)
         .await
         .map_err(|e| deno_error::JsErrorBox::generic(e.to_string()))?;
-    let rid = state.borrow_mut().resource_table.add(WsResource(tokio::sync::Mutex::new(Some(conn))));
+    let rid = state.borrow_mut().resource_table.add(WsResource(conn));
     Ok(rid)
 }
 
@@ -9658,17 +11183,16 @@ async fn op_ws_send(
     // of surfacing as a JS error. Enter one for the length of the op.
     let _tokio = crate::runtime::enter_tokio_context();
     let resource = ws_resource(&state, rid)?;
-    let mut slot = resource.0.lock().await;
-    let conn = slot
-        .as_mut()
-        .ok_or_else(|| deno_error::JsErrorBox::generic("WebSocket connection already closed"))?;
-    conn.send(binary, data.to_vec())
+    resource
+        .0
+        .send(binary, data.to_vec())
         .await
         .map_err(|e| deno_error::JsErrorBox::generic(e.to_string()))
 }
 
 /// Receive the next inbound frame. Returns a JSON string.
-/// Returns "null" when the pump exited without a terminal frame.
+/// Receive the next inbound frame. Returns a JSON string.
+/// Returns "null" when the connection is gone.
 #[cfg(feature = "websocket")]
 #[op2]
 #[string]
@@ -9682,15 +11206,16 @@ async fn op_ws_recv(
     // of surfacing as a JS error. Enter one for the length of the op.
     let _tokio = crate::runtime::enter_tokio_context();
     let resource = ws_resource(&state, rid)?;
-    let mut slot = resource.0.lock().await;
-    let conn = slot
-        .as_mut()
-        .ok_or_else(|| deno_error::JsErrorBox::generic("WebSocket connection already closed"))?;
-    let frame = match conn.recv().await {
+    let frame = resource.0.recv().await;
+    let frame = match frame {
         None => return Ok("null".to_string()),
         Some(WsFrame::Text(text)) => serde_json::json!({"type":"text","data":text}),
-        Some(WsFrame::Binary(data)) => serde_json::json!({"type":"binary","data":BASE64.encode(&data)}),
-        Some(WsFrame::Close { code, reason }) => serde_json::json!({"type":"close","code":code,"reason":reason}),
+        Some(WsFrame::Binary(data)) => {
+            serde_json::json!({"type":"binary","data":BASE64.encode(&data)})
+        }
+        Some(WsFrame::Close { code, reason }) => {
+            serde_json::json!({"type":"close","code":code,"reason":reason})
+        }
         Some(WsFrame::Error(msg)) => serde_json::json!({"type":"error","message":msg}),
     };
     Ok(serde_json::to_string(&frame).unwrap_or_else(|_| "null".to_string()))
@@ -9711,25 +11236,22 @@ async fn op_ws_close(
     // of surfacing as a JS error. Enter one for the length of the op.
     let _tokio = crate::runtime::enter_tokio_context();
     let resource = ws_resource(&state, rid)?;
-    let mut slot = resource.0.lock().await;
-    let conn = slot
-        .as_mut()
-        .ok_or_else(|| deno_error::JsErrorBox::generic("WebSocket connection already closed"))?;
-    conn.close(code, &reason)
+    resource
+        .0
+        .close(code, &reason)
         .await
         .map_err(|e| deno_error::JsErrorBox::generic(e.to_string()))
 }
 
-/// Drop the socket immediately.
+/// Drop the socket immediately, no close frame.
 #[cfg(feature = "websocket")]
 #[op2]
-async fn op_ws_abort(state: Rc<RefCell<OpState>>, rid: u32) {
-    let Ok(resource) = ws_resource(&state, rid) else {
-        return;
-    };
-    if let Ok(mut slot) = resource.0.try_lock() {
-        slot.take();
-    };
+async fn op_ws_abort(state: Rc<RefCell<OpState>>, rid: u32) -> Result<(), deno_error::JsErrorBox> {
+    let _tokio = crate::runtime::enter_tokio_context();
+    if let Ok(resource) = ws_resource(&state, rid) {
+        resource.0.abort().await;
+    }
+    Ok(())
 }
 
 pub fn build_extension() -> Extension {
@@ -9967,31 +11489,31 @@ fn op_waapi_create(state: &OpState, #[string] input: &str) -> bool {
     state
         .animation_timeline
         .register_waapi(obscura_render::WaapiAnimation {
-        id: input.id,
-        node,
+            id: input.id,
+            node,
             keyframes: input
                 .keyframes
                 .into_iter()
                 .map(|frame| obscura_render::WaapiKeyframe {
-            offset: frame.offset.clamp(0.0, 1.0),
-            opacity: frame.opacity.map(|value| value.clamp(0.0, 1.0)),
-            transform: frame.transform,
+                    offset: frame.offset.clamp(0.0, 1.0),
+                    opacity: frame.opacity.map(|value| value.clamp(0.0, 1.0)),
+                    transform: frame.transform,
                 })
                 .collect(),
-        timing: obscura_render::AnimationTiming {
-            duration_ms: input.duration,
-            delay_ms: input.delay,
-            iteration_count: iterations,
-            direction,
-            fill_mode,
-            play_state: obscura_render::AnimationPlayState::Running,
-        },
-        easing: input.easing_bezier,
-        linear_easing: input.linear_easing,
-        start_time_ms,
-        hold_time_ms: None,
-        play_state: obscura_render::WaapiPlayState::Running,
-    });
+            timing: obscura_render::AnimationTiming {
+                duration_ms: input.duration,
+                delay_ms: input.delay,
+                iteration_count: iterations,
+                direction,
+                fill_mode,
+                play_state: obscura_render::AnimationPlayState::Running,
+            },
+            easing: input.easing_bezier,
+            linear_easing: input.linear_easing,
+            start_time_ms,
+            hold_time_ms: None,
+            play_state: obscura_render::WaapiPlayState::Running,
+        });
     invalidate_waapi_render(&mut state, node);
     true
 }
@@ -10231,9 +11753,12 @@ fn ensure_prepared_render_with_base_url(
 fn document_base_url_for_javascript_task(state: &ObscuraState) -> Option<String> {
     // CSSOM reads in one JS task share base resolution. Refresh next task
     // as native DomTree edits need not increment the JS activity counter.
-    if state.base_url_cache.borrow().as_ref().is_some_and(|cached| {
-        cached.task_generation != state.animation_task_generation
-    }) {
+    if state
+        .base_url_cache
+        .borrow()
+        .as_ref()
+        .is_some_and(|cached| cached.task_generation != state.animation_task_generation)
+    {
         *state.base_url_cache.borrow_mut() = None;
     }
     document_base_url_memoized(state)
@@ -10472,19 +11997,31 @@ pub(crate) fn webgl_image_origin_clean(
     node: NodeId,
     bytes: &Arc<[u8]>,
 ) -> bool {
-    let Some(dom) = state.dom.as_ref() else { return false; };
+    let Some(dom) = state.dom.as_ref() else {
+        return false;
+    };
     let Some((url, _, known, dimensions)) = profiled_cached_image_metadata(state, node) else {
         return false;
     };
-    if !known || dimensions.is_none() { return false; }
+    if !known || dimensions.is_none() {
+        return false;
+    }
     // Data URLs contain their own image bytes and do not expose another origin.
-    if url::Url::parse(&url).is_ok_and(|url| url.scheme() == "data") { return true; }
+    if url::Url::parse(&url).is_ok_and(|url| url.scheme() == "data") {
+        return true;
+    }
     let profile = image_request_profile(dom, node);
-    state.webgl_image_provenance.get(&(url, profile)).is_some_and(|record| {
-        record.origin_clean
-            && record.document_generation == state.document_generation
-            && record.bytes.upgrade().is_some_and(|recorded| Arc::ptr_eq(&recorded, bytes))
-    })
+    state
+        .webgl_image_provenance
+        .get(&(url, profile))
+        .is_some_and(|record| {
+            record.origin_clean
+                && record.document_generation == state.document_generation
+                && record
+                    .bytes
+                    .upgrade()
+                    .is_some_and(|recorded| Arc::ptr_eq(&recorded, bytes))
+        })
 }
 
 #[cfg(feature = "native-webgl")]
@@ -10496,14 +12033,21 @@ fn record_webgl_image_provenance(
     origin_clean: bool,
 ) {
     if state.webgl_image_provenance.len() >= 256 {
-        state.webgl_image_provenance.retain(|_, record| record.bytes.strong_count() > 0
-            && record.document_generation == state.document_generation);
+        state.webgl_image_provenance.retain(|_, record| {
+            record.bytes.strong_count() > 0
+                && record.document_generation == state.document_generation
+        });
     }
     let key = (url, profile);
     if state.webgl_image_provenance.len() < 256 || state.webgl_image_provenance.contains_key(&key) {
-        state.webgl_image_provenance.insert(key, WebGlImageProvenance {
-            bytes, document_generation: state.document_generation, origin_clean,
-        });
+        state.webgl_image_provenance.insert(
+            key,
+            WebGlImageProvenance {
+                bytes,
+                document_generation: state.document_generation,
+                origin_clean,
+            },
+        );
     }
 }
 
@@ -10513,31 +12057,76 @@ fn webgl_image_provenance_cannot_transfer_to_replaced_bytes_documents_or_frames(
     let mut state = ObscuraState::new();
     state.url = "https://example.test/page".into();
     state.dom = Some(obscura_dom::parse_html("<img id='image' src='/image.png'>"));
-    let node = state.dom.as_ref().unwrap().get_element_by_id("image").unwrap();
+    let node = state
+        .dom
+        .as_ref()
+        .unwrap()
+        .get_element_by_id("image")
+        .unwrap();
     let bytes: Arc<[u8]> = Arc::from(BASE64.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAACCAYAAACZgbYnAAAAEklEQVR4nGM4ocHVwCAS8MEBAA74Aw89gdiZAAAAAElFTkSuQmCC").unwrap());
     let url = "https://example.test/image.png".to_string();
     let profile = ImageRequestProfile::NoCorsInclude;
-    state.render_resources.seed_image_shared(url.clone(), profile, bytes.clone());
-    assert!(!webgl_image_origin_clean(&state, node, &bytes), "unrecorded responses cannot expose pixels");
-    record_webgl_image_provenance(&mut state, url.clone(), profile, Arc::downgrade(&bytes), true);
+    state
+        .render_resources
+        .seed_image_shared(url.clone(), profile, bytes.clone());
+    assert!(
+        !webgl_image_origin_clean(&state, node, &bytes),
+        "unrecorded responses cannot expose pixels"
+    );
+    record_webgl_image_provenance(
+        &mut state,
+        url.clone(),
+        profile,
+        Arc::downgrade(&bytes),
+        true,
+    );
     assert!(webgl_image_origin_clean(&state, node, &bytes));
     let replacement: Arc<[u8]> = Arc::from(bytes.to_vec());
-    state.render_resources.seed_image_shared(url.clone(), profile, replacement.clone());
-    assert!(!webgl_image_origin_clean(&state, node, &replacement), "identical contents are not the same response");
-    state.render_resources.seed_image_shared(url.clone(), profile, bytes.clone());
+    state
+        .render_resources
+        .seed_image_shared(url.clone(), profile, replacement.clone());
+    assert!(
+        !webgl_image_origin_clean(&state, node, &replacement),
+        "identical contents are not the same response"
+    );
+    state
+        .render_resources
+        .seed_image_shared(url.clone(), profile, bytes.clone());
     state.document_generation += 1;
-    assert!(!webgl_image_origin_clean(&state, node, &bytes), "document identity must match");
+    assert!(
+        !webgl_image_origin_clean(&state, node, &bytes),
+        "document identity must match"
+    );
     state.document_generation -= 1;
     let mut child = ObscuraState::new();
     child.inherit_resources(&state);
     child.url = state.url.clone();
     child.dom = Some(obscura_dom::parse_html("<img id='image' src='/image.png'>"));
-    let child_node = child.dom.as_ref().unwrap().get_element_by_id("image").unwrap();
-    child.render_resources.seed_image_shared(url.clone(), profile, bytes.clone());
-    assert!(!webgl_image_origin_clean(&child, child_node, &bytes), "frame resource inheritance must not copy provenance");
-    state.dom.as_mut().unwrap().with_node_mut(node, |image| image.set_attribute("crossorigin", "anonymous".into()));
-    state.render_resources.seed_image_shared(url, ImageRequestProfile::CorsSameOrigin, bytes.clone());
-    assert!(!webgl_image_origin_clean(&state, node, &bytes), "request profiles cannot share permission");
+    let child_node = child
+        .dom
+        .as_ref()
+        .unwrap()
+        .get_element_by_id("image")
+        .unwrap();
+    child
+        .render_resources
+        .seed_image_shared(url.clone(), profile, bytes.clone());
+    assert!(
+        !webgl_image_origin_clean(&child, child_node, &bytes),
+        "frame resource inheritance must not copy provenance"
+    );
+    state.dom.as_mut().unwrap().with_node_mut(node, |image| {
+        image.set_attribute("crossorigin", "anonymous".into())
+    });
+    state.render_resources.seed_image_shared(
+        url,
+        ImageRequestProfile::CorsSameOrigin,
+        bytes.clone(),
+    );
+    assert!(
+        !webgl_image_origin_clean(&state, node, &bytes),
+        "request profiles cannot share permission"
+    );
 }
 
 #[cfg(feature = "render")]
@@ -10595,7 +12184,8 @@ fn op_image_metadata(state: &OpState, nid: u32, cached_only: bool, frame_id: u32
         drop(gs);
         let mut gs = shared.borrow_mut();
         if let Some((url, profile)) = request {
-            gs.render_resources.retry_html_image_request(node_id, &url, profile);
+            gs.render_resources
+                .retry_html_image_request(node_id, &url, profile);
         }
         return cached_image_metadata_for_node(&gs, node_id);
     }
@@ -10756,8 +12346,16 @@ async fn op_load_image_metadata(state: Rc<RefCell<OpState>>, nid: u32, frame_id:
     }
 
     // Different CORS/credential profiles do not share an in-flight response.
-    let image_request_generation = shared.borrow().render_resources.begin_html_image_request(&selected_url, request_profile);
-    let request_key = (document_generation, selected_url.clone(), request_profile, image_request_generation);
+    let image_request_generation = shared
+        .borrow()
+        .render_resources
+        .begin_html_image_request(&selected_url, request_profile);
+    let request_key = (
+        document_generation,
+        selected_url.clone(),
+        request_profile,
+        image_request_generation,
+    );
     let (follower, cancel_rx) = {
         let mut gs = shared.borrow_mut();
         if let Some((_, waiters)) = gs.render_image_in_flight.get_mut(&request_key) {
@@ -10795,14 +12393,18 @@ async fn op_load_image_metadata(state: Rc<RefCell<OpState>>, nid: u32, frame_id:
     #[cfg(feature = "native-webgl")]
     let webgl_origin = if std::env::var("OBSCURA_WEBGL_ENABLE").as_deref() == Ok("1") {
         resource_request.initiator.as_ref().map(url::Url::origin)
-    } else { None };
-    let parsed_url = url::Url::parse(&selected_url).ok();
-    let fetch = async { if blocked || parsed_url.is_none() {
-        (None, None)
     } else {
-        let parsed_url = parsed_url.as_ref().unwrap();
-        fetcher.fetch(parsed_url, resource_request).await
-    } };
+        None
+    };
+    let parsed_url = url::Url::parse(&selected_url).ok();
+    let fetch = async {
+        if blocked || parsed_url.is_none() {
+            (None, None)
+        } else {
+            let parsed_url = parsed_url.as_ref().unwrap();
+            fetcher.fetch(parsed_url, resource_request).await
+        }
+    };
     let (response, network_event) = tokio::select! {
         response = fetch => response,
         _ = cancel_rx => (None, None),
@@ -10811,7 +12413,9 @@ async fn op_load_image_metadata(state: Rc<RefCell<OpState>>, nid: u32, frame_id:
         let mut gs = shared.borrow_mut();
         if gs.document_generation == document_generation {
             record_network_completion(&mut gs, event, |_| match &response {
-                Some(response) => CachedNetworkResponseBody::raw(&response.body, response.content_type()),
+                Some(response) => {
+                    CachedNetworkResponseBody::raw(&response.body, response.content_type())
+                }
                 None => CachedNetworkResponseBody::raw(&[], None),
             });
         }
@@ -10819,13 +12423,17 @@ async fn op_load_image_metadata(state: Rc<RefCell<OpState>>, nid: u32, frame_id:
     #[cfg(feature = "native-webgl")]
     let webgl_origin_clean = webgl_origin.as_ref().map(|origin| {
         // CORS-mode transport validates each response, including redirects.
-        request_profile != ImageRequestProfile::NoCorsInclude || (
-            parsed_url.as_ref().is_some_and(|url| url.origin() == *origin)
+        request_profile != ImageRequestProfile::NoCorsInclude
+            || (parsed_url
+                .as_ref()
+                .is_some_and(|url| url.origin() == *origin)
                 && response.as_ref().is_some_and(|response| {
                     response.url.origin() == *origin
-                        && response.redirected_from.iter().all(|url| url.origin() == *origin)
-                })
-        )
+                        && response
+                            .redirected_from
+                            .iter()
+                            .all(|url| url.origin() == *origin)
+                }))
     });
     let bytes = response.and_then(|response| {
         (200..300)
@@ -10834,32 +12442,50 @@ async fn op_load_image_metadata(state: Rc<RefCell<OpState>>, nid: u32, frame_id:
     });
     let waiters = {
         let mut gs = shared.borrow_mut();
-        if gs.document_generation == document_generation && gs.render_image_in_flight.contains_key(&request_key) {
+        if gs.document_generation == document_generation
+            && gs.render_image_in_flight.contains_key(&request_key)
+        {
             match bytes {
                 Some(bytes) => {
                     if obscura_render::image_intrinsic_dimensions(&bytes).is_some() {
                         let bytes: Arc<[u8]> = Arc::from(bytes);
                         #[cfg(feature = "native-webgl")]
-                        let provenance = webgl_origin_clean.map(|clean| (Arc::downgrade(&bytes), clean));
+                        let provenance =
+                            webgl_origin_clean.map(|clean| (Arc::downgrade(&bytes), clean));
                         gs.render_resources.seed_image_shared_for_request(
-                            selected_url.clone(), request_profile, bytes, image_request_generation,
+                            selected_url.clone(),
+                            request_profile,
+                            bytes,
+                            image_request_generation,
                         );
                         #[cfg(feature = "native-webgl")]
                         if let Some((bytes, clean)) = provenance {
-                            record_webgl_image_provenance(&mut gs, selected_url.clone(), request_profile, bytes, clean);
+                            record_webgl_image_provenance(
+                                &mut gs,
+                                selected_url.clone(),
+                                request_profile,
+                                bytes,
+                                clean,
+                            );
                         }
                         // The leader owns the unknown-to-known cache
                         // transition. Followers only observe this result and
                         // must not invalidate the retained render again.
                         invalidate_render_resource_geometry(&mut gs);
                     } else {
-                        gs.render_resources
-                            .seed_image_missing_for_request(selected_url.clone(), request_profile, image_request_generation);
+                        gs.render_resources.seed_image_missing_for_request(
+                            selected_url.clone(),
+                            request_profile,
+                            image_request_generation,
+                        );
                     }
                 }
                 None => {
-                    gs.render_resources
-                        .seed_image_missing_for_request(selected_url.clone(), request_profile, image_request_generation);
+                    gs.render_resources.seed_image_missing_for_request(
+                        selected_url.clone(),
+                        request_profile,
+                        image_request_generation,
+                    );
                 }
             }
         }
@@ -10991,8 +12617,16 @@ fn op_layout_geometry(state: &OpState, #[string] nid_str: String, frame_id: u32)
             push_json_number(&mut json, rect.height);
             json.push('}');
         }
-        json.push_str(if viewport_fixed { "],\"viewportFixed\":true" } else { "],\"viewportFixed\":false" });
-        json.push_str(if pointer_events_none { ",\"pointerEventsNone\":true}" } else { ",\"pointerEventsNone\":false}" });
+        json.push_str(if viewport_fixed {
+            "],\"viewportFixed\":true"
+        } else {
+            "],\"viewportFixed\":false"
+        });
+        json.push_str(if pointer_events_none {
+            ",\"pointerEventsNone\":true}"
+        } else {
+            ",\"pointerEventsNone\":false}"
+        });
         return json;
     }
     String::new()
@@ -11030,16 +12664,30 @@ fn op_layout_box_metrics(state: &OpState, #[string] nid_str: String, frame_id: u
 // Called after the box and its computed fixed position have been resolved.
 #[cfg(feature = "render")]
 #[op2(fast)]
-fn op_fixed_offset_reference(state: &OpState, nid: u32, want_parent: bool, horizontal: bool, frame_id: u32) -> f64 {
+fn op_fixed_offset_reference(
+    state: &OpState,
+    nid: u32,
+    want_parent: bool,
+    horizontal: bool,
+    frame_id: u32,
+) -> f64 {
     let shared = frame_state(state, frame_id);
     let gs = shared.borrow();
     let absent = if want_parent { -1.0 } else { 0.0 };
-    let (Some(prepared), Some(dom)) = (&gs.prepared_render, &gs.dom) else { return absent };
+    let (Some(prepared), Some(dom)) = (&gs.prepared_render, &gs.dom) else {
+        return absent;
+    };
     let id = NodeId::new(nid);
     let layout = prepared.layout();
-    let Some(rect) = layout.rects.get(&id) else { return absent };
+    let Some(rect) = layout.rects.get(&id) else {
+        return absent;
+    };
     let coordinate = |r: &obscura_render::Rect| if horizontal { r.x } else { r.y };
-    let viewport_value = if want_parent { -1.0 } else { f64::from(coordinate(rect)) };
+    let viewport_value = if want_parent {
+        -1.0
+    } else {
+        f64::from(coordinate(rect))
+    };
 
     let mut parent = obscura_render::dom::rendered_parent(dom, id);
     let fixed = prepared.viewport_fixed_nodes();
@@ -11052,15 +12700,36 @@ fn op_fixed_offset_reference(state: &OpState, nid: u32, want_parent: bool, horiz
     for _ in 0..dom.len() {
         let Some(ancestor) = parent else { break };
         parent = obscura_render::dom::rendered_parent(dom, ancestor);
-        let (Some(style), Some(reference)) = (layout.styles.get(&ancestor), layout.rects.get(&ancestor)) else { continue };
+        let (Some(style), Some(reference)) =
+            (layout.styles.get(&ancestor), layout.rects.get(&ancestor))
+        else {
+            continue;
+        };
         let captures = style.establishes_positioning_containing_block();
-        if position == "fixed" && !captures { continue }
-        let body = dom.with_node(ancestor, |n| n.as_element().is_some_and(|name| tag_name_is(name, "BODY"))).unwrap_or(false);
+        if position == "fixed" && !captures {
+            continue;
+        }
+        let body = dom
+            .with_node(ancestor, |n| {
+                n.as_element().is_some_and(|name| tag_name_is(name, "BODY"))
+            })
+            .unwrap_or(false);
         let positioned = style.computed_position_name() != "static";
-        let table_parent = position == "static" && dom.with_node(ancestor, |n| n.as_element()
-            .is_some_and(|name| matches!(name.local.as_ref(), "table" | "td" | "th"))).unwrap_or(false);
-        if !captures && !body && !positioned && !table_parent { continue }
-        let border = if horizontal { style.border.left } else { style.border.top };
+        let table_parent = position == "static"
+            && dom
+                .with_node(ancestor, |n| {
+                    n.as_element()
+                        .is_some_and(|name| matches!(name.local.as_ref(), "table" | "td" | "th"))
+                })
+                .unwrap_or(false);
+        if !captures && !body && !positioned && !table_parent {
+            continue;
+        }
+        let border = if horizontal {
+            style.border.left
+        } else {
+            style.border.top
+        };
         // When a slot introduces an offset parent outside the child's tree
         // scope, accumulate that hop in padding-edge coordinates.
         if dom.has_shadow_roots() && !dom.is_host_including_inclusive_ancestor(ancestor, id) {
@@ -11068,7 +12737,9 @@ fn op_fixed_offset_reference(state: &OpState, nid: u32, want_parent: bool, horiz
             position = style.computed_position_name();
             continue;
         }
-        if want_parent { return f64::from(ancestor.raw()) }
+        if want_parent {
+            return f64::from(ancestor.raw());
+        }
         let origin = if body && !captures && !positioned {
             0.0
         } else if body {
@@ -11078,7 +12749,11 @@ fn op_fixed_offset_reference(state: &OpState, nid: u32, want_parent: bool, horiz
         };
         return f64::from(offset - origin);
     }
-    if want_parent { -1.0 } else { f64::from(offset) }
+    if want_parent {
+        -1.0
+    } else {
+        f64::from(offset)
+    }
 }
 
 /// Offset coordinates use the first untransformed fragment. Inline parents
@@ -11086,34 +12761,66 @@ fn op_fixed_offset_reference(state: &OpState, nid: u32, want_parent: bool, horiz
 /// that does not position the child the initial containing block.
 #[cfg(feature = "render")]
 #[op2(fast)]
-fn op_layout_offset(state: &OpState, nid: u32, parent: u32, body: bool, horizontal: bool, frame_id: u32) -> f64 {
+fn op_layout_offset(
+    state: &OpState,
+    nid: u32,
+    parent: u32,
+    body: bool,
+    horizontal: bool,
+    frame_id: u32,
+) -> f64 {
     let shared = frame_state(state, frame_id);
     let mut gs = shared.borrow_mut();
     sample_live_document_animations(&mut gs);
     let id = NodeId::new(nid);
-    let Some(prepared) = ensure_prepared_box_metrics(&mut gs, id) else { return 0.0 };
+    let Some(prepared) = ensure_prepared_box_metrics(&mut gs, id) else {
+        return 0.0;
+    };
     let layout = prepared.layout();
-    let first_rect = |id| layout.inline_fragments.get(&id).and_then(|r| r.first())
-        .or_else(|| layout.rects.get(&id));
-    let Some(rect) = first_rect(id) else { return 0.0 };
+    let first_rect = |id| {
+        layout
+            .inline_fragments
+            .get(&id)
+            .and_then(|r| r.first())
+            .or_else(|| layout.rects.get(&id))
+    };
+    let Some(rect) = first_rect(id) else {
+        return 0.0;
+    };
     let coordinate = |r: &obscura_render::Rect| if horizontal { r.x } else { r.y };
     let parent = NodeId::new(parent);
     let origin = match (layout.styles.get(&parent), first_rect(parent)) {
         (Some(style), Some(rect)) if body => {
             let positions_child = style.computed_position_name() != "static"
                 || (style.establishes_positioning_containing_block()
-                    && layout.styles.get(&id).is_some_and(|child| child.computed_position_name() == "absolute"));
-            if positions_child { coordinate(rect) } else { 0.0 }
+                    && layout
+                        .styles
+                        .get(&id)
+                        .is_some_and(|child| child.computed_position_name() == "absolute"));
+            if positions_child {
+                coordinate(rect)
+            } else {
+                0.0
+            }
         }
         (Some(style), Some(rect)) => {
             let inline = style.display == obscura_render::Display::Inline && !style.is_inline_block;
-            let border = if inline { 0.0 } else if horizontal { style.border.left } else { style.border.top };
+            let border = if inline {
+                0.0
+            } else if horizontal {
+                style.border.left
+            } else {
+                style.border.top
+            };
             coordinate(rect) + border
         }
         _ => 0.0,
     };
     let mut offset = coordinate(rect) - origin;
-    if layout.styles.get(&id).is_some_and(|style| style.position_sticky)
+    if layout
+        .styles
+        .get(&id)
+        .is_some_and(|style| style.position_sticky)
         && ensure_resolved_scroll_for_geometry(&mut gs).is_some()
     {
         if let (Some(prepared), Some((_, scroll))) = (&gs.prepared_render, &gs.resolved_scroll) {
@@ -11166,22 +12873,35 @@ fn op_layout_caret(state: &OpState, x: f64, y: f64, frame_id: u32, rescope_shado
         if rescope_shadow && dom.has_shadow_roots() {
             let mut remaining = dom.len();
             while let Some(root) = dom.containing_shadow_root(node) {
-                if remaining == 0 { return None; }
+                if remaining == 0 {
+                    return None;
+                }
                 remaining -= 1;
                 let host = dom.shadow_root_info(root)?.host;
                 let parent = dom.with_node(host, |node| node.parent).flatten()?;
-                offset = dom.children(parent).iter().position(|child| *child == host)?;
+                offset = dom
+                    .children(parent)
+                    .iter()
+                    .position(|child| *child == host)?;
                 node = parent;
             }
         }
         Some(serde_json::json!([node.raw(), offset]).to_string())
-    })).ok().flatten().unwrap_or_default()
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or_default()
 }
 
 #[cfg(feature = "render")]
 #[op2]
 #[string]
-fn op_layout_caret_rect(state: &OpState, #[string] nid: String, offset: u32, frame_id: u32) -> String {
+fn op_layout_caret_rect(
+    state: &OpState,
+    #[string] nid: String,
+    offset: u32,
+    frame_id: u32,
+) -> String {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let node = NodeId::new(nid.parse().ok()?);
         let shared = frame_state(state, frame_id);
@@ -11189,10 +12909,21 @@ fn op_layout_caret_rect(state: &OpState, #[string] nid: String, offset: u32, fra
         sample_live_document_animations(&mut gs);
         ensure_resolved_scroll_for_geometry(&mut gs)?;
         let (_, scroll) = gs.resolved_scroll.as_ref()?;
-        let rect = gs.prepared_render.as_ref()?.caret_rect(gs.dom.as_ref()?, scroll, node, offset as usize)?;
-        Some(serde_json::json!({"x": rect.x, "y": rect.y,
-            "width": rect.width, "height": rect.height}).to_string())
-    })).ok().flatten().unwrap_or_default()
+        let rect = gs.prepared_render.as_ref()?.caret_rect(
+            gs.dom.as_ref()?,
+            scroll,
+            node,
+            offset as usize,
+        )?;
+        Some(
+            serde_json::json!({"x": rect.x, "y": rect.y,
+            "width": rect.width, "height": rect.height})
+            .to_string(),
+        )
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or_default()
 }
 
 /// Measure every target in one ResizeObserver rendering opportunity.
@@ -11208,7 +12939,11 @@ fn op_layout_caret_rect(state: &OpState, #[string] nid: String, offset: u32, fra
 #[cfg(feature = "render")]
 #[op2]
 #[string]
-fn op_resize_observer_measurements(state: &OpState, #[string] nids_json: String, frame_id: u32) -> String {
+fn op_resize_observer_measurements(
+    state: &OpState,
+    #[string] nids_json: String,
+    frame_id: u32,
+) -> String {
     let nids = serde_json::from_str::<Vec<u32>>(&nids_json).unwrap_or_default();
     if nids.is_empty() {
         return "[]".to_string();
@@ -11232,8 +12967,8 @@ fn op_resize_observer_measurements(state: &OpState, #[string] nids_json: String,
 
     let style_value = |snapshot: &std::collections::HashMap<&'static str, String>,
                        name: &'static str| {
-            snapshot.get(name).cloned().unwrap_or_default()
-        };
+        snapshot.get(name).cloned().unwrap_or_default()
+    };
     let measurements = nids
         .into_iter()
         .map(|nid| {
@@ -11273,7 +13008,11 @@ fn op_resize_observer_measurements(state: &OpState, #[string] nids_json: String,
 #[cfg(feature = "render")]
 #[op2]
 #[string]
-fn op_intersection_observer_measurements(state: &OpState, #[string] nids_json: String, frame_id: u32) -> String {
+fn op_intersection_observer_measurements(
+    state: &OpState,
+    #[string] nids_json: String,
+    frame_id: u32,
+) -> String {
     let nids = serde_json::from_str::<Vec<u32>>(&nids_json).unwrap_or_default();
     if nids.is_empty() {
         return "[]".to_string();
@@ -11328,7 +13067,8 @@ fn op_intersection_observer_measurements(state: &OpState, #[string] nids_json: S
                 client_height: client_height.into(),
                 border_top_width: style.border.top,
                 border_left_width: style.border.left,
-                overflow_x, overflow_y,
+                overflow_x,
+                overflow_y,
                 position: style.computed_position_name(),
                 contains_positioned: style.establishes_positioning_containing_block(),
             })
@@ -11364,20 +13104,25 @@ fn take_cascade_style_cache(
     }) || !gs.pending_style_mutations.is_empty();
     // An animation-only time change can resample the existing frame without
     // duplicating its style graph in the ancestor-cascade cache.
-    if !(needs_style_resolution && gs.animation_timeline.waapi_nodes().is_empty()
+    if !(needs_style_resolution
+        && gs.animation_timeline.waapi_nodes().is_empty()
         && obscura_render::dom::NonGeometricStyleCache::supports(property))
     {
         return None;
     }
     let cached = gs.style_query_cache.take();
-    let stylesheet_generation = gs.dom.as_ref().map_or(0, |dom| dom.external_stylesheet_generation());
+    let stylesheet_generation = gs
+        .dom
+        .as_ref()
+        .map_or(0, |dom| dom.external_stylesheet_generation());
     let mutation_generation = gs.dom.as_ref().map_or(0, |dom| dom.mutation_generation());
     if cached.as_ref().is_some_and(|cache| {
         cache.activity_generation == gs.activity_generation
             && cache.mutation_generation == mutation_generation
             && cache.stylesheet_generation == stylesheet_generation
             && cache.base_url.as_deref() == base_url
-            && cache.viewport == gs.viewport && cache.media == gs.render_media
+            && cache.viewport == gs.viewport
+            && cache.media == gs.render_media
     }) {
         return cached;
     }
@@ -11390,26 +13135,38 @@ fn take_cascade_style_cache(
             state.dom.as_ref().and_then(|dom| {
                 if cold {
                     Some(obscura_render::dom::NonGeometricStyleCache::new_cold(
-                        dom, state.viewport, state.render_media, &mut state.stylesheet_cache,
+                        dom,
+                        state.viewport,
+                        state.render_media,
+                        &mut state.stylesheet_cache,
                     ))
                 } else {
                     obscura_render::dom::NonGeometricStyleCache::new(
-                        dom, state.viewport, state.render_media, &state.stylesheet_cache,
+                        dom,
+                        state.viewport,
+                        state.render_media,
+                        &state.stylesheet_cache,
                     )
                 }
             })
         };
         // Cold stylesheet parsing runs inside a V8 op.
         if cold {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(build)).ok().flatten()
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(build))
+                .ok()
+                .flatten()
         } else {
             build()
         }
     };
     cascade.map(|cascade| StyleQueryCache {
         activity_generation: gs.activity_generation,
-        mutation_generation, stylesheet_generation, base_url: base_url.map(str::to_owned),
-        viewport: gs.viewport, media: gs.render_media, cascade,
+        mutation_generation,
+        stylesheet_generation,
+        base_url: base_url.map(str::to_owned),
+        viewport: gs.viewport,
+        media: gs.render_media,
+        cascade,
     })
 }
 
@@ -11452,8 +13209,11 @@ fn cascade_only_style(
 #[op2]
 #[string]
 fn op_inner_text(state: &OpState, nid: u32, frame_id: u32) -> Option<String> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| inner_text_impl(state, nid, frame_id)))
-        .ok().flatten()
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        inner_text_impl(state, nid, frame_id)
+    }))
+    .ok()
+    .flatten()
 }
 
 #[cfg(feature = "render")]
@@ -11484,8 +13244,12 @@ fn inner_text_impl(state: &OpState, nid: u32, frame_id: u32) -> Option<String> {
         // Text takes the visibility of the element that contains it. The
         // element `innerText` was read on counts as visible.
         let mut parents_visible = vec![true];
-        let mut pending: Vec<Step> =
-            dom.children(NodeId::new(nid)).into_iter().rev().map(Step::Visit).collect();
+        let mut pending: Vec<Step> = dom
+            .children(NodeId::new(nid))
+            .into_iter()
+            .rev()
+            .map(Step::Visit)
+            .collect();
         while let Some(step) = pending.pop() {
             let id = match step {
                 Step::Visit(id) => id,
@@ -11510,7 +13274,9 @@ fn inner_text_impl(state: &OpState, nid: u32, frame_id: u32) -> Option<String> {
                     None
                 }
                 // `tagName === 'BR'` / `'P'`, without building the name.
-                NodeData::Element { name, .. } => Some((tag_name_is(name, "BR"), tag_name_is(name, "P"))),
+                NodeData::Element { name, .. } => {
+                    Some((tag_name_is(name, "BR"), tag_name_is(name, "P")))
+                }
                 _ => None,
             })?;
             let Some((is_br, is_p)) = tag else { continue };
@@ -11529,12 +13295,21 @@ fn inner_text_impl(state: &OpState, nid: u32, frame_id: u32) -> Option<String> {
             let breaks = match (visible, is_p, display) {
                 (false, ..) => 0,
                 (true, true, _) => 2,
-                (true, false, "block" | "flow-root" | "flex" | "grid" | "list-item" | "table" | "table-caption") => 1,
+                (
+                    true,
+                    false,
+                    "block" | "flow-root" | "flex" | "grid" | "list-item" | "table"
+                    | "table-caption",
+                ) => 1,
                 (true, false, _) => 0,
             };
             text.require_breaks(breaks);
             parents_visible.push(visible);
-            pending.push(Step::Close(Open { visible, display, breaks }));
+            pending.push(Step::Close(Open {
+                visible,
+                display,
+                breaks,
+            }));
             pending.extend(dom.children(id).into_iter().rev().map(Step::Visit));
         }
         Some(())
@@ -11568,7 +13343,9 @@ impl InnerText {
         // A run that is exactly one newline or tab is kept as it is. Any other
         // run has its whitespace collapsed to single spaces.
         let verbatim = item == "\n" || item == "\t";
-        if item.is_empty() || (self.pending_breaks > 0 && !verbatim && item.chars().all(|c| SPACE.contains(&c))) {
+        if item.is_empty()
+            || (self.pending_breaks > 0 && !verbatim && item.chars().all(|c| SPACE.contains(&c)))
+        {
             return;
         }
         if self.pending_breaks > 0 && !self.result.is_empty() {
@@ -11674,7 +13451,10 @@ fn op_computed_style(
     let Some(prepared) = ensure_prepared_render_with_base_url(&mut gs, base_url) else {
         return String::new();
     };
-    if matches!(pseudo.as_str(), ":before" | "::before" | ":after" | "::after") {
+    if matches!(
+        pseudo.as_str(),
+        ":before" | "::before" | ":after" | "::after"
+    ) {
         let Some((content, display)) =
             prepared.computed_pseudo_content(nid, pseudo.ends_with("before"))
         else {
@@ -11717,9 +13497,10 @@ fn op_set_focused(state: &OpState, nid: u32, frame_id: u32) {
     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let shared = frame_state(state, frame_id);
         let mut state = shared.borrow_mut();
-        let changed = state.dom.as_ref().is_some_and(|dom| {
-            dom.set_focused((nid != 0).then(|| NodeId::new(nid)))
-        });
+        let changed = state
+            .dom
+            .as_ref()
+            .is_some_and(|dom| dom.set_focused((nid != 0).then(|| NodeId::new(nid))));
         if changed {
             state.activity_generation = state.activity_generation.wrapping_add(1);
             #[cfg(feature = "render")]
@@ -11729,7 +13510,9 @@ fn op_set_focused(state: &OpState, nid: u32, frame_id: u32) {
                 state.resolved_scroll = None;
             }
         }
-    })).is_err() {
+    }))
+    .is_err()
+    {
         tracing::error!("op_set_focused panicked; ignoring focus change");
     }
 }
@@ -11739,9 +13522,10 @@ fn op_set_focused(state: &OpState, nid: u32, frame_id: u32) {
 fn op_set_hovered(state: &OpState, nid: u32, frame_id: u32) -> bool {
     let shared = frame_state(state, frame_id);
     let mut state = shared.borrow_mut();
-    let changed = state.dom.as_ref().is_some_and(|dom| {
-        dom.set_hovered((nid != 0).then(|| NodeId::new(nid)))
-    });
+    let changed = state
+        .dom
+        .as_ref()
+        .is_some_and(|dom| dom.set_hovered((nid != 0).then(|| NodeId::new(nid))));
     if changed {
         state.activity_generation = state.activity_generation.wrapping_add(1);
         state.prepared_render = None;
@@ -11849,7 +13633,13 @@ fn op_element_scroll_metrics(state: &OpState, #[string] nid_str: String, frame_i
 #[cfg(feature = "render")]
 #[op2]
 #[string]
-fn op_element_scroll_to(state: &OpState, #[string] nid_str: String, x: f64, y: f64, frame_id: u32) -> String {
+fn op_element_scroll_to(
+    state: &OpState,
+    #[string] nid_str: String,
+    x: f64,
+    y: f64,
+    frame_id: u32,
+) -> String {
     let shared = frame_state(state, frame_id);
     let nid = NodeId::new(nid_str.parse().unwrap_or(0));
     let mut gs = shared.borrow_mut();
