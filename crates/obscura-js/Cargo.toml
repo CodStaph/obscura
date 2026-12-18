@@ -19,6 +19,9 @@ render = ["dep:obscura-render", "obscura-render/paint"]
 native-webgl = ["render", "dep:obscura-webgl"]
 # Real WebSocket transport for page JS (`new WebSocket()` with actual I/O).
 websocket = ["obscura-net/websocket"]
+# Builds the Service Worker runtime (Task 15): registration lifecycle +
+# controller fetch interception behind navigator.serviceWorker.
+service-worker = ["obscura-net/service-worker"]
 
 [build-dependencies]
 deno_core = "0.414"
