@@ -17362,16 +17362,6 @@ function _serializeFrameMessage(data, transferIndexes) {
   return json;
 }
 
-function _postMessageTargetOrigin(value) {
-  const options = value !== null && typeof value === 'object';
-  if (options) value = value.targetOrigin;
-  if (value === undefined || (value === null && !options)) return '/';
-  value = String(value);
-  if (value === '*' || value === '/') return value;
-  try { return new URL(value).origin; }
-  catch (_) { throw new DOMException('Invalid target origin.', 'SyntaxError'); }
-}
-
 function _sendContextMessage(contextId, data, targetOrigin, transfer) {
   const frameId = __obscuraCore.ops.op_frame_relation(contextId, 5, 0, '');
   if (frameId >= 0) return _sendRealmMessage(frameId, data, targetOrigin, transfer);
