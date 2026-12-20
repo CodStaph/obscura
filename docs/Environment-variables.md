@@ -130,12 +130,13 @@ OBSCURA_PROXY=http://proxy.example.com:8080 obscura serve
 
 Runtime quality of the rasterizer behind `--features render` screenshots,
 screencasts, and PDF. `full` (the default, and any unset or invalid value)
-rasterizes every supported primitive. `coarse` skips gradients and masks,
-the most CPU-expensive painting that carries little structural information,
-while text, images, borders, shadows, and solid fills keep painting. Use it
-for high-volume agent captures where a screenshot only needs to be
-structurally correct. The PDF print path is unaffected: it always uses its
-own print-economy policy.
+rasterizes every supported primitive. `coarse` is opt-in: set the variable
+before launching the process (there is no CLI flag), and it skips gradients
+and masks, the most CPU-expensive painting that carries little structural
+information, while text, images, borders, shadows, and solid fills keep
+painting. Use it for high-volume agent captures where a screenshot only needs
+to be structurally correct. The PDF print path is unaffected: it always uses
+its own print-economy policy.
 
 ```bash
 OBSCURA_PAINT_QUALITY=coarse obscura scrape https://example.com --concurrency 25
