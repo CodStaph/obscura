@@ -25,6 +25,29 @@ static FONT_BOLD_OBLIQUE_BYTES: &[u8] = include_bytes!("../assets/liberation-san
 
 use crate::dom::{RetainedStyleMaps, layout_dom_with_query_seed};
 
+/// Runtime quality of the paint pass. `Full` rasterizes every supported
+/// primitive; `Coarse` skips gradients and masks, the most CPU-expensive
+/// painting that carries little structural information for capture consumers;
+/// `PrintEconomy` is the PDF print-background policy (authored fills become
+/// white and light text is darkened for legibility).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaintQuality {
+    Full,
+    Coarse,
+    PrintEconomy,
+}
+
+/// Read the runtime paint-quality knob. `OBSCURA_PAINT_QUALITY=coarse` drops
+/// gradients and masks; anything else (unset or invalid) keeps full fidelity.
+/// The print path never consults this helper: it constructs
+/// `PaintQuality::PrintEconomy` explicitly.
+pub fn paint_quality_from_env() -> PaintQuality {
+    match std::env::var("OBSCURA_PAINT_QUALITY") {
+        Ok(value) if value.eq_ignore_ascii_case("coarse") => PaintQuality::Coarse,
+        _ => PaintQuality::Full,
+    }
+}
+
 const DEFAULT_RESOURCE_CACHE_ENTRIES: usize = 512;
 const DEFAULT_RESOURCE_CACHE_BYTES: usize = 64 * 1024 * 1024;
 /// CSS `content:url(...)` is only discoverable after cascade. Remember a
@@ -3938,7 +3961,7 @@ fn paint_prepared_with_surface_color(
         None,
         (0.0, 0.0),
         1.0,
-        false,
+        paint_quality_from_env(),
         canvas_background,
     )
 }
@@ -4027,7 +4050,7 @@ pub fn paint_prepared_with_scroll_and_surface_color_and_canvas_surfaces(
         None,
         (0.0, 0.0),
         1.0,
-        false,
+        paint_quality_from_env(),
         canvas_background,
     )
 }
@@ -4087,7 +4110,7 @@ pub fn paint_prepared_region_with_scroll_and_surface_color_and_canvas_surfaces(
         resources,
         scroll,
         region,
-        false,
+        paint_quality_from_env(),
         surface_color,
         canvas_surfaces,
     )
@@ -4107,7 +4130,7 @@ fn paint_prepared_region_with_scroll_with_print_economy(
         resources,
         scroll,
         region,
-        true,
+        PaintQuality::PrintEconomy,
         [255, 255, 255, 255],
         canvas_surfaces,
     )
@@ -4119,7 +4142,7 @@ fn paint_prepared_region_with_scroll_policy(
     resources: &mut RenderResourceCache,
     scroll: &ResolvedScrollState,
     region: CaptureRegion,
-    print_economy: bool,
+    quality: PaintQuality,
     surface_color: [u8; 4],
     canvas_surfaces: &dyn CanvasSurfaceSource,
 ) -> Result<Pixmap, CaptureError> {
@@ -4182,7 +4205,7 @@ fn paint_prepared_region_with_scroll_policy(
         Some((region.width, region.height)),
         surface_offset,
         raster_scale,
-        print_economy,
+        quality,
         canvas_background,
     )
     .ok_or(CaptureError::PaintFailed)?;
@@ -4463,6 +4486,7 @@ fn paint_canvas_background(
     base_url: Option<&str>,
     image_cache: &mut RenderResourceCache,
     raster_scale: f32,
+    quality: PaintQuality,
 ) {
     let Some(surface) = Rect::from_xywh(
         surface_rect.x,
@@ -4490,7 +4514,7 @@ fn paint_canvas_background(
         );
     }
 
-    if !style.background_gradient_layers.is_empty() {
+    if quality != PaintQuality::Coarse && !style.background_gradient_layers.is_empty() {
         paint_background_gradient_layers(
             pixmap,
             &path,
@@ -4503,7 +4527,7 @@ fn paint_canvas_background(
             None,
             raster_scale,
         );
-    } else {
+    } else if quality != PaintQuality::Coarse {
         if let Some((center, stops)) = &style.background_radial_gradient {
             paint_radial_gradient(
                 pixmap,
@@ -4601,7 +4625,7 @@ fn paint_laid_dom_scrolled(
     surface_extent: Option<(f32, f32)>,
     surface_offset: (f32, f32),
     raster_scale: f32,
-    print_economy: bool,
+    quality: PaintQuality,
     canvas_background: Option<CanvasBackground>,
 ) -> Option<Pixmap> {
     let scroll_state = match resolved_scroll {
@@ -4665,6 +4689,7 @@ fn paint_laid_dom_scrolled(
                         base_url,
                         image_cache,
                         raster_scale,
+                        quality,
                     );
                 }
             }
@@ -4873,7 +4898,7 @@ fn paint_laid_dom_scrolled(
                 surface_extent,
                 surface_offset,
                 raster_scale,
-                print_economy,
+                quality,
                 canvas_background,
             )?;
             continue;
@@ -4910,7 +4935,7 @@ fn paint_laid_dom_scrolled(
                 surface_extent,
                 surface_offset,
                 raster_scale,
-                print_economy,
+                quality,
                 canvas_background,
             )?;
             continue;
@@ -4944,7 +4969,7 @@ fn paint_laid_dom_scrolled(
                         clip,
                         clip_mask.as_deref(),
                         raster_scale,
-                        print_economy,
+                        quality,
                     );
                 }
             } else {
@@ -4961,6 +4986,7 @@ fn paint_laid_dom_scrolled(
                     base_url,
                     image_cache,
                     raster_scale,
+                    quality,
                 );
             }
             continue;
@@ -5014,7 +5040,7 @@ fn paint_laid_dom_scrolled(
                     surface_extent,
                     surface_offset,
                     raster_scale,
-                    print_economy,
+                    quality,
                     canvas_background,
                 )?;
                 continue;
@@ -5107,7 +5133,7 @@ fn paint_laid_dom_scrolled(
                     surface_offset.1 + layer_delta.1,
                 ),
                 raster_scale,
-                print_economy,
+                quality,
                 canvas_background,
             )?;
             let transform =
@@ -5181,7 +5207,7 @@ fn paint_laid_dom_scrolled(
                 surface_extent,
                 surface_offset,
                 raster_scale,
-                print_economy,
+                quality,
                 canvas_background,
             )?;
             let group_paint = tiny_skia::PixmapPaint {
@@ -5322,6 +5348,7 @@ fn paint_laid_dom_scrolled(
                 base_url,
                 image_cache,
                 raster_scale,
+                quality,
             );
         }
 
@@ -5363,7 +5390,7 @@ fn paint_laid_dom_scrolled(
         if box_on_surface
             && !paints_inline_fragments
             && !background_transfers_to_canvas
-            && style.mask_image.is_none()
+            && (style.mask_image.is_none() || quality == PaintQuality::Coarse)
             && !style.background_clip_text
         {
             if let Some(bg) = style.background_color {
@@ -5380,7 +5407,7 @@ fn paint_laid_dom_scrolled(
                     );
                 }
             }
-            if !style.background_gradient_layers.is_empty() {
+            if quality != PaintQuality::Coarse && !style.background_gradient_layers.is_empty() {
                 if let Some(path) = background_path.as_ref() {
                     paint_background_gradient_layers(
                         &mut pixmap,
@@ -5395,7 +5422,7 @@ fn paint_laid_dom_scrolled(
                         raster_scale,
                     );
                 }
-            } else {
+            } else if quality != PaintQuality::Coarse {
                 if let Some((center, stops)) = &style.background_radial_gradient {
                     if let Some(path) = background_path.as_ref() {
                         paint_radial_gradient(
@@ -5442,6 +5469,7 @@ fn paint_laid_dom_scrolled(
         }
 
         if box_on_surface && !paints_inline_fragments && !background_transfers_to_canvas {
+            if quality != PaintQuality::Coarse {
             if let Some(mask_url) = &style.mask_image {
                 let fill = style
                     .background_color
@@ -5466,7 +5494,9 @@ fn paint_laid_dom_scrolled(
                     &mut pixmap,
                     image_cache,
                 );
-            } else if let Some(bg_url) = &style.background_image {
+            }
+            }
+            if let Some(bg_url) = &style.background_image {
                 if let Some(img_rect) = background_image_rect(
                     bg_url,
                     base_url,
@@ -5564,6 +5594,7 @@ fn paint_laid_dom_scrolled(
                     base_url,
                     image_cache,
                     raster_scale,
+                    quality,
                 );
             }
         }
@@ -5759,6 +5790,7 @@ fn paint_laid_dom_scrolled(
                     base_url,
                     image_cache,
                     raster_scale,
+                    quality,
                 );
             }
         }
@@ -5802,7 +5834,7 @@ fn paint_laid_dom_scrolled(
                     clip,
                     element_clip_mask,
                     raster_scale,
-                    print_economy,
+                    quality,
                 );
             }
         } else if let Some(runs) = laid.text_runs.get(&nid) {
@@ -6090,6 +6122,7 @@ fn paint_laid_dom_scrolled(
                 base_url,
                 image_cache,
                 raster_scale,
+                quality,
             );
         }
     }
@@ -6140,7 +6173,7 @@ fn paint_laid_dom_scrolled(
                 clip,
                 clip_mask.as_deref(),
                 raster_scale,
-                print_economy,
+                quality,
             );
         }
         // Anonymous inline-run leaves of a mixed block (see
@@ -6154,7 +6187,7 @@ fn paint_laid_dom_scrolled(
                     clip,
                     clip_mask.as_deref(),
                     raster_scale,
-                    print_economy,
+                    quality,
                 );
             }
         }
@@ -6244,6 +6277,7 @@ fn paint_inline_fragment_decorations(
     base_url: Option<&str>,
     image_cache: &mut RenderResourceCache,
     raster_scale: f32,
+    quality: PaintQuality,
 ) {
     let union = crate::Rect {
         x: union.x,
@@ -6318,7 +6352,8 @@ fn paint_inline_fragment_decorations(
                 ancestor_clip_mask,
             );
         }
-        if fragment_style.mask_image.is_none() && !fragment_style.background_clip_text {
+        if (fragment_style.mask_image.is_none() || quality == PaintQuality::Coarse)
+            && !fragment_style.background_clip_text {
             if let (Some(color), Some(path)) =
                 (fragment_style.background_color, background_path.as_ref())
             {
@@ -6333,7 +6368,7 @@ fn paint_inline_fragment_decorations(
                     background_mask.as_ref(),
                 );
             }
-            if !fragment_style.background_gradient_layers.is_empty() {
+            if quality != PaintQuality::Coarse && !fragment_style.background_gradient_layers.is_empty() {
                 if let Some(path) = background_path.as_ref() {
                     paint_background_gradient_layers(
                         pixmap,
@@ -6348,7 +6383,7 @@ fn paint_inline_fragment_decorations(
                         raster_scale,
                     );
                 }
-            } else {
+            } else if quality != PaintQuality::Coarse {
                 if let (Some((center, stops)), Some(path)) = (
                     &fragment_style.background_radial_gradient,
                     background_path.as_ref(),
@@ -6396,6 +6431,7 @@ fn paint_inline_fragment_decorations(
             }
         }
 
+        if quality != PaintQuality::Coarse {
         if let Some(mask_url) = &fragment_style.mask_image {
             let fill = fragment_style
                 .background_color
@@ -6420,7 +6456,9 @@ fn paint_inline_fragment_decorations(
                 pixmap,
                 image_cache,
             );
-        } else if let Some(background_url) = &fragment_style.background_image {
+        }
+        }
+        if let Some(background_url) = &fragment_style.background_image {
             if let Some(image_rect) = background_image_rect(
                 background_url,
                 base_url,
@@ -10024,6 +10062,7 @@ fn paint_in_flow_generated_box(
     base_url: Option<&str>,
     image_cache: &mut RenderResourceCache,
     raster_scale: f32,
+    quality: PaintQuality,
 ) {
     let Some(host_style) = laid.styles.get(&generated.host) else {
         return;
@@ -10099,7 +10138,7 @@ fn paint_in_flow_generated_box(
     let element_clip_mask =
         background_extra_clip(ancestor_clip_mask.as_ref(), clip_path_mask.as_ref());
     let background_mask = element_clip_mask.clone();
-    if style.mask_image.is_none() && !style.background_clip_text {
+    if (style.mask_image.is_none() || quality == PaintQuality::Coarse) && !style.background_clip_text {
         if let (Some(color), Some(path)) = (style.background_color, background_path.as_ref()) {
             let mut paint = Paint::default();
             paint.set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
@@ -10112,7 +10151,7 @@ fn paint_in_flow_generated_box(
                 background_mask.as_ref(),
             );
         }
-        if !style.background_gradient_layers.is_empty() {
+        if quality != PaintQuality::Coarse && !style.background_gradient_layers.is_empty() {
             if let Some(path) = background_path.as_ref() {
                 paint_background_gradient_layers(
                     pixmap,
@@ -10127,7 +10166,7 @@ fn paint_in_flow_generated_box(
                     raster_scale,
                 );
             }
-        } else {
+        } else if quality != PaintQuality::Coarse {
             if let Some((center, stops)) = &style.background_radial_gradient {
                 if let Some(path) = background_path.as_ref() {
                     paint_radial_gradient(
@@ -10172,6 +10211,7 @@ fn paint_in_flow_generated_box(
             }
         }
     }
+    if quality != PaintQuality::Coarse {
     if let Some(mask_url) = &style.mask_image {
         let fill = style
             .background_color
@@ -10196,7 +10236,9 @@ fn paint_in_flow_generated_box(
             pixmap,
             image_cache,
         );
-    } else if let Some(background_url) = &style.background_image {
+    }
+    }
+    if let Some(background_url) = &style.background_image {
         if let Some(image_rect) = background_image_rect(
             background_url,
             base_url,
@@ -10256,6 +10298,7 @@ fn paint_positioned_pseudo(
     base_url: Option<&str>,
     image_cache: &mut RenderResourceCache,
     raster_scale: f32,
+    quality: PaintQuality,
 ) {
     if style.position != Some(taffy::Position::Absolute) {
         return;
@@ -10341,7 +10384,7 @@ fn paint_positioned_pseudo(
     let element_clip_mask =
         background_extra_clip(ancestor_clip_mask.as_ref(), clip_path_mask.as_ref());
     let background_mask = element_clip_mask.clone();
-    if style.mask_image.is_none() && !style.background_clip_text {
+    if (style.mask_image.is_none() || quality == PaintQuality::Coarse) && !style.background_clip_text {
         if let (Some(color), Some(path)) = (style.background_color, background_path.as_ref()) {
             let mut paint = Paint::default();
             paint.set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
@@ -10353,7 +10396,7 @@ fn paint_positioned_pseudo(
                 background_mask.as_ref(),
             );
         }
-        if !style.background_gradient_layers.is_empty() {
+        if quality != PaintQuality::Coarse && !style.background_gradient_layers.is_empty() {
             if let Some(path) = background_path.as_ref() {
                 paint_background_gradient_layers(
                     pixmap,
@@ -10368,7 +10411,7 @@ fn paint_positioned_pseudo(
                     raster_scale,
                 );
             }
-        } else {
+        } else if quality != PaintQuality::Coarse {
             if let Some((center, stops)) = &style.background_radial_gradient {
                 if let Some(path) = background_path.as_ref() {
                     paint_radial_gradient(
@@ -10413,6 +10456,7 @@ fn paint_positioned_pseudo(
             }
         }
     }
+    if quality != PaintQuality::Coarse {
     if let Some(mask_url) = &style.mask_image {
         let fill = style
             .background_color
@@ -10437,7 +10481,9 @@ fn paint_positioned_pseudo(
             pixmap,
             image_cache,
         );
-    } else if let Some(bg_url) = &style.background_image {
+    }
+    }
+    if let Some(bg_url) = &style.background_image {
         if let Some(image_rect) = background_image_rect(
             bg_url,
             base_url,
@@ -20507,6 +20553,73 @@ mod tests {
             before_fixed
         );
         assert_eq!(loads.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn paint_quality_from_env_defaults_to_full_and_accepts_coarse() {
+        // Env-based knob: nextest runs each test in its own process, so
+        // mutating the variable here cannot leak into sibling tests.
+        std::env::remove_var("OBSCURA_PAINT_QUALITY");
+        assert_eq!(super::paint_quality_from_env(), super::PaintQuality::Full);
+        std::env::set_var("OBSCURA_PAINT_QUALITY", "coarse");
+        assert_eq!(super::paint_quality_from_env(), super::PaintQuality::Coarse);
+        std::env::set_var("OBSCURA_PAINT_QUALITY", "COARSE");
+        assert_eq!(super::paint_quality_from_env(), super::PaintQuality::Coarse);
+        std::env::set_var("OBSCURA_PAINT_QUALITY", "bogus");
+        assert_eq!(super::paint_quality_from_env(), super::PaintQuality::Full);
+        std::env::remove_var("OBSCURA_PAINT_QUALITY");
+    }
+
+    #[test]
+    fn coarse_quality_skips_gradients_and_masks_but_keeps_solid_paint() {
+        let tree = parse_html(
+            r#"<html style="margin:0"><body style="margin:0">
+                <div style="box-sizing:border-box;width:100px;height:100px;
+                     background-image:linear-gradient(#ff0000,#0000ff)"></div>
+                <div style="height:100px"></div>
+                <div style="box-sizing:border-box;width:100px;height:100px;
+                     mask-image:url(data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='100' height='100'%3E%3Crect width='100' height='100' fill='black'/%3E%3C/svg%3E)"></div>
+            </body></html>"#,
+        );
+        let mut resources = RenderResourceCache::default();
+        let mut prepared = prepare_dom(&tree, (100.0, 320.0), None, &mut resources)
+            .expect("prepared coarse fixture");
+        let scroll = prepared.resolve_scroll_state(&tree, (0.0, 0.0), &HashMap::new());
+        let region = CaptureRegion::new(0.0, 0.0, 100.0, 300.0, 1.0);
+
+        std::env::set_var("OBSCURA_PAINT_QUALITY", "coarse");
+        let coarse = paint_prepared_region_with_scroll(
+            &tree,
+            &mut prepared,
+            &mut resources,
+            &scroll,
+            region,
+        )
+        .expect("coarse capture");
+        std::env::remove_var("OBSCURA_PAINT_QUALITY");
+        let full = paint_prepared_region_with_scroll(
+            &tree,
+            &mut prepared,
+            &mut resources,
+            &scroll,
+            region,
+        )
+        .expect("full capture");
+
+        // Gradient stop: full paints red, coarse falls back to the surface.
+        let full_gradient = full.pixel(5, 5).expect("full gradient pixel");
+        assert!(full_gradient.red() > 200 && full_gradient.blue() < 60);
+        let coarse_gradient = coarse.pixel(5, 5).expect("coarse gradient pixel");
+        assert!(coarse_gradient.red() > 240 && coarse_gradient.green() > 240);
+        // Solid backgrounds stay paintable in every quality.
+        // A masked element with no other paint: full runs paint_mask (the
+        // default fill shows through the opaque mask), coarse skips the mask
+        // entirely and leaves the surface color.
+        let full_masked = full.pixel(5, 250).expect("full masked pixel");
+        assert!(full_masked.red() < 60 && full_masked.green() < 60 && full_masked.blue() < 60);
+        let coarse_masked = coarse.pixel(5, 250).expect("coarse masked pixel");
+        assert!(coarse_masked.red() > 240 && coarse_masked.green() > 240);
+        assert!(full_masked != coarse_masked);
     }
 
     #[test]

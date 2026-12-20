@@ -126,6 +126,21 @@ an unset `--proxy` clears the inherited worker value. Use `--proxy` for `fetch`,
 OBSCURA_PROXY=http://proxy.example.com:8080 obscura serve
 ```
 
+### `OBSCURA_PAINT_QUALITY`
+
+Runtime quality of the rasterizer behind `--features render` screenshots,
+screencasts, and PDF. `full` (the default, and any unset or invalid value)
+rasterizes every supported primitive. `coarse` skips gradients and masks,
+the most CPU-expensive painting that carries little structural information,
+while text, images, borders, shadows, and solid fills keep painting. Use it
+for high-volume agent captures where a screenshot only needs to be
+structurally correct. The PDF print path is unaffected: it always uses its
+own print-economy policy.
+
+```bash
+OBSCURA_PAINT_QUALITY=coarse obscura scrape https://example.com --concurrency 25
+```
+
 ### `SSL_CERT_FILE` / `SSL_CERT_DIR`
 
 Standard OpenSSL trust-store variables, honored by both transports. `SSL_CERT_FILE` points at one certificate file (a PEM bundle or a single DER certificate); `SSL_CERT_DIR` points at a directory whose files are all loaded. Use them to trust an internal CA, such as one serving intranet sites behind a private PKI.

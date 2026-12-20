@@ -4155,7 +4155,7 @@ impl TextEngine {
             clip_override,
             clip_mask,
             raster_scale,
-            false,
+            crate::paint::paint_quality_from_env(),
         );
     }
 
@@ -4167,7 +4167,7 @@ impl TextEngine {
         clip_override: Option<Rect>,
         clip_mask: Option<&tiny_skia::Mask>,
         raster_scale: f32,
-        print_economy: bool,
+        quality: crate::paint::PaintQuality,
     ) {
         let TextEngine {
             font_system,
@@ -4276,7 +4276,7 @@ impl TextEngine {
                     .color_opt
                     .map(|c| [c.r(), c.g(), c.b(), c.a()])
                     .unwrap_or([0, 0, 0, 255]);
-                if print_economy {
+                if quality == crate::paint::PaintQuality::PrintEconomy {
                     col = crate::paint::print_economy_color(col);
                 }
                 if decoration_flags | active_decorations == 0 {
@@ -4361,7 +4361,7 @@ impl TextEngine {
                 let physical = glyph.physical((line_offset + relative.0, relative.1), raster_scale);
                 let glyph_color = glyph.color_opt.unwrap_or(default);
                 let fill_index = metadata_fill(glyph.metadata);
-                if print_economy && fill_index.is_some() {
+                if quality == crate::paint::PaintQuality::PrintEconomy && fill_index.is_some() {
                     continue;
                 }
                 paint_swash_glyph(
@@ -4396,7 +4396,7 @@ impl TextEngine {
                                 Some((sampled[0], sampled[1], sampled[2]))
                             })
                             .unwrap_or_else(|| (color.r(), color.g(), color.b()));
-                        if print_economy {
+                        if quality == crate::paint::PaintQuality::PrintEconomy {
                             let adjusted = crate::paint::print_economy_color([r, g, b, 255]);
                             (r, g, b) = (adjusted[0], adjusted[1], adjusted[2]);
                         }
