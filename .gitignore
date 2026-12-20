@@ -6,3 +6,5 @@ target/
 !.env.example
 *.pem
 *.key
+__pycache__/
+*.pyc
