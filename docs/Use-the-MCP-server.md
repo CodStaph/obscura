@@ -197,6 +197,12 @@ CSS pixels and enforces a bounded capture size. `browser_pdf` accepts
 `landscape`, `print_background`, `scale`, paper width/height, and top, bottom,
 left, and right margins. Paper dimensions and margins are measured in inches.
 
+For high-volume agent runs where screenshots only need to be structurally
+correct, set `OBSCURA_PAINT_QUALITY=coarse` (see
+[Environment variables](Environment-variables.md)); it skips gradient and
+mask rasterization while keeping text, images, borders, shadows, and solid
+fills.
+
 Cookies and storage:
 
 - `browser_get_cookies`, `browser_set_cookie`, `browser_clear_cookies`, `browser_storage_state`, `browser_set_storage_state`

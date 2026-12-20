@@ -58,6 +58,12 @@ viewport, scroll, animation, font, and resource changes. The same geometry
 therefore drives browser APIs and paint instead of maintaining separate
 measurement and screenshot models.
 
+Paint quality is a runtime tier, not a build mode. `OBSCURA_PAINT_QUALITY=coarse`
+skips gradient and mask rasterization, the most CPU-expensive painting that
+carries little structural information, while text, images, borders, shadows,
+and solid fills keep painting. PDF output keeps its own print-economy policy
+regardless of the tier. See [Environment variables](Environment-variables.md).
+
 With the `native-webgl` feature and `OBSCURA_WEBGL_ENABLE=1`, a canvas can
 start a sandboxed `obscura-webgl-helper` on demand. The helper presents pixels
 back to the canvas backing surface; `obscura-render` paints those pixels with

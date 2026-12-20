@@ -137,6 +137,12 @@ printing its own JSON result.
 
 Keep `obscura-worker` in the same directory as the `obscura` executable.
 
+For high-volume capture batches where screenshots only need to be
+structurally correct, set `OBSCURA_PAINT_QUALITY=coarse` (see
+[Environment variables](Environment-variables.md)). It skips gradient and
+mask rasterization while text, images, borders, shadows, and solid fills
+keep painting, cutting the CPU cost of each capture.
+
 ## Resource limits
 
 Per-process memory cap with systemd:

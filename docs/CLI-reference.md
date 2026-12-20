@@ -90,6 +90,11 @@ default and may be combined with `--eval`; the expression runs before capture,
 which is useful for scrolling or preparing page state. It is not available in
 `--file` batch mode.
 
+For high-volume captures that only need structurally correct images, set
+`OBSCURA_PAINT_QUALITY=coarse` (see [Environment variables](Environment-variables.md)):
+coarse skips gradient and mask rasterization while text, images, borders,
+shadows, and solid fills keep painting.
+
 Batch mode (`--file urls.txt`) skips empty lines and lines beginning with `#`,
 fetches raw responses, and emits one JSON status line per URL. Use `scrape`
 for JavaScript evaluation across URLs.
