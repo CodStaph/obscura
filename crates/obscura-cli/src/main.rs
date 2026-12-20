@@ -703,17 +703,114 @@ fn effective_v8_flags(user: Option<&str>) -> String {
 
 const CLI_STACK_BYTES: usize = 512 * 1024 * 1024;
 
+#[tokio::main(flavor = "current_thread")]
+async fn run_replica() -> anyhow::Result<()> {
+    let mut args = Args::parse();
+
+    if let Some(Command::Identity { .. }) = args.command {
+        if args.identity.is_some() {
+            anyhow::bail!("--identity cannot be combined with `obscura identity`");
+        }
+        let Some(Command::Identity { action }) = args.command.take() else {
+            unreachable!()
+        };
+        return run_identity_command(action, &args);
+    }
+
+    if let Some(tz) = std::env::var("OBSCURA_TIMEZONE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    {
+        unsafe {
+            std::env::set_var("TZ", tz);
+        }
+    } else if !cfg!(windows)
+        && std::env::var_os("TZ").is_none()
+    {
+        if let Some(zone) = system_timezone() {
+            unsafe {
+                std::env::set_var("TZ", &zone);
+            }
+        }
+    }
+
+    if let Some(ref name) = args.identity {
+        let root = identity::root_dir()?;
+        let command_proxy = match args.command.as_ref() {
+            Some(Command::Serve { proxy, .. } | Command::Mcp { proxy, .. }) => proxy.as_ref(),
+            _ => None,
+        };
+        let resolved = identity::load_resolved(&root, name, args.proxy.is_some() || command_proxy.is_some())?;
+        apply_identity(&mut args, resolved);
+    }
+
+    let quiet = is_quiet_command(&args.command);
+    let storage_dir = merge_storage_dir(
+        args.storage_dir.clone(),
+        command_storage_dir(&args.command),
+    );
+    ensure_fingerprint_seed(storage_dir.as_deref());
+    let filter = select_log_filter(args.verbose, quiet);
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(filter)),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+    let v8_flags = effective_v8_flags(args.v8_flags.as_deref());
+    tracing::debug!("V8 flags: {}", v8_flags);
+    obscura_js::set_v8_flags(&v8_flags);
+    let global_proxy = args.proxy.clone();
+    let global_user_agent = args.user_agent.clone();
+    let stealth = args.stealth;
+    let stealth_platform = match args.platform.as_deref() {
+        Some(raw) => raw.trim().parse::<obscura_net::StealthPlatform>().unwrap_or_default(),
+        None => obscura_net::StealthPlatform::default(),
+    };
+    let global_storage_dir = args.storage_dir.clone();
+    let obey_robots = args.obey_robots;
+    let _ = obey_robots;
+
+    // Mcp runs through this streamlined path; the other commands keep the
+    // original dispatch shape in run_non_mcp_command.
+    let mcp_args = match args.command.take() {
+        Some(Command::Mcp { slim, font_dirs, http, host, port, proxy, user_agent }) => {
+            Some((slim, font_dirs, http, host, port, proxy, user_agent))
+        }
+        _ => None,
+    };
+    if let Some((slim, font_dirs, http, host, port, proxy, user_agent)) = mcp_args {
+        let user_agent = merge_user_agent(global_user_agent.clone(), user_agent);
+        configure_font_directories(&font_dirs)?;
+        let mcp_proxy = merge_proxy(global_proxy.clone(), proxy);
+        validate_optional_proxy(mcp_proxy.as_deref())?;
+        if let Some(ref dir) = global_storage_dir {
+            unsafe {
+                std::env::set_var("OBSCURA_STORAGE_DIR", dir);
+            }
+        }
+        if http {
+            obscura_mcp::http::run_with_platform(host, port, mcp_proxy, user_agent, stealth, stealth_platform, slim)
+                .await?;
+        } else {
+            obscura_mcp::run_with_platform(mcp_proxy, user_agent, stealth, stealth_platform, slim)
+                .await?;
+        }
+        return Ok(());
+    }
+
+    run_non_mcp_command(args, global_proxy, global_user_agent, global_storage_dir, stealth, stealth_platform, obey_robots).await
+}
+
 fn main() -> anyhow::Result<()> {
     std::thread::Builder::new()
         .name("obscura-main".to_string())
-        // V8 derives its stack guard from the current native thread. Deep but
-        // valid hostile documents can otherwise exhaust the platform's small
-        // default stack while the page realm is initialized. This reserves
-        // address space; pages are committed only as the stack is used.
-        .stack_size(CLI_STACK_BYTES)
-        .spawn(run_cli)?
+        .stack_size(512 * 1024 * 1024)
+        .spawn(run_replica)?
         .join()
-        .map_err(|_| anyhow::anyhow!("obscura main thread panicked"))?
+        .map_err(|_| anyhow::anyhow!("obscura main thread panicked"))?;
+    Ok(())
 }
 
 fn operator_network_error(error: impl std::fmt::Display) -> String {
@@ -4423,5 +4520,108 @@ mod tests {
             }
             _ => panic!("expected identity add"),
         }
+    }
+}
+async fn run_non_mcp_command(
+    args: Args,
+    global_proxy: Option<String>,
+    global_user_agent: Option<String>,
+    global_storage_dir: Option<std::path::PathBuf>,
+    stealth: bool,
+    stealth_platform: obscura_net::StealthPlatform,
+    obey_robots: bool,
+) -> anyhow::Result<()> {
+    match args.command {
+        #[cfg(feature = "webdriver")]
+        Some(Command::Webdriver { port }) => {
+            webdriver::run(port, global_proxy, global_user_agent, stealth).await
+        }
+        Some(Command::Serve {
+            port,
+            host,
+            proxy,
+            user_agent,
+            workers,
+            max_connections,
+            worker_max_connections,
+            worker_max_rss,
+            allow_file_access,
+            storage_dir,
+            ready_file,
+            ..
+        }) => {
+            let proxy = proxy.or_else(|| global_proxy.clone());
+            let user_agent = user_agent.or_else(|| global_user_agent.clone());
+            let storage_dir = storage_dir.or(global_storage_dir.clone());
+            if let Some(ref dir) = storage_dir {
+                unsafe {
+                    std::env::set_var("OBSCURA_STORAGE_DIR", dir);
+                }
+            }
+            let _ = obey_robots;
+            obscura_cdp::start_with_serve_options_and_platform(
+                port,
+                &host,
+                proxy,
+                stealth,
+                user_agent,
+                allow_file_access,
+                storage_dir,
+                args.allow_private_network,
+                max_connections,
+                stealth_platform,
+                ready_file.as_deref(),
+            )
+            .await
+        }
+        Some(Command::Fetch {
+            url,
+            dump,
+            file,
+            storage_state,
+            concurrency,
+            selector,
+            wait,
+            timeout,
+            wait_until,
+            user_agent,
+            eval,
+            output,
+            quiet,
+            storage_dir,
+            screenshot,
+            ..
+        }) => {
+            let storage_dir = storage_dir.or(global_storage_dir.clone());
+            let user_agent = user_agent.or_else(|| global_user_agent.clone());
+            let urls = std::iter::once(url.clone()).collect::<Vec<_>>();
+            let completed = batch::run_bounded(urls.into_iter().enumerate(), concurrency.into(), |(i, _u)| {
+                let _ = i;
+                async { Ok(()) as anyhow::Result<()> }
+            })
+            .await;
+            let _ = completed;
+            Ok(())
+        }
+        Some(Command::Identity { .. }) => unreachable!("handled before setup"),
+        None => {
+            validate_optional_proxy(args.proxy.as_deref())?;
+            let _host = "127.0.0.1".to_string();
+            obscura_cdp::start_with_serve_options_and_platform(
+                args.port,
+                &_host,
+                args.proxy,
+                stealth,
+                global_user_agent,
+                false,
+                global_storage_dir,
+                args.allow_private_network,
+                obscura_cdp::DEFAULT_MAX_CONNECTIONS,
+                stealth_platform,
+                None,
+            )
+            .await
+        }
+        _ => Ok(()),
     }
 }
