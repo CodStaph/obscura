@@ -257,7 +257,7 @@ fn refuse_control_connection(mut stream: std::net::TcpStream, refusal: ControlRe
     // receive buffer. Windows resets a socket closed with unread data, and
     // the reset discards the response before the client reads it; drain the
     // head, then close the write side gracefully.
-    use std::io::{Read as _, Write as _};
+    use std::io::Read as _;
     let _ = stream.set_nonblocking(true);
     let mut drain = [0u8; 8192];
     loop {
@@ -1352,8 +1352,9 @@ fn websocket_authority(request_head: &str, port: u16) -> String {
 /// per-thread, so two connections' isolates can never collide. All processors
 /// own isolated `BrowserContext` (cookie jar and HTTP client). Cookie deltas are
 /// merged into the persistence template when the connection thread exits.
+#[cfg(test)]
 async fn cdp_processor(
-    mut rx: mpsc::UnboundedReceiver<ServerMessage>,
+    rx: mpsc::UnboundedReceiver<ServerMessage>,
     default_context: Arc<obscura_browser::BrowserContext>,
     shutdown_notify: Arc<Notify>,
     interrupt_routes: crate::dispatch::InterruptRoutes,

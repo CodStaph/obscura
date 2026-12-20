@@ -166,7 +166,7 @@ async fn dom_child_requests_expand_depth_without_repeating_known_children() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn dom_child_requests_allow_pierce_on_plain_trees_but_reject_unserved_roots() {
+async fn dom_child_requests_pierce_folds_shadow_content_into_the_host_list() {
     let (mut ctx, session, _) = fixture().await;
     let root = ok(&mut ctx, &session, "getDocument", json!({"depth":0})).await["root"]["nodeId"].clone();
     ok(&mut ctx, &session, "requestChildNodes", json!({"nodeId":root,"depth":-1,"pierce":true})).await;
@@ -174,9 +174,14 @@ async fn dom_child_requests_allow_pierce_on_plain_trees_but_reject_unserved_root
     ctx.get_session_page_mut(&Some(session.clone())).unwrap().evaluate(
         "document.querySelector('main').attachShadow({mode:'open'}).innerHTML='<button>shadow</button>'"
     );
-    assert!(call(&mut ctx, &session, "requestChildNodes",
-        json!({"nodeId":root,"depth":-1,"pierce":true})).await.error.is_some(),
-        "a requested shadow tree must not be silently omitted");
+    ok(&mut ctx, &session, "requestChildNodes",
+        json!({"nodeId":root,"depth":-1,"pierce":true})).await;
+    let shadow_delivered = ctx.pending_events.iter().any(|event| {
+        event.method == "DOM.setChildNodes"
+            && event.params["nodes"].as_array().unwrap().iter()
+                .any(|child| child["nodeName"] == "BUTTON")
+    });
+    assert!(shadow_delivered, "a requested shadow tree must not be silently omitted");
 }
 
 #[cfg(feature = "render")]

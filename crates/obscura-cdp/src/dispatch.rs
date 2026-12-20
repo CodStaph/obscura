@@ -248,7 +248,7 @@ impl CdpContext {
     /// Build a context that shares the server-wide target registry (#543):
     /// every connection sees the same live-target metadata while keeping its
     /// own pages (and their V8 isolates) private.
-    pub fn new_with_shared_context_and_registry(
+    pub(crate) fn new_with_shared_context_and_registry(
         default_context: Arc<BrowserContext>,
         targets: Arc<TargetRegistry>,
     ) -> Self {

@@ -5060,6 +5060,7 @@ impl Page {
     /// reads are synchronous with mutation in this engine, so an unchanged
     /// fingerprint plus drained pending resources means the painted geometry
     /// cannot shift again without new page work.
+    #[cfg(feature = "render")]
     fn dom_geometry_fingerprint(&mut self) -> Option<Vec<f64>> {
         let value = self.evaluate(
             "(()=>{const b=document.body;const cs=b?b.children:[];let s=0;\

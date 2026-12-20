@@ -3245,9 +3245,22 @@ impl ObscuraJsRuntime {
         self.service_render_resources();
         self.begin_javascript_task();
         let wrapped = Self::wrap_expression(expression);
-        let result = self
-            .execute_runtime_script("<eval>", wrapped)
-            .map_err(|e| format!("JS error: {}", e))?;
+        let result = match self.execute_runtime_script("<eval>", wrapped) {
+            Ok(result) => result,
+            Err(error) => {
+                // A multi-statement expression that does not start with
+                // var/let/const/... fails to parse inside `return (...)` (a
+                // stray `;` is a SyntaxError). Parse errors surface before
+                // any statement runs, so retrying as a statement list is
+                // safe; runtime exceptions never reach here (the wrapper's
+                // try/catch turns them into null).
+                if error.contains("SyntaxError") {
+                    self.execute_runtime_script("<eval>", Self::wrap_statement_list(expression))?
+                } else {
+                    return Err(format!("JS error: {}", error));
+                }
+            }
+        };
         self.v8_to_json(result)
     }
 
@@ -5437,10 +5450,7 @@ impl ObscuraJsRuntime {
             || trimmed.starts_with("return ");
 
         if is_multi_statement {
-            format!(
-                "(function() {{ try {{\n{}\n}} catch(e) {{ return null; }} }})()",
-                expression
-            )
+            Self::wrap_statement_list(expression)
         } else {
             // Strip trailing semicolons + whitespace before wrapping in
             // `return (...);`. Playwright's utility-script expression is
@@ -5459,6 +5469,13 @@ impl ObscuraJsRuntime {
                 cleaned
             )
         }
+    }
+
+    fn wrap_statement_list(expression: &str) -> String {
+        format!(
+            "(function() {{ try {{\n{}\n}} catch(e) {{ return null; }} }})()",
+            expression
+        )
     }
 
     fn meta_extract_js(var_name: &str) -> String {

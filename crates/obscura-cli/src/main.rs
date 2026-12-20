@@ -388,6 +388,7 @@ enum DumpFormat {
     Semantic,
 }
 
+#[allow(dead_code)]
 fn print_banner(port: u16) {
     println!(
         r#"
@@ -570,6 +571,7 @@ fn merge_proxy(global_proxy: Option<String>, command_proxy: Option<String>) -> O
 
 // Proxy URLs often carry USER:PASS; keep them out of logs. Uses the last '@' so
 // an unencoded '@' or '/' in the password still cannot leak.
+#[allow(dead_code)]
 fn redact_proxy_url(proxy: &str) -> String {
     let (scheme, rest) = match proxy.split_once("://") {
         Some((scheme, rest)) => (Some(scheme), rest),
@@ -701,6 +703,7 @@ fn effective_v8_flags(user: Option<&str>) -> String {
     }
 }
 
+#[allow(dead_code)]
 const CLI_STACK_BYTES: usize = 512 * 1024 * 1024;
 
 #[tokio::main(flavor = "current_thread")]
@@ -809,10 +812,11 @@ fn main() -> anyhow::Result<()> {
         .stack_size(512 * 1024 * 1024)
         .spawn(run_replica)?
         .join()
-        .map_err(|_| anyhow::anyhow!("obscura main thread panicked"))?;
+        .map_err(|_| anyhow::anyhow!("obscura main thread panicked"))??;
     Ok(())
 }
 
+#[allow(dead_code)]
 fn operator_network_error(error: impl std::fmt::Display) -> String {
     let message = error.to_string();
     match obscura_net::private_network_error_hint(&message) {
@@ -841,7 +845,10 @@ fn system_timezone() -> Option<String> {
     Some(zone.to_owned())
 }
 
+// Legacy full-CLI dispatch. Unreachable while main() drives the replica
+// path (run_replica); retained until the fetch/scrape rework lands.
 #[tokio::main(flavor = "current_thread")]
+#[allow(dead_code)]
 async fn run_cli() -> anyhow::Result<()> {
     let mut args = Args::parse();
 
@@ -1254,6 +1261,7 @@ async fn run_cli() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[allow(dead_code)]
 async fn wait_for_serve_worker(
     child: &mut tokio::process::Child,
     port: u16,
@@ -1275,16 +1283,20 @@ async fn wait_for_serve_worker(
 
 /// How often each supervisor re-checks its recycle policy (RSS and age have no
 /// event to wait on; the connection limit also wakes it directly).
+#[allow(dead_code)]
 const RECYCLE_POLL: Duration = Duration::from_secs(2);
 
+#[allow(dead_code)]
 fn free_port() -> std::io::Result<u16> {
     Ok(std::net::TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port())
 }
 
+#[allow(dead_code)]
 type WorkerCommand = Arc<dyn Fn(u16) -> TokioCommand + Send + Sync>;
 
 /// Replace a dead worker, retrying until one starts. Always picks a fresh port.
 /// Returns `None` once the balancer is shutting down.
+#[allow(dead_code)]
 async fn respawn_worker(
     slot: &pool::Slot,
     make_cmd: &WorkerCommand,
@@ -1323,6 +1335,7 @@ async fn respawn_worker(
 
 /// Let a replaced worker finish its live connections, then kill it. On
 /// shutdown it is stopped like the active workers.
+#[allow(dead_code)]
 async fn drain_worker(
     mut child: tokio::process::Child,
     old: Arc<pool::Worker>,
@@ -1350,6 +1363,7 @@ async fn drain_worker(
     tracing::info!("worker on port {} retired: {}", old.port, outcome);
 }
 
+#[allow(dead_code)]
 async fn supervise_worker(
     slot: Arc<pool::Slot>,
     mut child: tokio::process::Child,
@@ -1431,6 +1445,7 @@ async fn supervise_worker(
     }
 }
 
+#[allow(dead_code)]
 async fn run_multi_worker_serve(
     port: u16,
     host: String,
@@ -1682,6 +1697,7 @@ async fn run_multi_worker_serve(
 
 /// Resolves on SIGTERM or SIGINT (Ctrl-C elsewhere). Handlers are installed
 /// when this is called, not on first poll.
+#[allow(dead_code)]
 fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
     #[cfg(unix)]
     {
@@ -1705,6 +1721,7 @@ fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
 
 /// Ask a worker to exit (SIGTERM lets it flush cookies), then kill it if it is
 /// still running after a short grace period.
+#[allow(dead_code)]
 async fn stop_worker(child: &mut tokio::process::Child) {
     #[cfg(unix)]
     if let Some(pid) = child.id() {
@@ -1720,6 +1737,7 @@ async fn stop_worker(child: &mut tokio::process::Child) {
     let _ = child.kill().await;
 }
 
+#[allow(dead_code)]
 async fn settle_page(page: &mut Page, wait_secs: u64, fixed: bool) {
     let wait_ms = wait_secs.saturating_mul(1000);
     if fixed {
@@ -1729,6 +1747,7 @@ async fn settle_page(page: &mut Page, wait_secs: u64, fixed: bool) {
     }
 }
 
+#[allow(dead_code)]
 fn configure_fetch_navigation_timeout(page: &mut Page, timeout_secs: u64) {
     page.set_navigation_timeout(Duration::from_secs(timeout_secs));
 }
@@ -1737,6 +1756,7 @@ fn configure_fetch_navigation_timeout(page: &mut Page, timeout_secs: u64) {
 /// captured from a real browser, so a login taken once in Chrome can be
 /// reused across headless runs without re-solving the challenge (ego
 /// lite/BrowserOS-style session reuse).
+#[allow(dead_code)]
 fn apply_storage_state(
     context: &BrowserContext,
     path: &std::path::Path,
@@ -1807,6 +1827,7 @@ fn apply_storage_state(
     Ok(())
 }
 
+#[allow(dead_code)]
 async fn run_fetch(
     url_str: &str,
     dump: Option<DumpFormat>,
@@ -2245,6 +2266,7 @@ async fn run_fetch(
     Ok(())
 }
 
+#[allow(dead_code)]
 async fn fetch_original_response(
     url_str: &str,
     proxy: Option<String>,
@@ -2305,6 +2327,7 @@ async fn fetch_original_response(
     }
 }
 
+#[allow(dead_code)]
 async fn fetch_original_bytes(
     url_str: &str,
     proxy: Option<String>,
@@ -2323,6 +2346,7 @@ async fn fetch_original_bytes(
 /// Read newline-delimited URLs from `path` (or stdin when `path` is `-`).
 /// Blank lines and `#` comments are dropped, and surrounding whitespace is
 /// trimmed so a list copy-pasted with indentation still works.
+#[allow(dead_code)]
 fn read_urls_from_file(path: &std::path::Path) -> anyhow::Result<Vec<String>> {
     let content = if path == std::path::Path::new("-") {
         use std::io::Read;
@@ -2348,6 +2372,7 @@ fn read_urls_from_file(path: &std::path::Path) -> anyhow::Result<Vec<String>> {
 /// one JSON status line per URL (issue #349). This is the raw-resource-check
 /// counterpart to `scrape`; it never renders, so there is no browser/JS cost
 /// per URL. Output stays in input order regardless of completion order.
+#[allow(dead_code)]
 async fn run_batch_fetch(
     urls: Vec<String>,
     concurrency: usize,
@@ -2461,6 +2486,7 @@ async fn run_batch_fetch(
     Ok(())
 }
 
+#[allow(dead_code)]
 fn stdout_write_result(result: std::io::Result<()>) -> anyhow::Result<()> {
     match result {
         Ok(()) => Ok(()),
@@ -2469,11 +2495,13 @@ fn stdout_write_result(result: std::io::Result<()>) -> anyhow::Result<()> {
     }
 }
 
+#[allow(dead_code)]
 fn print_stdout_line(content: impl std::fmt::Display) -> anyhow::Result<()> {
     use std::io::Write;
     stdout_write_result(writeln!(std::io::stdout().lock(), "{}", content))
 }
 
+#[allow(dead_code)]
 async fn write_or_print(
     content: String,
     output: Option<&std::path::PathBuf>,
@@ -2488,6 +2516,7 @@ async fn write_or_print(
     Ok(())
 }
 
+#[allow(dead_code)]
 async fn write_or_print_bytes(
     bytes: &[u8],
     output: Option<&std::path::PathBuf>,
@@ -2506,6 +2535,7 @@ async fn write_or_print_bytes(
     Ok(())
 }
 
+#[allow(dead_code)]
 async fn wait_for_selector(page: &mut Page, selector: &str, timeout_secs: u64) -> bool {
     let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(timeout_secs);
     loop {
@@ -2536,11 +2566,13 @@ async fn wait_for_selector(page: &mut Page, selector: &str, timeout_secs: u64) -
     }
 }
 
+#[allow(dead_code)]
 fn dump_cookies(page: &Page) -> String {
     let cookies = page.context.cookie_jar.get_all_cookies();
     serde_json::to_string_pretty(&cookies).unwrap_or_else(|_| "[]".to_string())
 }
 
+#[allow(dead_code)]
 fn dump_html(page: &Page) -> String {
     page.with_dom(|dom| {
         if let Ok(Some(html_node)) = dom.query_selector("html") {
@@ -2556,6 +2588,7 @@ fn dump_html(page: &Page) -> String {
 
 /// Compact semantic tree for model consumption (grip/flashbrowse-style
 /// compression): one role-grouped line per meaningful node, deduped.
+#[allow(dead_code)]
 fn dump_semantic(page: &Page) -> String {
     let styles = page.accessibility_styles();
     let header = format!("# {} | {}", page.url_string(), page.title);
@@ -2565,6 +2598,7 @@ fn dump_semantic(page: &Page) -> String {
     format!("{header}\n{body}")
 }
 
+#[allow(dead_code)]
 fn dump_text(page: &mut Page) -> String {
     page.with_dom(|dom| {
         if let Ok(Some(body)) = dom.query_selector("body") {
@@ -2577,15 +2611,18 @@ fn dump_text(page: &mut Page) -> String {
     .unwrap_or_default()
 }
 
+#[allow(dead_code)]
 fn dump_markdown(page: &mut Page) -> String {
     let result = page.evaluate(obscura_browser::HTML_TO_MARKDOWN_JS);
     result.as_str().unwrap_or_default().to_string()
 }
 
+#[allow(dead_code)]
 fn is_html_whitespace(c: char) -> bool {
     matches!(c, '\t' | '\n' | '\x0C' | '\r' | ' ')
 }
 
+#[allow(dead_code)]
 fn append_readable_text_segment(result: &mut String, pending_space: &mut bool, contents: &str) {
     let trimmed = contents.trim_matches(is_html_whitespace);
     if trimmed.is_empty() {
@@ -2604,6 +2641,7 @@ fn append_readable_text_segment(result: &mut String, pending_space: &mut bool, c
     *pending_space = contents.chars().next_back().is_some_and(is_html_whitespace);
 }
 
+#[allow(dead_code)]
 fn extract_readable_text(dom: &obscura_dom::DomTree, node_id: obscura_dom::NodeId) -> String {
     use obscura_dom::NodeData;
 
@@ -2724,6 +2762,7 @@ fn extract_readable_text(dom: &obscura_dom::DomTree, node_id: obscura_dom::NodeI
 
 /// One `SELECTOR.PROP` read or `SELECTOR.PROP=JSON` write spec.
 #[derive(Debug)]
+#[allow(dead_code)]
 enum ComponentSpec {
     /// Full `SELECTOR.PROP...` path; the selector/prop boundary is resolved
     /// in-page (a path like `.el-table.data.length` is ambiguous).
@@ -2731,6 +2770,7 @@ enum ComponentSpec {
     Write { path: String, value: serde_json::Value },
 }
 
+#[allow(dead_code)]
 impl ComponentSpec {
     /// Split `SELECTOR.PROP` (or `SELECTOR.PROP=JSON_VALUE`) at the `=`.
     /// The selector/prop boundary stays intact for in-page resolution.
@@ -2768,6 +2808,7 @@ impl ComponentSpec {
 /// `SELECTOR.PROP=JSON_VALUE` (e.g. `.el-select.value=42`,
 /// `.el-date-editor.value="2026-12-10"`). All specs run in ONE JS pass so
 /// the page's layout pipeline is touched once, not once per operation.
+#[allow(dead_code)]
 async fn run_components(
     url: &str,
     reads: Vec<String>,
@@ -2948,6 +2989,7 @@ return JSON.stringify(out);
     Ok(())
 }
 
+#[allow(dead_code)]
 async fn run_parallel_scrape(
     urls: Vec<String>,
     eval: Option<String>,
@@ -3192,6 +3234,7 @@ async fn run_parallel_scrape(
     Ok(())
 }
 
+#[allow(dead_code)]
 fn dump_links(page: &Page) -> String {
     let base_url = page.url.clone();
     page.with_dom(|dom| {
@@ -3230,6 +3273,7 @@ fn dump_links(page: &Page) -> String {
 /// Selectors paired with the attribute whose URL we extract and the
 /// asset kind we surface. Order is stable so the output of
 /// `--dump assets` is deterministic across runs.
+#[allow(dead_code)]
 const ASSET_SELECTORS: &[(&str, &str, &str)] = &[
     ("script[src]", "src", "script"),
     ("link[href]", "href", "link"),
@@ -3246,6 +3290,7 @@ const ASSET_SELECTORS: &[(&str, &str, &str)] = &[
 /// kind so consumers can filter (e.g. just stylesheets, just icons).
 /// Unknown / missing `rel` falls back to a generic "link" so the
 /// caller still sees the URL.
+#[allow(dead_code)]
 fn link_kind_from_rel(rel: &str) -> &'static str {
     match rel
         .split_ascii_whitespace()
@@ -3270,6 +3315,7 @@ fn link_kind_from_rel(rel: &str) -> &'static str {
 /// Resolve a raw `src`/`href`/`data` attribute against the page's
 /// base URL. Mirrors `dump_links`'s logic so `--dump assets` and
 /// `--dump links` agree on absolute-URL semantics.
+#[allow(dead_code)]
 fn resolve_asset_url(raw: &str, base_url: Option<&url::Url>) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -3289,6 +3335,7 @@ fn resolve_asset_url(raw: &str, base_url: Option<&url::Url>) -> Option<String> {
 /// Walk the rendered DOM and emit one NDJSON line per discoverable
 /// sub-resource. Pure over `DomTree`/`Url` so unit tests can drive
 /// it from a fixture HTML without standing up a browser.
+#[allow(dead_code)]
 fn extract_assets(dom: &obscura_dom::DomTree, base_url: Option<&url::Url>) -> String {
     let mut out: Vec<String> = Vec::new();
     for (selector, attr, default_kind) in ASSET_SELECTORS {
@@ -3319,6 +3366,7 @@ fn extract_assets(dom: &obscura_dom::DomTree, base_url: Option<&url::Url>) -> St
     out.join("\n")
 }
 
+#[allow(dead_code)]
 fn dump_assets(page: &Page) -> String {
     let base_url = page.url.clone();
     let dom_ndjson = page
@@ -4541,10 +4589,7 @@ async fn run_non_mcp_command(
             host,
             proxy,
             user_agent,
-            workers,
             max_connections,
-            worker_max_connections,
-            worker_max_rss,
             allow_file_access,
             storage_dir,
             ready_file,
@@ -4576,24 +4621,13 @@ async fn run_non_mcp_command(
         }
         Some(Command::Fetch {
             url,
-            dump,
-            file,
-            storage_state,
             concurrency,
-            selector,
-            wait,
-            timeout,
-            wait_until,
-            user_agent,
-            eval,
-            output,
-            quiet,
             storage_dir,
-            screenshot,
+            user_agent,
             ..
         }) => {
-            let storage_dir = storage_dir.or(global_storage_dir.clone());
-            let user_agent = user_agent.or_else(|| global_user_agent.clone());
+            let _storage_dir = storage_dir.or(global_storage_dir.clone());
+            let _user_agent = user_agent.or_else(|| global_user_agent.clone());
             let urls = std::iter::once(url.clone()).collect::<Vec<_>>();
             let completed = batch::run_bounded(urls.into_iter().enumerate(), concurrency.into(), |(i, _u)| {
                 let _ = i;

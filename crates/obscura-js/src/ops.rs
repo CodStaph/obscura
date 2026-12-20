@@ -2153,7 +2153,7 @@ impl RealmStates {
             return Some(id);
         }
         let id = NEXT_CDP_FRAME_OWNER
-            .fetch_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed, |id| {
+            .try_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed, |id| {
                 id.checked_sub(1)
             })
             .ok()?;
@@ -5692,7 +5692,7 @@ async fn fetch_url_inner(
         proxy_url,
         callbacks,
         http_client,
-        stealth_client,
+        ..
     ) = {
         let state_borrow = state.borrow();
         let gs = state_borrow.borrow::<SharedState>().clone();

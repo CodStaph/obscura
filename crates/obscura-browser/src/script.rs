@@ -368,6 +368,7 @@ async fn execute_step(
     (step_record(seq, op, ok, started, result, error), stop)
 }
 
+#[cfg(feature = "render")]
 fn base64_of(bytes: &[u8]) -> String {
     use base64::Engine as _;
     base64::engine::general_purpose::STANDARD.encode(bytes)
@@ -407,7 +408,7 @@ pub async fn run_script(page: &mut Page, script: &Value, budget_ms: u64) -> Valu
             ));
             break;
         }
-        let op = step.get("op").and_then(Value::as_str).unwrap_or("?");
+        let _op = step.get("op").and_then(Value::as_str).unwrap_or("?");
         let seq = steps_out.len() + 1;
         let (record, stop) = execute_step(page, step, seq, budget_ms, started).await;
         let detail = record

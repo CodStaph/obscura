@@ -1,5 +1,9 @@
 //! Worker pool state for the multi-worker `serve` load balancer: routing,
 //! per-worker connection accounting, and the recycle policy.
+//!
+//! Unreachable while the CLI dispatch is the replica path (see main.rs):
+//! retained for the multi-worker serve rework.
+#![allow(dead_code)]
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

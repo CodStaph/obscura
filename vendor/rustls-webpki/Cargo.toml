@@ -161,19 +161,3 @@ version = "0.18.1"
 level = "warn"
 priority = 0
 check-cfg = ["cfg(webpki_docsrs)"]
-
-[profile.bench]
-opt-level = 3
-lto = true
-codegen-units = 1
-debug = 0
-debug-assertions = false
-rpath = false
-
-[profile.release]
-opt-level = 3
-lto = true
-codegen-units = 1
-debug = 0
-debug-assertions = false
-rpath = false

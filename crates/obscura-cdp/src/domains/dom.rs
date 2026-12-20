@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use obscura_browser::Page;
 use obscura_dom::{DomTree, NodeData, NodeId};
@@ -11,6 +11,9 @@ use crate::types::CdpEvent;
 pub(crate) struct DomDocument {
     pub page_id: String,
     children_sent: HashMap<NodeId, bool>,
+    // Shadow roots whose children were already delivered to the frontend
+    // (pierce folds them into the host's child list).
+    shadow_sent: HashSet<NodeId>,
 }
 
 impl DomDocument {
@@ -79,17 +82,23 @@ fn push_children(page: &Page, dom: &DomTree, state: &mut DomDocument, node: Node
         let mut children = dom.children(parent);
         // Same fold as serialize_node: pierce keeps the walk inside one
         // flat child list so setChildNodes events carry shadow content too.
-        if pierce {
-            if let Some(root) = dom.shadow_root(parent) {
-                children.extend(dom.children(root));
-            }
+        let shadow_root = if pierce { dom.shadow_root(parent) } else { None };
+        if let Some(root) = shadow_root {
+            children.extend(dom.children(root));
         }
-        if !sent {
+        // Piercing must not silently omit shadow content that arrived after
+        // the host's light children were already served: re-push the host's
+        // child list so the frontend receives the shadow too.
+        let force = matches!(&shadow_root, Some(root) if !state.shadow_sent.contains(root));
+        if !sent || force {
             let mut nodes: Vec<_> = children.iter()
                 .map(|child| serialize_node(dom, *child, depth - 1, 0, pierce)).collect();
             for node in &mut nodes { annotate_frame_owners(page, 0, node); }
             for node in &nodes { state.remember(node); }
             state.children_sent.insert(parent, true);
+            if let Some(root) = shadow_root {
+                state.shadow_sent.insert(root);
+            }
             events.push(CdpEvent {
                 method: "DOM.setChildNodes".into(),
                 params: json!({"parentId":parent.index(), "nodes":nodes}),
@@ -287,7 +296,7 @@ pub async fn handle(
             let mut root = page.with_dom(|dom| serialize_node(dom, dom.document(), depth as u32, 0, pierce))
                 .ok_or("No DOM loaded")?;
             annotate_frame_owners(page, 0, &mut root);
-            let mut state = DomDocument { page_id: page.id.clone(), children_sent: HashMap::new() };
+            let mut state = DomDocument { page_id: page.id.clone(), children_sent: HashMap::new(), shadow_sent: HashSet::new() };
             state.remember(&root);
             ctx.dom_documents.insert(session_id.clone(), state);
             Ok(json!({"root":root}))
